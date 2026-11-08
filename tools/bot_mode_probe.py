@@ -2,7 +2,7 @@
 
 When any profile carries ``ui_meta['hermes-bots']`` in profile.yaml (Bot-Mode-managed),
 a bot's canonical "Bot Chat" session — ONLY that session (agent/system_prompt.py enforces
-the ``BOT_CHAT_TITLE`` gate) — gets a "Messaging other agents" section. Silent (``""``)
+the ``is_bot_chat_session`` gate) — gets a "Messaging other agents" section. Silent (``""``)
 when no profile is managed or on any error. Older desktop builds appended a frozen copy of
 the section to SOUL.md; ``strip_legacy_protocol`` drops it at load time so the live roster
 here is the only copy any session sees. Cached per (process, home) so compression rebuilds
@@ -32,6 +32,29 @@ BOT_CHAT_TITLE = "Bot Chat"
 
 _lock = threading.Lock()
 _cached: dict[str, str] = {}
+
+
+def is_bot_chat_session(agent) -> bool:
+    """The Bot Chat gate for an agent's session: an explicit title hint decides (hosts that defer the DB
+    title write set it); otherwise the session's own title, or its being the routed current target of the
+    profile's titled local Bot Chat. A canonical reset leaves the title on the logical owner and moves the
+    transcript to a child the auto-titler names; that child is still the Bot Chat. Never raises."""
+    hint = str(getattr(agent, "_session_title_hint", "") or "").strip()
+    if hint:
+        return hint == BOT_CHAT_TITLE
+    db, sid = getattr(agent, "_session_db", None), getattr(agent, "session_id", None)
+    if not (db and sid):
+        return False
+
+    def _lookup() -> bool:
+        if str(db.get_session_title(sid) or "").strip() == BOT_CHAT_TITLE:
+            return True
+        from hermes_state_local_lineage import is_titled_conversation_target
+        store_profile = db._own_profile_name() or "default"  # the ownership legacy adoption checks
+        with db._read_ctx() as conn:
+            return is_titled_conversation_target(conn, sid, BOT_CHAT_TITLE, store_profile)
+
+    return _swallow(_lookup, False) is True
 
 
 # ── shared path / roster helpers ─────────────────────────────────────────────
@@ -467,7 +490,7 @@ def stored_prompt_capability_stale(stored_prompt: str, home: str | os.PathLike |
 def stored_bot_chat_prompt_needs_upgrade(stored_prompt: str, home: str | os.PathLike | None = None) -> bool:
     """True when a Bot Chat session's stored prompt PREDATES the epoch mechanism (no stamp —
     including SOUL-era prompts whose frozen roster rode in from SOUL.md). The caller must only
-    ask for sessions titled "Bot Chat"; we rebuild only when the probe would actually emit a
+    ask for a Bot Chat session (``is_bot_chat_session``); we rebuild only when the probe would actually emit a
     section, and every rebuilt prompt is stamped so this fires once. Fails closed."""
     if _EPOCH_PREFIX in (stored_prompt or ""):
         return False

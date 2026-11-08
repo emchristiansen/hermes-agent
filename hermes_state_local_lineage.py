@@ -52,6 +52,84 @@ def local_physical_target(conn, session_id):
     return validate_local_lineage(conn, receipt)
 
 
+def is_titled_conversation_target(conn, session_id, title, store_profile):
+    """Whether physical segment *session_id* is the current target of the local conversation that holds
+    *title*. A canonical reset leaves the title behind (on the creation row, or on a compression ancestor
+    of an adopted legacy owner) and moves the transcript to a child the auto-titler names, so the child's
+    own title says nothing about the conversation. The title is followed the way Bot Chat discovery
+    follows it (``tools/bot_live_delivery.py``): its compression tip, then the local owner whose receipt
+    lineage holds that segment.
+
+    Membership is not evidence: the owner's receipt must validate as a lineage ending at *session_id*,
+    the owner's route must be a key this store's session store gives the owner and still target it,
+    and the receipt's entry, the route's current entry and the segment row must all carry the owner's
+    identity (``_local_origin_holds`` against the source ``_owner_source`` keys that route).
+    *store_profile* is this store's own profile (``SessionDB._own_profile_name() or 'default'``): the
+    titled and segment rows must belong to it the way legacy adoption requires (``validate_legacy_row``),
+    so an unlabelled legacy root and the child a reset labels with the store's name both qualify, and an
+    explicit foreign label never does. Anything malformed, unrelated, superseded or unrouted is False,
+    never an error."""
+    from hermes_state_compression import _CHAIN_STEP_SQL, _walk_compression_chain
+    from hermes_state_local import local_lineage_owner
+    owned = (None, '', store_profile)
+    titled = conn.execute('SELECT id,profile_name FROM sessions WHERE title=?', (title,)).fetchone()
+    segment = conn.execute('SELECT session_key,chat_id,user_id,profile_name FROM sessions WHERE id=?',
+                           (session_id,)).fetchone()
+    if (titled is None or segment is None or titled['profile_name'] not in owned
+            or segment['profile_name'] not in owned):
+        return False
+    anchor = _walk_compression_chain(titled['id'], lambda sid: conn.execute(_CHAIN_STEP_SQL, (sid,)).fetchone())[-1]
+    owner = local_lineage_owner(conn, anchor)
+    saved = conn.execute('SELECT value FROM state_meta WHERE key=?', (POLICY_PREFIX + owner,)).fetchone()
+    try:
+        receipt = json.loads(saved[0]) if saved else None
+        if not isinstance(receipt, dict) or receipt['session_id'] != owner:
+            return False
+        route, principal = receipt['route'], receipt['principal_id']
+        source = _owner_source(route, owner, principal, store_profile)
+        if (source is None
+                or tuple(segment[key] for key in ('session_key', 'chat_id', 'user_id')) != (route, owner, principal)
+                or validate_local_lineage(conn, receipt) != session_id):
+            return False
+        routed = _routed_entry(conn, route, session_id)
+        return (routed is not None and _local_origin_holds(receipt['entry'], route, source)
+                and _local_origin_holds(routed, route, source))
+    except (RuntimeStoreError, AttributeError, KeyError, TypeError, ValueError):
+        return False
+
+
+def _owner_source(route, owner, principal, store_profile):
+    """The LOCAL source ``gateway/session_local_recovery.local_source`` gives *owner* in this store when
+    the session store keys it *route* (``_generate_session_key``), else None. The launch profile's source
+    names no profile and is keyed ``agent:main``: unmultiplexed every key is, and only the default profile
+    runs the multiplexer (``gateway/run_bootstrap._launch_home_may_multiplex``). A served secondary's
+    names this store's profile and is keyed in its namespace; the default profile is never served. A
+    route that agrees with itself everywhere but is neither key is not this store's."""
+    from gateway.config import Platform
+    from gateway.session import SessionSource, build_session_key
+    served = () if store_profile == 'default' else (store_profile,)
+    for profile in (None, *served):
+        source = SessionSource(platform=Platform.LOCAL, chat_id=owner, user_id=principal, chat_type='dm',
+                               profile=profile)
+        if build_session_key(source, profile=profile) == route:
+            return source
+    return None
+
+
+def _local_origin_holds(entry, route, source):
+    """Whether stored *entry* is on *route* with exactly *source* as its origin, as
+    ``gateway/session_local_recovery._checked_entry`` requires before restoring it. Older receipts omit
+    the served profile, so only an absent field takes *source*'s; an explicit one, null included, must
+    already agree."""
+    from gateway.session import SessionEntry
+    parsed = SessionEntry.from_dict(entry)
+    if parsed.session_key != route or parsed.origin is None:
+        return False
+    if 'profile' not in entry['origin']:
+        parsed.origin.profile = source.profile
+    return parsed.origin.to_dict() == source.to_dict()
+
+
 def _routed_entry(conn, route, tip):
     """*route*'s routing entry while it still targets *tip*, else None."""
     row = conn.execute("SELECT entry_json FROM gateway_routing WHERE scope='' AND session_key=?", (route,)).fetchone()

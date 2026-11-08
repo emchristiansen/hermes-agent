@@ -1,4 +1,5 @@
-"""Bot producer discovery and authority admission must agree after a local reset."""
+"""Bot producer discovery, authority admission and the turn agent's Bot Chat gate must agree after a
+local reset: the reset moves the transcript off the titled row, and the routed target is still the Bot Chat."""
 import asyncio
 from dataclasses import replace
 from types import SimpleNamespace
@@ -8,6 +9,13 @@ import pytest
 from hermes_state_runtime import list_session_admissions
 
 pytest_plugins = ['tests.gateway.test_session_bot_retry', 'tests.gateway.test_peer_dm_bot_chat_headless']
+
+
+def _bot_chat_gate(db, session_id):
+    """The gate a fresh gateway turn agent applies (prompt section, epoch upgrade, ``message_agent``): it
+    carries the physical session id and no title hint."""
+    from tools.bot_mode_probe import is_bot_chat_session
+    return is_bot_chat_session(SimpleNamespace(_session_title_hint=None, _session_db=db, session_id=session_id))
 
 
 @pytest.mark.parametrize('compress_after_reset', [False, True])
@@ -32,6 +40,9 @@ async def test_discovered_bot_delivery_reaches_reset_transcript_once(bot, monkey
         from tests.gateway.test_local_resume_compression_child import _compress
         _compress(authority.db, physical, 'compressed-reset', 'gui')
         physical = 'compressed-reset'
+    assert authority.db.get_session_title(physical) is None  # no title of its own to pass a title-only gate
+    assert _bot_chat_gate(authority.db, physical) and _bot_chat_gate(authority.db, bot.chat)
+    assert _bot_chat_gate(authority.db, reset['target_session_id']) is not compress_after_reset
     loop = asyncio.get_running_loop()
     monkeypatch.setattr('hermes_cli.gateway_runtime.discover_gateway_endpoint',
                         lambda *args, **kwargs: SimpleNamespace(
@@ -101,6 +112,8 @@ async def test_discovery_leaves_classic_compression_adoption_to_authority(bot, r
         physical = reset['target_session_id']
     _compact_like_0_22_2(bot.authority.db, physical, 'classic-child')
     assert _bot_chat_tip(bot.home) == 'classic-child'
+    # Until the authority adopts the untracked step, the receipt does not reach it: the gate stays closed.
+    assert not _bot_chat_gate(bot.authority.db, 'classic-child')
 
 
 @pytest.mark.parametrize('compress_after_reset', [False, True])
@@ -133,6 +146,11 @@ async def test_legacy_titled_ancestor_reaches_adopted_reset_once(headless, monke
         if compress_after_reset:
             _compress(authority.db, physical, 'legacy-reset-compressed', 'gui')
             physical = 'legacy-reset-compressed'
+        # The title stays on the legacy compression ancestor, outside the adopted owner's receipt.
+        assert authority.db.get_session_title(physical) is None
+        assert _bot_chat_gate(authority.db, physical)
+        assert not _bot_chat_gate(authority.db, ref.session_id)
+        assert _bot_chat_gate(authority.db, reset['target_session_id']) is not compress_after_reset
         loop = asyncio.get_running_loop()
         monkeypatch.setattr('hermes_cli.gateway_runtime.discover_gateway_endpoint',
                             lambda *args, **kwargs: SimpleNamespace(

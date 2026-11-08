@@ -713,15 +713,15 @@ def _bot_chat_prompt_stale(agent, stored_prompt: str | None) -> bool:
     The stored prompt embeds a capability fingerprint; a mismatch is a deliberate
     once-per-change rebuild. Unstamped prompts never match; probe failures fail closed
     to "reuse" so the cache is kept. Legacy upgrade: a Bot Chat prompt predating the
-    epoch mechanism gets ONE title-gated migration rebuild; the stamped result cannot
-    re-fire. A NULL or empty stored prompt already rebuilds every turn, so this probe
-    is not a gate there and must not run.
+    epoch mechanism gets ONE Bot-Chat-gated migration rebuild (the titled session or its
+    routed reset successor); the stamped result cannot re-fire. A NULL or empty stored
+    prompt already rebuilds every turn, so this probe is not a gate there and must not run.
     """
     if not stored_prompt:
         return False
     try:
         from tools.bot_mode_probe import (
-            BOT_CHAT_TITLE,
+            is_bot_chat_session,
             stored_bot_chat_prompt_needs_upgrade,
             stored_prompt_capability_stale,
         )
@@ -735,13 +735,7 @@ def _bot_chat_prompt_stale(agent, stored_prompt: str | None) -> bool:
             return True
         if not getattr(agent, "_bot_mode_protocol", True):
             return False
-        title = str(getattr(agent, "_session_title_hint", "") or "").strip()
-        if not title and agent._session_db and agent.session_id:
-            try:
-                title = str(agent._session_db.get_session_title(agent.session_id) or "").strip()
-            except Exception:
-                title = ""
-        return title == BOT_CHAT_TITLE and bool(stored_bot_chat_prompt_needs_upgrade(stored_prompt, home))
+        return is_bot_chat_session(agent) and bool(stored_bot_chat_prompt_needs_upgrade(stored_prompt, home))
     except Exception:
         return False
 
