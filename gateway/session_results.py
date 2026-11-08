@@ -92,11 +92,21 @@ def finish_result(db, *, epoch, row, response, outcome, result=None, prepared=No
     # error card as the transcript's failed-turn boundary in this same write too: the admission
     # result is not history, so a reopened chat would otherwise show nothing about the refusal.
     from gateway.session_settlement_recovery import gateway_refusal_boundary, owner_stop_notice
+    from gateway.session_unattended_unknown import correlated_bot_delivery, queue_redelivery, redelivers_message
     notice, display_metadata = owner_stop_notice(result, outcome, row), None
+    # An unattended message the owner's stop cut short is delivered at least once: its copy is
+    # queued in this same write, so the next owner runs it (gateway/session_unattended_unknown). A
+    # Bot Chat delivery never gets this copy: ``settle_with_retry`` leaves it to Bot Chat's recovery.
+    redeliver = notice is not None and redelivers_message(row) and not correlated_bot_delivery(row)
     if notice is None and (refusal := gateway_refusal_boundary(result, outcome)) is not None:
         notice, display_metadata = refusal
-    write = None if notice is None else (lambda conn, _current: close_discarded_turn(
-        db, conn, row, notice, replace_after=row.get('transcript_mark'), display_metadata=display_metadata))
+
+    def close_turn(conn, _current):
+        if redeliver:
+            queue_redelivery(conn, row, epoch)
+        close_discarded_turn(db, conn, row, notice, replace_after=row.get('transcript_mark'),
+                             display_metadata=display_metadata)
+    write = None if notice is None else close_turn
     settled = settle_session_input(db, epoch=epoch, admission_id=row['admission_id'],
         generation=row['generation'], outcome=outcome, result=stored, _transfers=transfers,
         _terminal_write=write)

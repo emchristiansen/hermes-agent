@@ -85,9 +85,76 @@ An agent run with a delivery target and an `execution_id` does not send inline: 
 hands the content to `cron/delivery_queue.py` (the profile's `cron/deliveries.db`,
 keyed by `execution_id`) and books `last_status = "delivery_queued"` with ledger
 `delivery_outcome = "queued"`. A gateway's housekeeping tick drains the queue through
-its live adapters (`scheduler.drain_delivery_queue`); each row is claimed at most once
-(`pending → delivering → delivered | failed | suppressed`). A row whose claiming gateway
-died mid-send is fenced `unknown` and never retried.
+its live adapters (`scheduler.drain_delivery_queue`)
+(`pending → delivering → delivered | failed | suppressed`). Delivery is at least once: a
+row whose claiming gateway died mid-send, or finished without recording its outcome, goes
+back to `pending` with its stored content, one more `attempts` and a growing `not_before`
+backoff, so it is resent (possibly a duplicate) after the rows queued behind it, which are
+never held back. Resending sends the stored result; it never re-runs the job. A send that
+returns or raises an error is just as uncertain (a timeout, or one target of a fan-out
+failing, does not prove nothing arrived): the row goes back to `pending` the same way and the
+whole result is resent to every target, duplicates accepted. A live send that began but did not
+confirm within the wait is such an error, never assumed delivered: it is left running, no standalone
+send is stacked on it, and the row is resent later. A target that refused with a stated wait
+(`SendResult.retry_after`, `flood_control:<seconds>`) is not tried through another lane, and its row
+is not claimed before that wait has passed, even after a restart (`cron/uncertain_send.py`); a
+refusal naming no readable wait is an ordinary error. When every target refused the
+whole chat, or no target resolved (possibly a configuration outage), the result is still owed:
+the row is held at the longest backoff (hourly), and later drains send once one accepts. Meanwhile
+the run stays `delivery_queued` with the reason in `last_delivery_error`. Every resend goes to the
+recipients the first attempt was addressed to: before a row's first send, the exact profile,
+platform, chat and thread each lane part resolved to is stored on the row (`binding_json`,
+`cron/delivery_binding.py`), and resends reuse it, so a home channel changed after that attempt never
+readdresses the owed message. `deliver: all` is bound the same way: the platforms it expanded to are
+stored with the recipients, so a home channel added or removed later neither joins nor leaves an owed
+broadcast (a new broadcast expands under the current configuration). A part that never resolved (no
+home channel yet) is not bound and
+resolves under the current configuration when it first can; if the binding cannot be stored, nothing
+is sent and the row is resent later. The only terminal `failed` is a send whose text went
+out while the media policy drops its attachments on every lane. A `no_agent` script's result goes
+through the same queue under its run's `execution_id`, and so does the failure notice of a run that
+raised out of `run_job` (its incident is marked alerted once it is sent). The process that queued
+either one sends it at once through the adapters it has (`scheduler._send_queued_now`, a drain of
+that one row), so it leaves with the run as it did before it was queued; a failed first attempt
+leaves the row owed. A restart-safe worker leaves its own row to the gateway unless every target is
+Bot Chat.
+
+Besides the gateway's housekeeping drain (which covers the launch home and, under multiplex, the
+named profiles), the in-process cron ticker drains each profile's queue right after its own tick of
+that profile (`scheduler_provider._drain_ticked_queue`), through the adapters that tick fires its jobs
+with. Every profile the ticker fires therefore has its owed sends resent, including after a restart,
+whether or not housekeeping covers it. A ticker with no adapters (Desktop) still drains: Bot Chat
+admission and the profile's own standalone senders need none, while a relay-fronted target stays owed
+for its gateway. A yielded tick (another process owns the profile) does not drain.
+
+An execution can owe two sends, its result and a crash notice, in either order: a notice queued for a
+dead worker can come first and the worker's original result be recovered later from its canonical
+receipt. Whichever send finds the execution's queue slot already holding the other (queued, delivered or
+tombstoned) is queued under its own key within the same execution,
+`delivery_queue.obligation_key(execution_id, kind)` (`<execution_id>#result` or
+`<execution_id>#failure-notice`), never in place of that row; the queued job keeps the real
+`execution_id`, and the first send attempt drains that exact key. A consumer that keys a durable
+receipt by send (Bot Chat's delivery id) keys each obligation by its own queue key, except that the
+execution's own slot keeps the id it always had, so an existing receipt still matches its send
+(`delivery_binding.obligation_identity`). The run's delivery outcome is its result's: the `#result`
+row when there is one; a result still kept on the run's ledger (below) is owed, so the run stays
+queued; otherwise the execution's own row. A `#failure-notice` row never settles the run, so a
+delivered notice never certifies an undelivered result (or the reverse).
+
+If the queue cannot be written, the send (a completed run's composed result, or a crash notice) is kept
+on its run's ledger row (`executions.owed_deliveries`: the exact text, the job snapshot it was
+addressed with and the recipients it resolved to then, one entry per kind, so two runs or a run's
+result and notice never overwrite each other).
+A completed run is booked a success with its delivery queued; a crash notice is also sent directly. Each
+later tick of the profile first queues every kept send from its snapshot
+(`scheduler.requeue_kept_deliveries`) -- an edited or removed job or a changed home channel does not
+re-address or lose it -- and
+then drains; the two steps are independent, so a ledger that cannot be read keeps its sends for a later
+tick and never holds back the queue's own. Keeping and clearing a kept send are single read-modify-write
+transactions holding the database write lock from their first read (`BEGIN IMMEDIATE`), so two processes
+changing different kinds of one execution never lose either. A ledger row holding a kept send is never
+pruned. Only when the ledger row refuses too is the send reported `NOT durably owed` in
+`last_delivery_error` (and, for a result, sent directly).
 
 `cron/delivery_outcome.py::settle_queued_delivery` then writes the terminal outcome
 back onto the run that queued it:
@@ -97,7 +164,7 @@ back onto the run that queued it:
 | `delivered` | `delivered` | `ok` / `null` |
 | `suppressed` | `suppressed` | `ok` / `null` |
 | `failed` | `failed` | `delivery_failed` / the send error |
-| `unknown` | `failed` | `delivery_failed` / "send outcome is unknown and was not retried" |
+| `unknown` (older builds only) | `failed` | `delivery_failed` / "send outcome is unknown and was not retried" |
 
 Both sides call it: the drain right after it terminalizes a row, and the run right after
 its own bookkeeping, because a drain can finish before the run's `mark_job_run` lands.
@@ -398,7 +465,8 @@ Platforms in the first group have explicit, validated target syntax — named ch
 
 For **Telegram topics**, use `telegram:<chat_id>:<thread_id>` (e.g., `telegram:-1001234567890:17585`). For **Slack threads**, the third segment is the parent message's `thread_ts` (e.g., `slack:C0123ABCD45:1700000000.000100`), so it only applies when replying under an existing message.
 
-**Bot Chat** (`bot-chat`, `bot-chat:<profile>`) is a machine-local pseudo-platform, not a gateway adapter. A mailbox-capable canonical live owner receives durable admission immediately (idle or busy); only that owner executes the incoming turn. `scheduler_delivery._deliver_to_bot_chat` resolves the target with `get_profile_dir` or the job's current `get_hermes_home`, derives the receipt ID from the source home, job ID, durable `execution_id`, and target home, and checks the receipt before discovering an owner. A profile with no Bot Chat yet gets one created by the authority on first delivery (the `--create-if-missing` semantics of the retired CLI lane). There is no local CLI fallback: without a running authority the run is recorded `delivery_failed` with the reason in `last_delivery_error` and the output kept under `hermes cron runs`; it is not redelivered automatically, and the scheduler never becomes a second writer to the profile's store. Delivery is a real inbound turn, not a transcript mirror. Queued/claimed receipts populate `last_delivery_queued` with receipt IDs. The delivery aggregator excludes admission notices from genuine errors and records execution `delivery_outcome=queued`; successful jobs use `last_status=delivery_queued`. Genuine errors on mixed targets take precedence as failed while retaining queued receipt metadata. The target profile’s durable receipt is authoritative for terminal completion. Queued is the historical admission outcome, not proof of delivery. When the Bot Chat send went through the gateway delivery queue (an agent run), the write-back above settles the cron run once the drain's send returns: `ok`/`delivered` then means the target's authority **accepted** the turn, and `last_delivery_queued` keeps the receipt IDs whose Bot Chat turn may still be running. A Bot Chat delivery made inline (a `no_agent` job, or a Bot-Chat-only external worker) is not on the queue, so its run keeps `last_status=delivery_queued` / `delivery_outcome=queued`; nothing writes the later receipt completion back into cron history. Bot-chat targets are excluded from `all` and credential preflight. Bot-chat-only external workers bypass the gateway delivery queue; mixed external-worker targets retain gateway handoff.
+**Bot Chat** (`bot-chat`, `bot-chat:<profile>`) is a machine-local pseudo-platform, not a gateway adapter. A mailbox-capable canonical live owner receives durable admission immediately (idle or busy); only that owner executes the incoming turn. `scheduler_delivery._deliver_to_bot_chat` resolves the target with `get_profile_dir` or the job's current `get_hermes_home`, derives the receipt ID from the source home, job ID, durable `execution_id` (or, for a queued send
+beside another send of its execution, that send's own queue key), and target home, and checks the receipt before discovering an owner. A profile with no Bot Chat yet gets one created by the authority on first delivery (the `--create-if-missing` semantics of the retired CLI lane). There is no local CLI fallback: without a running authority the send fails, stays owed in the delivery queue with the reason in `last_delivery_error`, and later drains resend it (at least once); the scheduler never becomes a second writer to the profile's store. Delivery is a real inbound turn, not a transcript mirror. Queued/claimed receipts populate `last_delivery_queued` with receipt IDs. The delivery aggregator excludes admission notices from genuine errors and records execution `delivery_outcome=queued`; successful jobs use `last_status=delivery_queued`. Genuine errors on mixed targets take precedence as failed while retaining queued receipt metadata. The target profile’s durable receipt is authoritative for terminal completion. Queued is the historical admission outcome, not proof of delivery. When the Bot Chat send went through the gateway delivery queue (an agent run), the write-back above settles the cron run once the drain's send returns: `ok`/`delivered` then means the target's authority **accepted** the turn, and `last_delivery_queued` keeps the receipt IDs whose Bot Chat turn may still be running. A Bot-Chat-only external worker's result is on the queue too: the worker makes its first attempt itself, and a failed attempt is resent by later drains, which write the outcome back the same way; nothing writes the later receipt completion back into cron history. Bot-chat targets are excluded from `all` and credential preflight. A Bot-Chat-only external worker sends its queued row itself; a worker with any other target leaves its row to the gateway.
 
 ### Response Wrapping
 

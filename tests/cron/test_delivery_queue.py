@@ -1,4 +1,4 @@
-"""Durable at-most-once delivery handoff for restart-safe cron workers."""
+"""Durable at-least-once delivery handoff for restart-safe cron workers (uncertain sends are resent)."""
 
 from __future__ import annotations
 
@@ -127,9 +127,10 @@ def test_legacy_queue_schema_adds_failure_lane_before_enqueue(tmp_path, monkeypa
     assert queue.get_status("exec-migrated")["for_failure"] == 1
 
 
-def test_wait_timeout_marks_inflight_delivery_unknown_without_retry(
+def test_wait_timeout_leaves_inflight_delivery_to_the_gateway(
     tmp_path, monkeypatch
 ):
+    """The worker stops waiting; the claiming gateway still owns the send and finishes it."""
     import cron.delivery_queue as queue
 
     monkeypatch.setattr(queue, "DELIVERY_DB", tmp_path / "deliveries.db")
@@ -140,17 +141,15 @@ def test_wait_timeout_marks_inflight_delivery_unknown_without_retry(
         "exec-inflight", {"id": "job-inflight"}, "result", timeout=0
     )
 
-    assert error is not None
-    assert "outcome is unknown" in error
+    assert error is None  # deferred, not failed
     status = queue.get_status("exec-inflight")
-    assert status is not None
-    assert status["status"] == "unknown"
-    send = Mock(return_value=None)
-    assert queue.drain(send) == 0
-    send.assert_not_called()
+    assert status["status"] == "delivering"
+    assert status["content"] == "result"
+    assert queue._finish("exec-inflight", error=None)
+    assert queue.get_status("exec-inflight")["status"] == "delivered"
 
 
-def test_dead_delivery_owner_becomes_unknown_and_is_not_retried(
+def test_dead_delivery_owner_is_returned_to_pending_and_resent(
     tmp_path, monkeypatch
 ):
     import cron.delivery_queue as queue
@@ -160,17 +159,22 @@ def test_dead_delivery_owner_becomes_unknown_and_is_not_retried(
     assert queue.claim_next() is not None
     monkeypatch.setattr(queue, "_PROCESS_ID", "replacement-gateway")
     monkeypatch.setattr(queue, "_owner_is_live", lambda _pid, _started: False)
+    monkeypatch.setattr(queue, "RETRY_BACKOFF_SECONDS", (0.0,))
 
     assert queue.recover_abandoned() == 1
-    send = Mock()
-    assert queue.drain(send) == 0
-    send.assert_not_called()
-    assert queue.get_status("exec-1")["status"] == "unknown"
+    status = queue.get_status("exec-1")
+    assert (status["status"], status["content"], status["attempts"]) == ("pending", "brief", 1)
+    send = Mock(return_value=None)
+    assert queue.drain(send) == 1
+    send.assert_called_once_with({"id": "job-1"}, "brief", False)
+    assert queue.get_status("exec-1")["status"] == "delivered"
 
 
-def test_delivery_failure_is_terminal_not_retried_and_redacted(
+def test_returned_delivery_error_is_resent_after_backoff_and_redacted(
     tmp_path, monkeypatch
 ):
+    """A returned error does not prove nothing was sent: the row keeps its content, backs off and
+    is resent (at least once); the recorded error is redacted."""
     import cron.delivery_queue as queue
 
     monkeypatch.setattr(queue, "DELIVERY_DB", tmp_path / "deliveries.db")
@@ -178,11 +182,11 @@ def test_delivery_failure_is_terminal_not_retried_and_redacted(
     send = Mock(return_value="request failed: https://example.test/?token=TOKEN123")
 
     assert queue.drain(send) == 1
-    assert queue.drain(send) == 0
+    assert queue.drain(send) == 0  # backing off
     assert send.call_count == 1
     status = queue.get_status("exec-1")
     assert status is not None
-    assert status["status"] == "failed"
+    assert (status["status"], status["content"], status["attempts"]) == ("pending", "brief", 1)
     assert "TOKEN123" not in status["error"]
     assert "token=***" in status["error"]
 
@@ -210,7 +214,7 @@ def test_wait_timeout_leaves_unclaimed_delivery_queued_for_next_gateway(
     assert queue.get_status("exec-3")["status"] == "delivered"
 
 
-def test_same_gateway_recovers_terminalization_failure_without_resending(
+def test_same_gateway_resends_after_a_terminalization_failure(
     tmp_path, monkeypatch
 ):
     import cron.delivery_queue as queue
@@ -229,8 +233,9 @@ def test_same_gateway_recovers_terminalization_failure_without_resending(
         queue.drain(send)
 
     monkeypatch.setattr(queue, "_finish", original_finish)
-    assert queue.drain(send) == 0
-    send.assert_called_once()
+    monkeypatch.setattr(queue, "RETRY_BACKOFF_SECONDS", (0.0,))
+    # The outcome was never written, so the send is uncertain: resent (a duplicate, accepted).
+    assert queue.drain(send) == 1
+    assert send.call_count == 2
     status = queue.get_status("exec-4")
-    assert status["status"] == "unknown"
-    assert "not retried" in status["error"]
+    assert (status["status"], status["attempts"]) == ("delivered", 1)

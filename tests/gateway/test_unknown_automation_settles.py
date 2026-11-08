@@ -109,10 +109,16 @@ async def test_unknown_automation_settles_interrupted_and_fifo_moves_on(tmp_path
     try:
         # The restart settled the lost automation turn: terminal/interrupted, never `unknown`.
         assert _statuses(authority.db)[head_id] == ('terminal', 'interrupted')
+        # A message (completion, webhook event) is queued again at the FIFO tail (G3, at-least-once
+        # delivery: tests/gateway/test_unattended_message_redelivery.py); a cron run is never re-run.
+        copies = [r for r in list_session_admissions(authority.db, session_id='s', pending_only=False)
+                  if '|recovered:' in r['request_id']]
+        assert len(copies) == (0 if admit_head is _cron_head else 1)
         authority._schedule(SessionRef('p', 's'))
         live = authority.sessions['s']
         await async_wait_until(lambda: live.task is not None and live.task.done(), what='drain finished')
-        # The follower ran exactly once; the automation input was never replayed.
+        # The follower ran exactly once and was not held behind the lost head. (These synthetic heads
+        # carry no executable route, so a copy fails its own route check here instead of running.)
         assert executed == ['FOLLOWER']
         assert _statuses(authority.db)[follower_id] == ('terminal', 'completed')
         # A Hermes notice in the transcript says the automated delivery was interrupted.
@@ -258,7 +264,8 @@ async def test_lost_automation_worker_settles_on_its_own_exit_and_runs_the_queue
         authority._schedule(ref)
         live = authority.sessions['s']
         await async_wait_until(lambda: live.task is not None and live.task.done(), what='drain finished')
-        assert ran == ['FOLLOWER']
+        # The follower runs first; the lost message's queued copy (G3, at-least-once) runs after it.
+        assert ran == ['FOLLOWER', 'HEAD']
         statuses = _statuses(db)
         assert statuses[head_id] == ('terminal', 'interrupted')
         assert statuses[follower.admission_id][0] == 'terminal'

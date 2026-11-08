@@ -300,12 +300,35 @@ Semantics are honest at-least-once:
   attempt or re-running the agent. Retries retain the original bot profile, chat
   and thread. A rate-limit recovery prefix warns that earlier chunks may already
   have arrived; the ledger cannot infer partial delivery from message length.
-- Any other rejected final send (a platform 5xx, an unclassified error) is retried the same
-  way after a growing backoff (30 s, then 2 min); the last budgeted attempt is left for the
-  next gateway start, so an outage that outlasts the timer never strands the reply. A
-  permanently unreachable chat (blocked bot, deleted group) is not retried.
-- Redelivery is bounded: 3 attempts, 24-hour freshness, then the row is
-  abandoned. Delivered rows are pruned after 7 days.
+- Any other rejected final send (a timeout, a platform 5xx, an unclassified error) is retried
+  the same way after a growing backoff (30 s, 2 min, 10 min, 30 min, then hourly) for as long as
+  it stays undelivered. There is no attempt or age limit: a reply is delivered at least once, a
+  duplicate is acceptable. Later replies are never held back behind an uncertain one. A send
+  whose outcome this process never recorded (a cancelled or crashed send) is resent with the
+  "may be a duplicate" prefix.
+- A permanently unreachable chat (blocked bot, deleted group) is not retried while the gateway
+  runs, but the reply stays owed and is tried again at the next gateway start.
+- When the platform refuses a send (the first send, or a resend after a restart or reconnect) but the
+  ledger cannot record that refusal, the refusal still governs the retry: the reply waits out the platform's own penalty (or backoff) instead of being
+  resent as an unknown outcome after two minutes. The refusal is also written to
+  `gateway/owed_replies/` with the time it happened, so a restart keeps the same wait, and it is
+  recorded in the ledger once the ledger accepts writes again. Only if that directory refuses writes
+  too is the wait kept in memory alone (logged as an error): a restart in that window resends the
+  reply at the next start without waiting. The reply itself is never dropped.
+- If the ledger itself refuses writes, the exact reply and its recipient are written to
+  `gateway/owed_replies/` in the gateway's home BEFORE the send (so a crash during the send keeps
+  it) and moved into the ledger as soon as it accepts writes again, in the running gateway or at the
+  next start; a sent reply is removed from there. A reply a crashed gateway left in the transcript
+  goes there too at the next start when the ledger still refuses it. That reply is delivered as it
+  was produced; the turn is never re-run to replace it. A spooled reply stands in only for the turn
+  that produced it: a later turn of the same chat is still recovered from its own transcript. A
+  reply the ledger takes is armed for retry even when another spooled reply is still refused.
+  Only when that directory also refuses writes is the reply held in memory alone (the turn is
+  resumed after a crash), which the gateway logs as an error.
+- A retry timer that cannot read the ledger for a moment backs off and reads again; it does not
+  stop while a reply is owed. A /restart notification that never completes does not hold back the
+  replies the gateway recovered at start: both are sent side by side.
+- Delivered rows are pruned after 7 days; owed rows are never pruned.
 
 Disable with `gateway.delivery_ledger: false` in `config.yaml` (restores the
 old behavior: in-flight responses are lost on crash).

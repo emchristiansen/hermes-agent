@@ -43,12 +43,19 @@ PARTIAL_FAILED_TURN_NOTICE = (
     "This turn did not complete. Some actions may already have run; verify their effects "
     "before resending."
 )
-# A turn no person sent (a cron run, a process completion, a webhook delivery) lost across a gateway
-# restart, or fenced inside the running owner (a lost managed worker): it settles interrupted and is
-# never re-run, so nobody is asked to resend it (#134889 GW-10). Neutral: not every path restarted.
+# A turn no person sent lost across a gateway restart, or fenced inside the running owner (a lost
+# managed worker), so nobody is asked to resend it (#134889 GW-10). Neutral: not every path restarted.
+# A scheduler-owned execution (a cron run, a Kanban card attempt) settles interrupted and is never
+# re-run here: its own ledger owns the retry.
 AUTOMATION_INTERRUPTED_NOTICE = (
     "An automated delivery was interrupted and was not run again. Some "
     "actions may already have run; verify their effects."
+)
+# A message no person sent (a process completion, heartbeat, wake, Bot Chat delivery or webhook
+# event) lost the same way is queued again, delivered at least once (gateway/session_unattended_unknown).
+AUTOMATION_REDELIVERED_NOTICE = (
+    "An automated message was interrupted and has been queued again, so it may arrive twice. "
+    "Some actions may already have run; verify their effects."
 )
 # Durable tail roles a failed turn leaves open: its accepted ``user`` row, or the ``tool`` row of a
 # call that ran before the failure. An ``assistant`` tail is already closed (a reply or a boundary).
@@ -63,6 +70,7 @@ def untyped_failed_turn_display_kind(role: Any, content: Any) -> Optional[str]:
     (exact notice text, so a real reply quoting it stays a reply); read-side only."""
     if role == "assistant" and isinstance(content, str) and content.strip() in (
         FAILED_TURN_NOTICE, PARTIAL_FAILED_TURN_NOTICE, AUTOMATION_INTERRUPTED_NOTICE,
+        AUTOMATION_REDELIVERED_NOTICE,
     ):
         return FAILED_TURN_DISPLAY_KIND
     return None

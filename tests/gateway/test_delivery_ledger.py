@@ -197,19 +197,20 @@ class TestRuntimeFailedSweep:
         assert claimed[0]["needs_marker"] is True
         assert _row("ob-1")["state"] == "attempting"
 
-    def test_other_rejection_keeps_the_last_attempt_for_a_restart(self):
-        """The in-process timer never spends the final budgeted attempt: an outage can outlast any
-        backoff, and a row the timer abandoned would be lost for good (review on #91655)."""
+    def test_other_rejection_keeps_being_retried_past_any_attempt_count(self):
+        """At least once (t_034a540c): an outage can outlast any backoff, so the in-process timer keeps
+        retrying at the capped backoff for as long as the reply is owed; nothing is given up."""
         _record(platform="telegram")
         dl.mark_failed("ob-1", "503 Service Unavailable")
         with dl._connect() as conn:
-            conn.execute("UPDATE delivery_obligations SET attempts=?, updated_at=1000.0 WHERE obligation_id='ob-1'",
-                         (dl.MAX_ATTEMPTS - 1,))
+            conn.execute("UPDATE delivery_obligations SET attempts=10, updated_at=1000.0 WHERE obligation_id='ob-1'")
 
-        assert dl.sweep_failed_for_runtime("telegram", now=1000.0 + 10_000) == []
-        assert dl.pending_retries(now=1000.0 + 10_000) == []
-        assert _row("ob-1")["state"] == "failed"
-        assert _row("ob-1")["attempts"] == dl.MAX_ATTEMPTS - 1
+        cap = dl._RETRY_BACKOFF_SECONDS[-1]
+        assert dl.pending_retries(now=1000.0 + 1) == [{"platform": "telegram", "profile": "default",
+                                                        "not_before": 1000.0 + cap}]
+        assert dl.sweep_failed_for_runtime("telegram", now=1000.0 + cap - 1) == []
+        assert [r["obligation_id"] for r in dl.sweep_failed_for_runtime("telegram", now=1000.0 + cap)] == ["ob-1"]
+        assert (_row("ob-1")["state"], _row("ob-1")["attempts"]) == ("attempting", 11)
 
     def test_reconnect_only_row_is_never_timer_driven(self):
         """A claim released because the adapter was gone comes back as `send_path_degraded` with a
@@ -245,13 +246,13 @@ class TestRuntimeFailedSweep:
             conn.execute(
                 "UPDATE delivery_obligations SET owner_pid=?, "
                 "owner_started_at=?, attempts=? WHERE obligation_id=?",
-                (12345, 101, dl.MAX_ATTEMPTS, "ob-1"),
+                (12345, 101, 3, "ob-1"),
             )
         monkeypatch.setattr(dl, "_owner_stamp", lambda: (54321, 202))
 
         assert dl.sweep_failed_for_runtime("telegram") == []
         assert _row("ob-1")["state"] == "failed"
-        assert _row("ob-1")["attempts"] == dl.MAX_ATTEMPTS
+        assert _row("ob-1")["attempts"] == 3
 
     def test_unowned_row_is_not_claimed(self):
         _record(platform="telegram")
@@ -312,17 +313,17 @@ class TestRuntimeFailedSweep:
         assert claimed[0]["profile"] == "reviewer"
         assert _row("ob-1")["state"] == "failed"
 
-    def test_current_owner_row_at_attempt_cap_is_abandoned(self):
+    def test_current_owner_row_past_the_old_attempt_cap_is_still_claimed(self):
         _record(platform="telegram")
         dl.mark_failed("ob-1", "send_path_degraded")
         with dl._connect() as conn:
             conn.execute(
                 "UPDATE delivery_obligations SET attempts=? WHERE obligation_id=?",
-                (dl.MAX_ATTEMPTS, "ob-1"),
+                (3, "ob-1"),
             )
 
-        assert dl.sweep_failed_for_runtime("telegram") == []
-        assert _row("ob-1")["state"] == "abandoned"
+        assert [r["obligation_id"] for r in dl.sweep_failed_for_runtime("telegram")] == ["ob-1"]
+        assert _row("ob-1")["state"] == "attempting"
 
     def test_delivered_row_is_never_reclaimed_by_reconnect_sweep(self):
         """Idempotency: once delivered, a reconnect sweep must not re-send.
@@ -353,18 +354,18 @@ class TestRuntimeFailedSweep:
         assert row["state"] == "delivered"
         assert row["attempts"] == 1
 
-    def test_current_owner_stale_row_is_abandoned(self):
+    def test_current_owner_row_older_than_a_day_is_still_claimed(self):
         _record(platform="telegram")
         dl.mark_failed("ob-1", "send_path_degraded")
         now = time.time()
         with dl._connect() as conn:
             conn.execute(
                 "UPDATE delivery_obligations SET created_at=? WHERE obligation_id=?",
-                (now - dl.STALE_AFTER_SECONDS - 1, "ob-1"),
+                (now - 3 * 24 * 60 * 60, "ob-1"),
             )
 
-        assert dl.sweep_failed_for_runtime("telegram", now=now) == []
-        assert _row("ob-1")["state"] == "abandoned"
+        assert [r["obligation_id"] for r in dl.sweep_failed_for_runtime("telegram", now=now)] == ["ob-1"]
+        assert _row("ob-1")["state"] == "attempting"
 
 
 class TestPrune:
@@ -686,7 +687,7 @@ class TestAttemptsOnlySpentOnRealSends:
     and the sweep claimed every dead-owner row regardless. A platform that
     failed to connect this boot therefore burned one attempt per boot while
     the caller's ``adapter is None`` branch skipped it without sending — so
-    after MAX_ATTEMPTS boots the row abandoned having never been sent once,
+    after the (since removed) attempt cap the row was abandoned having never been sent once,
     losing exactly the response the ledger exists to guarantee. That failure
     correlates with the crash that created the obligation: the network
     trouble that killed the send tends to still be there on the next boot.
@@ -696,7 +697,7 @@ class TestAttemptsOnlySpentOnRealSends:
         _record(platform="telegram")
         dl.mark_attempting("ob-1")
 
-        for _ in range(dl.MAX_ATTEMPTS + 2):
+        for _ in range(5):
             _orphan("ob-1")
             assert dl.sweep_recoverable(deliverable_platforms={"discord"}) == []
 
@@ -710,7 +711,7 @@ class TestAttemptsOnlySpentOnRealSends:
 
     def test_row_still_delivers_once_its_platform_returns(self):
         _record(platform="telegram")
-        for _ in range(dl.MAX_ATTEMPTS + 2):
+        for _ in range(5):
             _orphan("ob-1")
             dl.sweep_recoverable(deliverable_platforms={"discord"})
 
@@ -742,7 +743,7 @@ class TestUnconnectedPlatformKeepsItsBudget:
         _record(platform="slack")
         dl.mark_attempting("ob-1")
 
-        for _ in range(dl.MAX_ATTEMPTS + 1):
+        for _ in range(4):
             _orphan("ob-1")
             runner = self._runner_without_slack()
             assert await runner._redeliver_pending_obligations() == 0

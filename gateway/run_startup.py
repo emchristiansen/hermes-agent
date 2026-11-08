@@ -14,7 +14,7 @@ import logging
 import os
 import signal
 import time
-from contextlib import nullcontext, suppress
+from contextlib import suppress
 from contextvars import copy_context
 from pathlib import Path
 from agent.i18n import t
@@ -27,6 +27,7 @@ from gateway.restart import (
     DEFAULT_GATEWAY_CRON_DRAIN_TIMEOUT, GATEWAY_FATAL_CONFIG_EXIT_CODE, is_global_startup_conflict
 )
 from gateway.run_shutdown import _log_suppressed, _send_error
+from gateway.run_startup_crash_recovery import GatewayCrashRecoveryMixin
 from gateway.shutdown_watchdog import (
     DEFAULT_HEARTBEAT_INTERVAL_S, DEFAULT_LOOP_WATCHDOG_INTERVAL_S,
     DEFAULT_LOOP_WATCHDOG_MAX_STRIKES, DEFAULT_LOOP_WATCHDOG_TIMEOUT_S, loop_heartbeat_forever,
@@ -75,7 +76,7 @@ def _own_policy_envs(platform) -> Optional[tuple]:
     return (*own, authz_field(platform.value, "allow_all_env", entry))
 
 
-class GatewayStartupMixin:
+class GatewayStartupMixin(GatewayCrashRecoveryMixin):
     """Startup sequence, resume/restore and handoff methods for GatewayRunner."""
 
     @staticmethod
@@ -296,11 +297,19 @@ class GatewayStartupMixin:
         from gateway.run import _startup_restore_drain_timeout_secs
         claimed = await self._claim_pending_obligations()
 
-        async def _boot_sends() -> None:
+        async def _notifications() -> None:
             await self._send_restart_notification()
             if planned_restart_notification_pending:
                 await self._replay_pending_planned_restart_notification()
-            await self._redeliver_claimed_obligations(claimed)
+
+        async def _boot_sends() -> None:
+            # Side by side, never in sequence: a notification send that never returns must not hold back
+            # the claimed replies, whose only owner is now this process (G4-STARTUP-04). Both run to their
+            # end even when one fails; the first failure then surfaces.
+            for outcome in await asyncio.gather(_notifications(), self._redeliver_claimed_obligations(claimed),
+                                                return_exceptions=True):
+                if isinstance(outcome, BaseException):
+                    raise outcome
 
         boot_task = asyncio.create_task(_boot_sends())
         timeout = _startup_restore_drain_timeout_secs()
@@ -345,13 +354,15 @@ class GatewayStartupMixin:
         A session with a recoverable obligation already produced its answer — the turn completed and only
         delivery is owed — so clearing ``resume_pending`` here prevents the resume path from re-running (and
         re-paying for) a turn whose output we hold, regardless of how long the sends ahead of redelivery
-        take (#91969). Flood-refused rows adopted inside their wait come back flagged ``adopted``: their
-        flags are cleared here too, and ``_redeliver_claimed_obligations`` leaves them to the timer.
+        take (#91969). Flood-refused rows adopted inside their wait, and rows whose spool file this boot
+        could not adopt (G4-STARTUP-07), come back flagged ``adopted``: their flags are cleared here too,
+        and ``_redeliver_claimed_obligations`` leaves them to the timer.
         """
         try:
             from gateway.delivery_ledger import ledger_enabled, sweep_recoverable
             if not await asyncio.to_thread(ledger_enabled):
                 return []
+            await self._adopt_owed_reply_spool()
             # Claim only rows whose exact transport owner is connected: platform-only filtering would spend
             # a disconnected bot's retry budget because another bot on that platform is online.
             _profile_adapters = getattr(self, "_profile_adapters", None) or {}
@@ -378,6 +389,67 @@ class GatewayStartupMixin:
         await self._clear_resume_pending_for_claimed_obligations(claimed)
         return claimed
 
+    # Capped backoff of the boot's retry of a spool the ledger refused to take.
+    _SPOOL_ADOPT_BACKOFF_SECONDS = (1.0, 60.0)
+
+    async def _adopt_owed_reply_spool(self) -> None:
+        """Move replies spooled while the ledger refused writes (``delivery_ledger.spool_owed_reply``)
+        into the ledger as this process's ``failed`` rows and arm each bot's retry timer: the exact text
+        and recipient are redelivered, the turn is never re-run. While the ledger still refuses, or a spool
+        file cannot be read (never taken for an empty spool, G4-STARTUP-06), the files stay and a
+        background task of this process keeps trying (capped backoff) until the spool is empty; the
+        gateway's shutdown cancels it, and the next boot's adoption takes over."""
+        from gateway.delivery_ledger import SpoolAdoptionIncomplete, adopt_spooled_replies
+        armed: set[tuple[str, str]] = set()
+
+        async def _adopt() -> bool:
+            complete = True
+            try:
+                adopted = await asyncio.to_thread(adopt_spooled_replies)
+            except SpoolAdoptionIncomplete as incomplete:
+                # The rows it did move are this process's now: arm their timers too, or they would wait
+                # for an unrelated trigger while the rest of the spool is retried (G4-STARTUP-02).
+                adopted, complete = incomplete.adopted, False
+                logger.warning("owed-reply spool only partly adopted (the ledger refuses writes or a file "
+                               "is unreadable); retrying the rest", exc_info=True)
+            except Exception:
+                logger.warning("owed-reply spool not adopted yet (the ledger refuses writes or the spool "
+                               "is unreadable); retrying", exc_info=True)
+                return False
+            for platform, profile in {(r["platform"], r["adapter_profile"]) for r in adopted}:
+                try:
+                    self._schedule_flood_redelivery(platform, profile=profile)
+                    armed.add((getattr(platform, "value", str(platform)), profile or "default"))
+                except Exception:
+                    logger.warning("retry timer for spooled replies of %s/%s not armed", platform, profile,
+                                   exc_info=True)
+            if adopted:
+                logger.warning("Adopted %d spooled owed repl%s into the delivery ledger", len(adopted),
+                               "y" if len(adopted) == 1 else "ies")
+            return complete
+
+        if await _adopt():
+            return
+
+        async def _until_adopted() -> None:
+            delay, cap = self._SPOOL_ADOPT_BACKOFF_SECONDS
+            while not await _adopt():
+                await asyncio.sleep(delay)
+                delay = min(delay * 2, cap)
+            # The spool is empty: stay this continuation's owner until the retry workers it armed have
+            # delivered what it adopted (asyncio.wait, so cancelling this task never cancels them).
+            workers = getattr(self, "_flood_redelivery_tasks", None) or {}
+            running = {workers[key] for key in armed if key in workers}
+            if running:
+                await asyncio.wait(running)
+        task = asyncio.create_task(_until_adopted())
+        tasks = getattr(self, "_background_tasks", None)
+        if isinstance(tasks, set):
+            tasks.add(task)
+            task.add_done_callback(tasks.discard)
+        else:
+            self._owed_spool_task = task
+
     @staticmethod
     async def _release_runtime_claim_quiet(obligation_id, log_fmt: str, error: str = "send_path_degraded") -> None:
         """Release an unsent runtime delivery-ledger claim; log-only on failure. ``error`` is what the row
@@ -390,6 +462,9 @@ class GatewayStartupMixin:
             await asyncio.to_thread(release_runtime_claim, obligation_id, error)
         except Exception:
             logger.debug(log_fmt, obligation_id, exc_info=True)
+
+    # Capped backoff of a retry worker whose ledger read failed (see _schedule_flood_redelivery).
+    _RETRY_READ_BACKOFF_SECONDS = (1.0, 60.0)
 
     def _schedule_flood_redelivery(self, platform, *, profile: Optional[str] = None) -> None:
         """Wake one deadline-driven ledger worker per bot identity, never sleep in a send."""
@@ -409,17 +484,35 @@ class GatewayStartupMixin:
         wake = wakes[key] = asyncio.Event()
 
         async def _redeliver_after_wait():
+            read_delay, read_cap = self._RETRY_READ_BACKOFF_SECONDS
             try:
                 while getattr(self, "_running", False):
                     wake.clear()
-                    waiting = await asyncio.to_thread(pending_retries)
-                    deadlines = [r["not_before"] for r in waiting
-                                 if (r["platform"], r["profile"]) == key]
-                    if not deadlines:
+                    try:
+                        waiting = await asyncio.to_thread(pending_retries)
+                    except Exception:
+                        # This worker is the identity's only one: an unreadable ledger (locked, I/O error)
+                        # must not retire it with rows still owed (G4-STARTUP-03). Back off, read again.
+                        logger.warning("redelivery timer %s/%s: owed rows unreadable; reading again in %.0fs",
+                                       *key, read_delay, exc_info=True)
+                        with suppress(TimeoutError):
+                            await asyncio.wait_for(wake.wait(), timeout=read_delay)
+                        read_delay = min(read_delay * 2, read_cap)
+                        continue
+                    mine = [r for r in waiting if (r["platform"], r["profile"]) == key]
+                    if not mine:
                         if wake.is_set():
                             continue
                         return
-                    delay = flood_retry_delay(min(deadlines) - time.time())
+                    deadlines = [r["not_before"] for r in mine if r["not_before"] is not None]
+                    delay = flood_retry_delay(min(deadlines) - time.time()) if deadlines else read_delay
+                    if any(r.get("eligibility_unknown") for r in mine):
+                        # A row's spool file cannot be looked up: unknown, not absent (G4-STARTUP-09). This
+                        # worker stays its continuation and looks again with the read backoff.
+                        delay = min(delay, read_delay)
+                        read_delay = min(read_delay * 2, read_cap)
+                    else:
+                        read_delay = self._RETRY_READ_BACKOFF_SECONDS[0]
                     try:
                         await asyncio.wait_for(wake.wait(), timeout=delay)
                         continue  # A shorter sibling may now be due first.
@@ -444,6 +537,9 @@ class GatewayStartupMixin:
         for row in await asyncio.to_thread(pending_retries):
             self._schedule_flood_redelivery(row["platform"], profile=row["profile"])
 
+    # Bound on one redelivery send (see _redeliver_claimed_obligations).
+    _REDELIVERY_SEND_TIMEOUT_SECONDS = 120.0
+
     async def _redeliver_claimed_obligations(self, claimed: list) -> int:
         """Redeliver final responses for claimed rows (network half of the split): runs inside the
         bounded boot-send task, so a flood-limited send can be abandoned by the restore gate without
@@ -451,45 +547,94 @@ class GatewayStartupMixin:
         # No early return on an empty claim: the boot sweep may have ADOPTED flood-refused rows that are
         # not due yet, and those still need their timer armed below.
         try:
-            from gateway.delivery_ledger import RECOVERED_MARKER, mark_delivered, mark_failed
+            from gateway.delivery_ledger import RECOVERED_MARKER, in_flight, mark_delivered, mark_failed
+            from gateway.platforms.base_delivery_ledger import send_owed_row
         except Exception:
             logger.debug("delivery ledger import failed", exc_info=True)
             return 0
         redelivered = 0
+        # Rows are independent: each send is bounded, so a send that never returns cannot hold back
+        # the rows after it. A timed-out send is uncertain (it may still land): booked failed, resent
+        # later with a marker. A row whose outcome write fails stays 'attempting' and is resent as
+        # stranded (delivery_ledger.STRANDED_ATTEMPT_SECONDS) by the timer armed below -- unless the
+        # platform refused it: that refusal keeps its own deadline (G4-REFUSAL-02, ``_owe_refusal``).
+        send_timeout = self._REDELIVERY_SEND_TIMEOUT_SECONDS
         for row in claimed:
             if row.get("adopted"):
-                # Adopted at boot inside its flood wait: its resume flag is cleared with the others, and
-                # the timer armed below sends it once the platform's deadline has passed.
+                # Adopted at boot inside its flood wait, or while its spool file is not adopted yet: its
+                # resume flag is cleared with the others, and the timer (armed below, or by the spool's
+                # adoption) sends it once the platform's deadline has passed.
                 continue
             adapter = await self._obligation_adapter(row)
             if adapter is None:
                 continue
-            content = row["content"]
-            if row.get("needs_marker"):
-                content = row.get("marker", RECOVERED_MARKER) + content
+            # An owed-media row is sent through the adapter's attachment delivery (``send_owed_row``).
+            marker = row.get("marker", RECOVERED_MARKER) if row.get("needs_marker") else ""
             metadata = {"thread_id": row["thread_id"]} if row.get("thread_id") else None
+            error = "send failed"
             try:
-                result = await adapter.send(chat_id=row["chat_id"], content=content, metadata=metadata)
+                with in_flight(row["obligation_id"]):
+                    result = await asyncio.wait_for(send_owed_row(adapter, row, marker, metadata), send_timeout)
+            except TimeoutError:
+                logger.warning("obligation %s: redelivery send did not return within %.0fs; its outcome is "
+                               "unknown, it will be resent", row["obligation_id"], send_timeout)
+                result, error = None, "redelivery send timed out"
             except Exception as send_err:
                 logger.warning("obligation %s: redelivery send raised: %s", row["obligation_id"], send_err)
                 result = None
-            with _log_suppressed(logging.DEBUG, "delivery ledger update failed", exc_info=True):
-                if result is not None and getattr(result, "success", False):
+            if result is not None and getattr(result, "success", False):
+                with _log_suppressed(logging.WARNING, "delivery ledger update failed", exc_info=True):
                     await asyncio.to_thread(mark_delivered, row["obligation_id"])
                     redelivered += 1
                     logger.info(
                         "Redelivered recovered final response to %s:%s (obligation %s, attempt %d)",
                         row["platform"], row["chat_id"], row["obligation_id"], row["attempts"],
                     )
-                else:
-                    await asyncio.to_thread(
-                        mark_failed, row["obligation_id"], str(getattr(result, "error", "") or "send failed")
-                    )
+                continue
+            error, refused_at = str(getattr(result, "error", "") or error), time.time()
+            try:
+                await asyncio.to_thread(mark_failed, row["obligation_id"], error)
+            except Exception:
+                logger.warning("delivery ledger update failed", exc_info=True)
+                if result is not None:  # the platform answered: its refusal is known, not an unknown outcome
+                    await self._owe_refusal(row, error, refused_at)
         # Whatever is still waiting on a flood penalty or a retry backoff (adopted at boot, skipped as not
         # yet due, refused again just now) gets a timer, so no rejected reply waits for the next restart.
-        with _log_suppressed(logging.DEBUG, "arming flood redelivery timers failed", exc_info=True):
+        try:
             await self._arm_flood_timers_for_waiting_rows()
+        except Exception:
+            # Unreadable ledger: a reply refused just now may have no worker yet (G4-STARTUP-05). Arm one
+            # per bot identity handled here; each reads the ledger itself, backing off while it is
+            # unreadable, and exits once its identity owes nothing.
+            logger.warning("arming redelivery timers failed (owed rows unreadable); arming one per claimed "
+                           "bot identity", exc_info=True)
+            for platform, profile in {(row["platform"], row.get("profile")) for row in claimed}:
+                with _log_suppressed(logging.WARNING, "retry timer for %s/%s not armed", platform, profile,
+                                     exc_info=True):
+                    self._schedule_flood_redelivery(platform, profile=profile)
         return redelivered
+
+    async def _owe_refusal(self, row: dict, error: str, refused_at: float) -> None:
+        """The platform refused a recovered send of ``row`` and the ledger could not record it: keep the
+        refusal with the same custody as a live final send's (``delivery_ledger.keep_unrecorded_refusal``:
+        its deadline in this process and its absolute time in the owed-reply spool) and keep recording it,
+        so the reply is neither resent inside the platform's wait nor lost."""
+        from gateway.delivery_ledger import keep_unrecorded_refusal, record_refusal_until_recorded
+        spool_row = {"obligation_id": row["obligation_id"], "session_key": row.get("session_key") or "",
+                     "platform": row["platform"], "chat_id": row["chat_id"], "thread_id": row.get("thread_id"),
+                     "content": row["content"], "adapter_profile": row.get("profile")}
+        spooled = await asyncio.to_thread(keep_unrecorded_refusal, spool_row, error, refused_at)
+        task = asyncio.create_task(record_refusal_until_recorded(
+            row["obligation_id"], spooled, first_delay=self._REFUSAL_RECORD_BACKOFF_SECONDS[0],
+            max_delay=self._REFUSAL_RECORD_BACKOFF_SECONDS[1], row=spool_row, error=error, refused_at=refused_at))
+        tasks = getattr(self, "_background_tasks", None)
+        if not isinstance(tasks, set):  # keep a strong reference either way
+            tasks = self.__dict__.setdefault("_refusal_record_tasks", set())
+        tasks.add(task)
+        task.add_done_callback(tasks.discard)
+
+    # Capped backoff for recording a kept refusal (see _owe_refusal).
+    _REFUSAL_RECORD_BACKOFF_SECONDS = (0.5, 60.0)
 
     async def _obligation_adapter(self, row: dict):
         """Resolve the adapter for a claimed ledger row, or None when it cannot be delivered now."""
@@ -739,91 +884,6 @@ class GatewayStartupMixin:
         discarded = await self.async_session_store.discard_active_turn_markers()
         marker_path.unlink()
         return discarded
-
-    async def _recover_unclean_sessions(self) -> tuple[int, int]:
-        """Recover only the turns the dead process left marked: one whose reply is already in the
-        transcript is owed delivery, not a new answer; any other resumes once. An unmarked session
-        finished its turn (the marker is held until the reply is ledgered), so nothing re-runs it —
-        the old 120 s recency sweep re-answered every recently active chat. Returns (resumed,
-        ledgered)."""
-        from gateway.run import _float_env
-        resumed = ledgered = 0
-        max_age = max(60 * 60, int(max(1.0, _float_env("HERMES_AGENT_TIMEOUT", 1800)) * 2))
-        with _log_suppressed(logging.WARNING, "Crash-left reply recovery on startup failed: %s"):
-            ledgered = await self._ledger_crash_left_replies(max_age)
-        with _log_suppressed(logging.WARNING, "Exact active-turn recovery on startup failed: %s"):
-            resumed = await self.async_session_store.recover_interrupted_turns(max_age_seconds=max_age)
-        return resumed, ledgered
-
-    async def _ledger_crash_left_replies(self, max_age_seconds: int) -> int:
-        """Settle every marked turn whose final reply was persisted and clear its marker, so
-        auto-resume does not regenerate it: a reply live delivery would have suppressed is owed
-        nothing, any other goes to the delivery ledger for the boot sweep. Without the ledger a
-        presentable reply stays marked and resumes."""
-        from gateway.delivery_ledger import compute_obligation_id, ledger_enabled, record_crash_left_reply
-        ledger_on = await asyncio.to_thread(ledger_enabled)
-        cutoff = time.time() - max_age_seconds  # older markers are cleared, never acted on
-        with self.session_store._lock:
-            self.session_store._ensure_loaded_locked()
-            marked = [
-                (e.session_key, e.session_id, e.active_turn_token, e.active_turn_started_at, e.origin,
-                 e.transport_profile)
-                for e in self.session_store._entries.values()
-                if e.active_turn_token and e.active_turn_started_at and e.origin and not e.suspended
-            ]
-        ledgered = 0
-        for key, session_id, token, started_at, origin, profile in marked:
-            started = started_at.timestamp()  # aware UTC marker; a pre-upgrade naive one reads as local
-            if started < cutoff:
-                continue
-            text = self._crash_left_reply(await self.async_session_store.load_transcript(session_id),
-                                          started, origin)
-            if text is None or (text and not ledger_on):
-                continue  # no final reply to deliver: the turn resumes
-            if text:
-                await asyncio.to_thread(
-                    record_crash_left_reply,
-                    obligation_id=compute_obligation_id(key, f"crash:{token}", text), session_key=key,
-                    platform=str(getattr(origin.platform, "value", origin.platform)), chat_id=origin.chat_id,
-                    thread_id=origin.thread_id, content=text, since=started, adapter_profile=profile)
-            if await self.async_session_store.clear_turn_active(key, token) and text:
-                ledgered += 1
-        return ledgered
-
-    def _crash_left_reply(self, history: list, started: float, origin) -> Optional[str]:
-        """What a crash-left turn owes, judged as live delivery would have: ``None`` when it never
-        persisted a final reply after *started*; ``""`` when nothing would have been presented (a
-        silence marker on a machinery turn or on a turn the adapter reported as not addressed to the
-        bot, a muted diagnostic wake); else the text to send, with any other bare silence marker
-        replaced by the same notice the live path sends."""
-        from gateway.platforms.base import _strip_media_directives
-        from gateway.response_filters import (
-            is_intentional_silence_response, is_machinery_display_kind, silence_allowed,
-        )
-        from gateway.run import _sanitize_gateway_final_response
-        from gateway.run_turn import _unexpected_silence_reply
-        from gateway.warning_notifications import diagnostic_turn_muted
-        from hermes_cli.timefmt import coerce_epoch
-        visible = [m for m in history if m.get("role") not in ("session_meta", "system")]
-        last = visible[-1] if visible else {}
-        if (last.get("role") != "assistant" or last.get("tool_calls") or not isinstance(last.get("content"), str)
-                or (coerce_epoch(last.get("timestamp")) or 0) < started):
-            return None
-        prompt = next((m for m in reversed(visible) if m.get("role") == "user"), {})
-        if is_machinery_display_kind(prompt.get("display_kind")):
-            try:  # the owning profile's display policy, as the adapter reads it at delivery
-                scope = self._media_delivery_scope_for_source(origin)
-            except Exception:
-                logger.debug("Crash-left reply: no routed scope for %s", origin.chat_id, exc_info=True)
-                scope = nullcontext()
-            with scope:
-                if diagnostic_turn_muted(prompt.get("display_metadata"), origin.platform):
-                    return ""
-        if is_intentional_silence_response(last["content"]):
-            silent_ok = silence_allowed(
-                prompt.get("display_kind"), (prompt.get("display_metadata") or {}).get("reply_expected"))
-            return "" if silent_ok else _unexpected_silence_reply()
-        return _strip_media_directives(_sanitize_gateway_final_response(origin.platform, last["content"])).strip() or None
 
     @staticmethod
     def _start_hosted_room_worker_sync():

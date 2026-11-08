@@ -391,16 +391,55 @@ async def deliver_settled(authority, admission_id):
             await _release_turn_marker(authority, held)
         return
     adapter, event, session_key, response, home = delivery
+    returned = False
+    event._ledgered_obligation_id = event._reply_spooled = None  # set by the ledgered send it reaches
+    event._attachments_owed = False  # set once the whole response is owed with its attachments
     try:
         with await _execution_scope(authority, home):
             await deliver_response(adapter, event, session_key, response)
+        returned = True
     except Exception:
-        logger.exception('Delivery of settled admission %s failed', admission_id)
+        logger.exception('Delivery of settled admission %s failed; its reply is written as owed', admission_id)
     finally:
         # Held until the send returns: an empty map means every settled reply was handed over.
         authority.pending_deliveries.pop(admission_id, None)
-        # The ledgered send already released the marker; an empty or failed send owes no more.
-        await _release_turn_marker(authority, event)
+        if returned:
+            # The ledgered send already released the marker; an empty or failed send owes no more.
+            await _release_turn_marker(authority, event)
+        elif event._attachments_owed:
+            pass  # the whole response is owed with its attachments (``deliver_response``)
+        elif event._ledgered_obligation_id is None and not event._reply_spooled:
+            # Raised or cancelled before the ledgered send took the reply into its custody (a ledger row
+            # or the owed-reply spool): it stays owed, at least once, never dropped with its marker. A raise
+            # after that hand-off is the ledger's: its row (and any refusal deadline) drives the retry; its
+            # attachments, if any, were owed by ``deliver_response``.
+            _owe_settled_reply(adapter, event, session_key, response, admission_id)
+
+
+def _owe_settled_reply(adapter, event, session_key, response, admission_id):
+    """Write a settled reply whose delivery raised as owed, through the adapter's own owed-reply path
+    (``_owe_unledgered_reply``: the delivery ledger, else its spool, then the retry worker; the turn's
+    marker is kept until that custody is durable). Spawned, so a cancellation cannot stop it. The text
+    is the response as committed, unextracted (the extraction may be what failed); if the failed delivery
+    had already handed it over or ledgered it, the retry is a duplicate, which is accepted. A response that
+    may carry attachments is owed with them (DS-MEDIA-01): its retry extracts and sends the files, never a
+    literal ``MEDIA:`` path as text."""
+    try:
+        text, _ttl = adapter._unwrap_ephemeral(response)
+        if not text:
+            return  # nothing was owed to the chat
+        if adapter._may_carry_attachments(text):
+            event._attachments_owed = True
+            adapter._spawn_ledger_task(adapter._owe_response_media(
+                event, session_key, text, 'settled delivery raised'))
+            return
+        delivery_adapter = adapter._final_delivery_adapter(event.source)
+        adapter._spawn_ledger_task(adapter._owe_unledgered_reply(
+            event, session_key, text, delivery_adapter, 'settled delivery raised'))
+    except Exception:
+        # Its marker stays: a restart recovers the turn (the boot ledger), as after a kill.
+        logger.error('Settled admission %s: its reply could not be written as owed; its turn marker stays',
+                     admission_id, exc_info=True)
 
 
 async def deliver_response(adapter, event, session_key, response):
@@ -411,11 +450,22 @@ async def deliver_response(adapter, event, session_key, response):
     extracted = await adapter._extract_response_content(text, event, session_key, is_ephemeral_response=ttl > 0)
     metadata = _mark_notify_metadata(_thread_metadata_for_event(event))
     results = []
-    if extracted.text_content:
-        await adapter._send_final_text(event, session_key, extracted.text_content,
-                                       metadata, ttl > 0, ttl, results.append)
-    await adapter._deliver_attachments(event, extracted, metadata, anything_sent=bool(results),
-                                       record_delivery=results.append)
+    text_returned = False
+    try:
+        if extracted.text_content:
+            await adapter._send_final_text(event, session_key, extracted.text_content,
+                                           metadata, ttl > 0, ttl, results.append)
+        text_returned = True
+    finally:
+        if (not text_returned and (extracted.images or extracted.media_files or extracted.local_files)
+                and not adapter._ledger_skips(event, ttl > 0)):
+            # Its attachments were never attempted (DS-MEDIA-01): the whole response is owed with them.
+            event._attachments_owed = True
+            adapter._spawn_ledger_task(adapter._owe_response_media(
+                event, session_key, extracted.pre_extract, 'final text send raised', gated=True))
+    # A failed or raising attachment keeps the whole response owed with it (``_deliver_attachments_owed``).
+    await adapter._deliver_attachments_owed(event, session_key, extracted, metadata, anything_sent=bool(results),
+                                            record_delivery=results.append, is_ephemeral_response=ttl > 0)
 
 
 async def dispatch_shared_busy(adapter, event, session_key, *, durable=False):

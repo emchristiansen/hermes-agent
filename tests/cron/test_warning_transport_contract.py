@@ -83,7 +83,9 @@ def test_warning_policy_at_real_transport_boundary(tmp_path, monkeypatch, loop_t
     muted = setting is True and for_failure
     assert sent == ([] if muted or lane.startswith("standalone") else [("discord", "fixture", payload)])
     assert fallbacks == ([] if muted or lane not in ("standalone", "standalone-async", "native-fallback") else [("discord", "fixture", payload)])
-    expected = "suppressed" if muted else "failed" if lane == "relay-failure" else "delivered"
+    # A relay that raised is an uncertain send, not a refusal: the row stays owed (``pending``) and
+    # is resent after its backoff -- at least once, duplicates accepted (Eric's instruction for t_034a540c).
+    expected = "suppressed" if muted else "pending" if lane == "relay-failure" else "delivered"
     assert delivery_queue.get_status("run")["status"] == expected
     # Duplicate category and policy changes cannot overwrite durable SQL queue outcomes.
     (tmp_path / "config.yaml").write_text("display: {suppress_warning_notifications: false}\n")

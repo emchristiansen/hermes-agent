@@ -132,7 +132,8 @@ class TestMissingProviderKeyBlocks:
 
         def fake_deliver(execution_id, job, content, **kwargs):
             deliveries.append(content)
-            return {"status": "pending"}
+            # The real enqueue's return: the queued row, with the content and failure flag it holds.
+            return {"status": "pending", "content": content, "for_failure": kwargs.get("for_failure", False)}
 
         with cron_jobs.use_cron_store(tmp_path):
             cron_jobs.save_jobs([job])
@@ -264,7 +265,8 @@ class TestOptOut:
 
         def fake_deliver(execution_id, job, content, **kwargs):
             deliveries.append(content)
-            return {"status": "pending"}
+            # The real enqueue's return: the queued row, with the content and failure flag it holds.
+            return {"status": "pending", "content": content, "for_failure": kwargs.get("for_failure", False)}
 
         with cron_jobs.use_cron_store(tmp_path):
             cron_jobs.save_jobs([job])

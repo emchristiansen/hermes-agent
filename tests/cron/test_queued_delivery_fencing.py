@@ -26,7 +26,7 @@ def test_claim_stolen_after_the_ownership_sample_queues_no_ghost_send(tmp_path, 
     assert execution["status"] == "failed"
 
 
-def test_dead_drain_owner_settles_the_run_it_fenced_unknown(tmp_path, monkeypatch):
+def test_dead_drain_owner_send_is_resent_and_settles_the_run(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     monkeypatch.setattr(scheduler, "run_job", lambda job, **kw: (True, "raw", "the result", None))
     job = jobs.create_job(prompt="p", schedule="every 1h", deliver="telegram:fixture")
@@ -39,11 +39,12 @@ def test_dead_drain_owner_settles_the_run_it_fenced_unknown(tmp_path, monkeypatc
         conn.execute("UPDATE deliveries SET owner_process_id='gone', owner_pid=999999 "
                      "WHERE execution_id=?", (execution["id"],))
     sent = []
+    monkeypatch.setattr(delivery_queue, "RETRY_BACKOFF_SECONDS", (0.0,))
     delivery_queue.drain(lambda *args: sent.append(args))
     saved = jobs.get_job(job["id"])
-    assert sent == [], "an uncertain send is never retried"
-    assert saved["last_status"] == "delivery_failed" and "unknown" in saved["last_delivery_error"]
-    assert executions.get_execution(execution["id"])["delivery_outcome"] == "failed"
+    assert len(sent) == 1, "an uncertain send is resent (at least once)"
+    assert saved["last_status"] == "ok" and not saved["last_delivery_error"]
+    assert executions.get_execution(execution["id"])["delivery_outcome"] == "delivered"
 
 
 def test_origin_with_no_resolvable_target_is_not_configured_never_delivered(tmp_path, monkeypatch):

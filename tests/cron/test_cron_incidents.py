@@ -57,7 +57,8 @@ def _tick_failing(job, tmp_path, deliveries, error="boom unrelated", *, settle=F
         deliveries.append(content)
         if settle and kwargs.get("for_failure"):
             sched._mark_incident_alerted(jb.get("_failure_incident_id"))
-        return {"status": "pending"}
+        # The real enqueue's return: the queued row, with the content and failure flag it holds.
+        return {"status": "pending", "content": content, "for_failure": kwargs.get("for_failure", False)}
 
     with cron_jobs.use_cron_store(tmp_path), \
          patch("cron.scheduler._hermes_home", tmp_path), \

@@ -314,16 +314,18 @@ def test_restart_after_a_pending_redirect_still_gets_the_restart_notice():
 ])
 def test_automation_turn_the_owner_stop_interrupted_is_never_asked_to_resend(cause, row):
     """#134889 GW-20: nobody sent an unattended turn, so the owner-stop notice is the neutral
-    automation copy (GW-10's rule), never "Send your message again"."""
-    from agent.turn_failure_copy import AUTOMATION_INTERRUPTED_NOTICE
+    automation copy (GW-10's rule), never "Send your message again". A cron run is not run again; an
+    automation message is queued again (G3, at-least-once delivery) and its copy says so."""
+    from agent.turn_failure_copy import AUTOMATION_INTERRUPTED_NOTICE, AUTOMATION_REDELIVERED_NOTICE
     stream = _Stream()
     live = SimpleNamespace(controls=SimpleNamespace(snapshot=lambda *a: None), event_stream=stream)
     _publish_completion(SimpleNamespace(runner=None), live, SimpleNamespace(session_id='s'),
                         {'admission_id': 'adm-1', 'request_id': 'sub-1', **row},
                         {'outcome': 'interrupted'}, '', _cause(cause))
     (frame,) = stream.frames
-    assert frame['warning'] == AUTOMATION_INTERRUPTED_NOTICE
-    assert 'again' not in frame['warning'].replace('not run again', '')
+    expected = AUTOMATION_INTERRUPTED_NOTICE if row['principal_id'] == 'cron-owner' else AUTOMATION_REDELIVERED_NOTICE
+    assert frame['warning'] == expected
+    assert 'send' not in frame['warning'].lower()
 
 
 def _settle_on_real_store(tmp_path, cause, principal='person', payload=None):

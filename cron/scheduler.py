@@ -30,7 +30,7 @@ except ImportError:
     except ImportError:
         msvcrt = None
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Protocol, Union
+from typing import Any, Callable, Dict, List, NamedTuple, Optional, Protocol, Union
 
 # Must precede repo-level imports: standalone invocations (e.g. module reload after
 # `hermes update`) otherwise fail with ModuleNotFoundError for hermes_time et al.
@@ -522,6 +522,7 @@ from cron.executions import (
     recover_interrupted_executions, settle_unstarted_execution, terminalize_dead_owner)
 from cron.scheduler_liveness import ExecutionProgressStamper, _inactivity_watchdog_loop
 from cron.scheduler_bookkeeping import _classify_delivery_outcome
+from cron.owed_custody import clear_owed_send as _clear_owed_delivery, keep_owed_send as _keep_owed_delivery, send_kept_directly
 
 # Response marker that suppresses delivery (output is still saved locally for audit).
 SILENT_MARKER = "[SILENT]"
@@ -1364,8 +1365,9 @@ def _reclaim_fds_best_effort() -> None:
         apply_nofile_soft_limit(None)
 
 
-def drain_delivery_queue(adapters, loop) -> int:
-    """Send queued worker results through this gateway's live adapters."""
+def drain_delivery_queue(adapters, loop, *, execution_id: Optional[str] = None) -> int:
+    """Send queued worker results through this gateway's live adapters (only *execution_id*'s
+    row when given: ``_send_queued_now``)."""
     from cron.delivery_queue import _path, drain
 
     # Only restart-safe workers create the queue file.  Every gateway (macOS,
@@ -1373,6 +1375,8 @@ def drain_delivery_queue(adapters, loop) -> int:
     # open/create entirely until a worker has actually queued something.
     if not _path().exists():
         return 0
+    from cron.uncertain_send import queue_outcome
+
     def send(queued_job, queued_content, queued_for_failure):
         error = _deliver_result(
             queued_job, queued_content, adapters=adapters, loop=loop,
@@ -1383,9 +1387,10 @@ def drain_delivery_queue(adapters, loop) -> int:
         if (not error and queued_for_failure
                 and not queued_job.get("_notification_all_targets_suppressed")):
             _mark_incident_alerted(queued_job.get("_failure_incident_id"))
-        return error
+        # Refused (held), refused for a platform's wait, policy-dropped, or else uncertain: resent.
+        return queue_outcome(queued_job, error)
 
-    return drain(send)
+    return drain(send, execution_id=execution_id)
 
 
 _DEFAULT_SCRIPT_TIMEOUT = 3600  # seconds (1 hour)
@@ -3132,8 +3137,9 @@ def _save_compose_deliver(
         and not _resolve_delivery_targets(job, for_failure=not d.success)
     )
     execution_id = job.get('execution_id')
-    if execution_id and not job.get('no_agent'):
-        from cron.delivery_queue import enqueue
+    if execution_id:
+        # Every result with its execution id goes through the durable queue, a no_agent script's too:
+        # a returned or raised send error is then resent (at least once), never booked terminal.
         # Nothing to send: an origin-less job is ``not_configured``, never a queued "delivery".
         if d.unresolved_origin or _normalize_deliver_value(
                 _delivery_lane_value(job, for_failure=not d.success)) == "local":
@@ -3146,10 +3152,26 @@ def _save_compose_deliver(
         with fence.side_effect_fence() as owns_delivery:
             if not owns_delivery:
                 raise _FireClaimLostDuringSideEffect
-            queued = enqueue(execution_id, queued_job, deliver_content, for_failure=not d.success)
+            try:
+                # Under its own key when the execution's slot already holds another of its sends (a
+                # crash notice queued before this result was recovered): never that row in its place.
+                key, queued = _enqueue_obligation("result", str(execution_id), queued_job, deliver_content,
+                                                  for_failure=not d.success)
+            except Exception as queue_exc:
+                # The result itself (not a crash notice about the queue) stays owed: its run's ledger
+                # row keeps it with its job snapshot, and a later tick queues it.
+                logger.error("Job %s: result could not be queued", job["id"], exc_info=True)
+                d.delivery_attempted = True
+                _keep_or_send_refused_result(d, job, queued_job, deliver_content, queue_exc,
+                                             adapters=adapters, loop=loop)
+                return
             # The queue owns this send even if subsequent bookkeeping fails.
             d.delivery_attempted = True
         job['last_delivery_queued'] = {'canonical': {'status': queued['status'], 'execution_id': execution_id}}
+        if job.get('no_agent'):
+            # A script's result was sent inline before it was queued: keep sending it from here at
+            # once; the bookkeeping reads the drain's settled outcome.
+            _send_queued_now(job, key=key, for_failure=not d.success, adapters=adapters, loop=loop)
         return
     try:
         with fence.side_effect_fence() as owns_delivery:
@@ -3172,6 +3194,28 @@ def _save_compose_deliver(
         logger.error("Delivery failed for job %s: %s", job["id"], de)
 
 
+def _keep_or_send_refused_result(d, job: dict, queued_job: dict, content: str, queue_exc: Exception, *,
+                                 adapters, loop) -> None:
+    """The delivery queue refused a completed run's result. Keep the exact result and its job snapshot
+    on the run's ledger row (booked ``delivery_queued``, queued by a later tick); if the row refuses
+    too, send it directly and report a failure as NOT durably owed."""
+    execution_id = str(job["execution_id"])
+    queue_error = f"{type(queue_exc).__name__}: {queue_exc}"
+    keep_error = _keep_owed_delivery("result", execution_id, queued_job, content, for_failure=not d.success)
+    if keep_error is None:
+        job['last_delivery_queued'] = {'canonical': {'status': 'pending', 'execution_id': execution_id}}
+        return
+    try:
+        d.delivery_error = _deliver_result(job, content, adapters=adapters, loop=loop, for_failure=not d.success)
+    except Exception as exc:
+        logger.error("Job %s: direct send of the refused result raised", job["id"], exc_info=True)
+        d.delivery_error = str(exc)
+    if d.delivery_error:
+        d.delivery_error = (f"result NOT durably owed (delivery queue: {queue_error}; run ledger: "
+                            f"{keep_error}); direct send failed: {d.delivery_error}")
+        logger.error("Job %s: %s; result text: %s", job["id"], d.delivery_error, content)
+
+
 def _deliver_crash_failure(
     job: dict, err_text: str, *, adapters, loop,
 ) -> tuple[Optional[str], str]:
@@ -3181,20 +3225,31 @@ def _deliver_crash_failure(
     incident_acked, failure_incident_id = _upsert_incident_for_failure(job, err_text)
     if incident_acked:
         return None, "suppressed_acked"
-    delivery_error = None
-    try:
-        delivery_error = _deliver_result(
-            job,
-            # Same text as the normal failure delivery: this run also counts toward
-            # failure_streak, so the nudge must leave through here too.
-            _summarize_cron_failure_for_delivery(job, err_text) + _failure_streak_nudge(job),
-            adapters=adapters,
-            loop=loop,
-            for_failure=True,
-        )
+    # Same text as the normal failure delivery: this run also counts toward
+    # failure_streak, so the nudge must leave through here too.
+    content = _summarize_cron_failure_for_delivery(job, err_text) + _failure_streak_nudge(job)
+    custody = _queue_crash_failure(
+        job, content, failure_incident_id, normalized_deliver, adapters=adapters, loop=loop)
+    if custody.outcome is not None:
+        return None, custody.outcome
+    kept = custody.queue_error and custody.keep_error is None
+
+    def send() -> Optional[str]:
+        return _deliver_result(job, content, adapters=adapters, loop=loop, for_failure=True)
+    try:  # A kept notice goes only to the recipients kept with it, and leaves custody once sent there.
+        delivery_error = send_kept_directly("failure-notice", str(job["execution_id"]), job, send) if kept else send()
     except Exception as delivery_exc:
         delivery_error = str(delivery_exc)
         logger.error("Delivery failed for job %s: %s", job["id"], delivery_exc)
+    if kept and delivery_error:
+        # Still owed: the run's ledger row holds it; a later tick queues it once the queue takes writes.
+        return (f"failure notice owed: the delivery queue refused it ({custody.queue_error}); kept on "
+                f"the run's ledger row for a later tick to queue; direct send failed: {delivery_error}"), "queued"
+    elif custody.queue_error and delivery_error:
+        # Every store refused: say so instead of booking an ordinary failed send.
+        delivery_error = (f"failure notice NOT durably owed (delivery queue: {custody.queue_error}; run "
+                          f"ledger: {custody.keep_error}); direct send failed: {delivery_error}")
+        logger.error("Job %s: %s; notice text: %s", job["id"], delivery_error, content)
     unresolved_origin = bool(
         not delivery_error
         and normalized_deliver == "origin"
@@ -3209,6 +3264,107 @@ def _deliver_crash_failure(
         _mark_incident_alerted(failure_incident_id)
     return delivery_error, delivery_outcome
 
+
+
+class _NoticeCustody(NamedTuple):
+    """What ``_queue_crash_failure`` secured for a crash notice."""
+    outcome: Optional[str] = None       # ledger outcome once queued (``queued`` while still owed)
+    queue_error: Optional[str] = None   # why the delivery queue refused it
+    keep_error: Optional[str] = None    # why the run's ledger row could not keep it either
+
+
+def _enqueue_obligation(kind: str, execution_id: str, queued_job: dict, content: str, *,
+                        for_failure: bool, binding: Optional[dict] = None) -> tuple[str, dict]:
+    """Queue one send of an execution (*kind* ``result`` or ``failure-notice``) under the execution's
+    own key, or -- when that slot already holds another delivery of the execution (its other send, or
+    that send's tombstone) -- under this send's own key within the same execution
+    (``delivery_queue.obligation_key``), never overwriting that row or its history. Returns ``(key,
+    row)``; raises when the queue cannot be written. *binding*: recipients it is already bound to."""
+    from cron.delivery_queue import enqueue, obligation_key
+    key, bound = str(execution_id), {"binding": binding} if binding else {}
+    queued = enqueue(key, queued_job, content, for_failure=for_failure, **bound)
+    if queued.get("content") != content or bool(queued.get("for_failure")) != bool(for_failure):
+        key = obligation_key(key, kind)
+        queued = enqueue(key, queued_job, content, for_failure=for_failure, **bound)
+    return key, queued
+
+
+def requeue_kept_deliveries() -> int:
+    """Queue every send this profile's run ledger kept while the delivery queue refused writes
+    (``_keep_owed_delivery``) -- exact text, original job snapshot, real execution id -- then drop it
+    from the row. Runs before the tick's drain; a queue still refusing leaves them kept for a later
+    tick. Each kept send is tried on its own, so one that cannot be queued never holds back the
+    others. No job runs again. Returns how many were queued."""
+    from cron.delivery_outcome import settle_quietly
+    from cron.executions import owed_deliveries
+
+    queued_count = 0
+    for execution_id, kind, payload in owed_deliveries():
+        try:
+            _enqueue_obligation(kind, execution_id, payload["job"], payload["content"],
+                                for_failure=bool(payload.get("for_failure")), binding=payload.get("binding"))
+        except Exception:
+            logger.warning("Kept cron %s of execution %s not queued yet; kept for a later tick", kind,
+                           execution_id, exc_info=True)
+            continue
+        _clear_owed_delivery(execution_id, kind)
+        # Another process's drain may have sent it before the clear, while it still read as kept.
+        settle_quietly(payload["job"].get("id"), execution_id)
+        queued_count += 1
+    return queued_count
+
+
+def _queue_crash_failure(job: dict, content: str, failure_incident_id, normalized_deliver: str, *,
+                         adapters, loop) -> _NoticeCustody:
+    """Hand a crashed run's failure notice to the durable delivery queue under the run's own execution
+    id (``_enqueue_obligation``), as a completed run's notice is, then send it from here at once
+    (``_send_queued_now``): a returned or raised send error is resent (at least once) instead of booked
+    terminal, and the drain marks the incident alerted once it is sent.
+
+    When the queue cannot be written, the exact notice, its job snapshot and recipients are kept on the
+    run's ledger row (``_keep_owed_delivery``) for a later tick to queue, and the caller also sends it
+    directly to those recipients (``send_kept_directly``); only when the row refuses too is it not
+    durably owed. Nothing to queue (no execution id, a local or unresolved lane): sent directly."""
+    execution_id = job.get("execution_id")
+    if not execution_id or normalized_deliver == "local" or (
+            normalized_deliver == "origin" and not _resolve_delivery_targets(job, for_failure=True)):
+        return _NoticeCustody()
+    queued_job = dict(job)
+    if failure_incident_id:
+        queued_job["_failure_incident_id"] = failure_incident_id
+    try:
+        key, queued = _enqueue_obligation("failure-notice", str(execution_id), queued_job, content,
+                                          for_failure=True)
+    except Exception as exc:
+        logger.error("Job %s: failure notice could not be queued", job["id"], exc_info=True)
+        return _NoticeCustody(queue_error=f"{type(exc).__name__}: {exc}", keep_error=_keep_owed_delivery(
+            "failure-notice", str(execution_id), queued_job, content, for_failure=True))
+    job["last_delivery_queued"] = {"canonical": {"status": queued["status"], "execution_id": execution_id,
+                                                 "delivery_key": key}}
+    _send_queued_now(job, key=key, for_failure=True, adapters=adapters, loop=loop)
+    from cron.delivery_outcome import settled_outcome
+    return _NoticeCustody(outcome=settled_outcome(key) or "queued")
+
+
+def _send_queued_now(job: dict, *, key: Optional[str] = None, for_failure: bool, adapters, loop) -> None:
+    """First attempt at the row this process just queued for *job*'s execution (under *key*, its
+    own queue key, when that differs from the execution id), through the adapters
+    a direct send would have used: the notice leaves now, as it did before it was queued, even where
+    no gateway drain covers this profile's queue. Failure leaves the row owed for the next drain (at
+    least once). A restart-safe worker leaves its own row to the gateway when a target needs live
+    adapters: there its ``_deliver_result`` would wait on the very row it holds."""
+    execution_id = str(job["execution_id"])
+    from cron.scheduler_delivery import BOT_CHAT_PLATFORM
+
+    try:
+        if os.environ.get("_HERMES_CRON_EXTERNAL_WORKER") == execution_id and adapters is None and any(
+                target["platform"] != BOT_CHAT_PLATFORM
+                for target in _resolve_delivery_targets(job, for_failure=for_failure)):
+            return
+        drain_delivery_queue(adapters, loop, execution_id=key or execution_id)
+    except Exception:
+        logger.warning("Cron delivery %s: first send attempt failed; left queued for the drain",
+                       execution_id, exc_info=True)
 
 
 def _install_fire_secret_scope() -> tuple[contextvars.Token, Optional[contextvars.Token]]:

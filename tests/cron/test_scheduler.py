@@ -1364,121 +1364,6 @@ class TestRunJobSkillBacked:
         assert error is None
         assert final_response == "ok"
 
-class TestSilentDelivery:
-    """Verify that [SILENT] responses suppress delivery while still saving output."""
-
-    def _make_job(self):
-        return {
-            "id": "monitor-job",
-            "name": "monitor",
-            "deliver": "origin",
-            "origin": {"platform": "telegram", "chat_id": "123"},
-        }
-
-    def test_silent_response_suppresses_delivery(self):
-        with patch("cron.scheduler.get_due_jobs", return_value=[self._make_job()]), \
-             patch("cron.scheduler.claim_job_for_fire", return_value=True), \
-             patch("cron.scheduler.run_job", return_value=(True, "# output", "[SILENT]", None)), \
-             patch("cron.scheduler.save_job_output", return_value="/tmp/out.md"), \
-             patch("cron.delivery_queue.enqueue", return_value={"status": "queued"}) as deliver_mock, \
-             patch("cron.scheduler.mark_job_run"):
-            from cron.scheduler import tick
-            tick(verbose=False)
-        deliver_mock.assert_not_called()
-
-    def test_silent_trailing_suppresses_delivery(self):
-        """Agent appended [SILENT] after explanation text — must still suppress."""
-        response = "2 deals filtered out (like<10, reply<15).\n\n[SILENT]"
-        with patch("cron.scheduler.get_due_jobs", return_value=[self._make_job()]), \
-             patch("cron.scheduler.claim_job_for_fire", return_value=True), \
-             patch("cron.scheduler.run_job", return_value=(True, "# output", response, None)), \
-             patch("cron.scheduler.save_job_output", return_value="/tmp/out.md"), \
-             patch("cron.delivery_queue.enqueue", return_value={"status": "queued"}) as deliver_mock, \
-             patch("cron.scheduler.mark_job_run"):
-            from cron.scheduler import tick
-            tick(verbose=False)
-        deliver_mock.assert_not_called()
-
-    def test_silent_is_case_insensitive(self):
-        with patch("cron.scheduler.get_due_jobs", return_value=[self._make_job()]), \
-             patch("cron.scheduler.claim_job_for_fire", return_value=True), \
-             patch("cron.scheduler.run_job", return_value=(True, "# output", "[silent] nothing new", None)), \
-             patch("cron.scheduler.save_job_output", return_value="/tmp/out.md"), \
-             patch("cron.delivery_queue.enqueue", return_value={"status": "queued"}) as deliver_mock, \
-             patch("cron.scheduler.mark_job_run"):
-            from cron.scheduler import tick
-            tick(verbose=False)
-        deliver_mock.assert_not_called()
-
-    def test_bracketless_silent_variants_suppress(self):
-        """Bracketless near-markers the model emits when it drops brackets
-        must still suppress delivery (#51438, #46917)."""
-        from cron.scheduler import tick
-        for marker in ("SILENT", "NO_REPLY", "NO REPLY", "no_reply"):
-            with patch("cron.scheduler.get_due_jobs", return_value=[self._make_job()]), \
-             patch("cron.scheduler.claim_job_for_fire", return_value=True), \
-                 patch("cron.scheduler.run_job", return_value=(True, "# output", marker, None)), \
-                 patch("cron.scheduler.save_job_output", return_value="/tmp/out.md"), \
-                 patch("cron.delivery_queue.enqueue", return_value={"status": "queued"}) as deliver_mock, \
-                 patch("cron.scheduler.mark_job_run"):
-                tick(verbose=False)
-            deliver_mock.assert_not_called()
-
-    def test_report_quoting_marker_mid_sentence_still_delivers(self):
-        """A genuine report that merely mentions the token mid-sentence must
-        be delivered — the old substring check wrongly swallowed it."""
-        response = "I considered staying [SILENT] but here is the summary: 3 items merged."
-        with patch("cron.scheduler.get_due_jobs", return_value=[self._make_job()]), \
-             patch("cron.scheduler.claim_job_for_fire", return_value=True), \
-             patch("cron.scheduler.run_job", return_value=(True, "# output", response, None)), \
-             patch("cron.scheduler.save_job_output", return_value="/tmp/out.md"), \
-             patch("cron.delivery_queue.enqueue", return_value={"status": "queued"}) as deliver_mock, \
-             patch("cron.scheduler.mark_job_run"):
-            from cron.scheduler import tick
-            tick(verbose=False)
-        deliver_mock.assert_called_once()
-
-    def test_failed_job_always_delivers(self):
-        """Failed jobs deliver regardless of [SILENT] in output."""
-        with patch("cron.scheduler.get_due_jobs", return_value=[self._make_job()]), \
-             patch("cron.scheduler.claim_job_for_fire", return_value=True), \
-             patch("cron.scheduler.run_job", return_value=(False, "# output", "", "some error")), \
-             patch("cron.scheduler.save_job_output", return_value="/tmp/out.md"), \
-             patch("cron.delivery_queue.enqueue", return_value={"status": "queued"}) as deliver_mock, \
-             patch("cron.scheduler.mark_job_run"):
-            from cron.scheduler import tick
-            tick(verbose=False)
-        deliver_mock.assert_called_once()
-
-    def test_output_saved_even_when_delivery_suppressed(self):
-        with patch("cron.scheduler.get_due_jobs", return_value=[self._make_job()]), \
-             patch("cron.scheduler.claim_job_for_fire", return_value=True), \
-             patch("cron.scheduler.run_job", return_value=(True, "# full output", "[SILENT]", None)), \
-             patch("cron.scheduler.save_job_output") as save_mock, \
-             patch("cron.delivery_queue.enqueue", return_value={"status": "queued"}) as deliver_mock, \
-             patch("cron.scheduler.mark_job_run"):
-            save_mock.return_value = "/tmp/out.md"
-            from cron.scheduler import tick
-            tick(verbose=False)
-        save_mock.assert_called_once_with("monitor-job", "# full output")
-        deliver_mock.assert_not_called()
-
-    def test_whitespace_only_response_is_marked_failed_not_delivered(self):
-        """Whitespace-only final responses should behave like empty responses."""
-        with patch("cron.scheduler.get_due_jobs", return_value=[self._make_job()]), \
-             patch("cron.scheduler.claim_job_for_fire", return_value=True), \
-             patch("cron.scheduler.run_job", return_value=(True, "# output", "   \n\t  ", None)), \
-             patch("cron.scheduler.save_job_output", return_value="/tmp/out.md"), \
-             patch("cron.delivery_queue.enqueue", return_value={"status": "queued"}) as deliver_mock, \
-             patch("cron.scheduler.mark_job_run") as mark_mock:
-            from cron.scheduler import tick
-            tick(verbose=False)
-
-        deliver_mock.assert_not_called()
-        assert mark_mock.call_args.kwargs["execution_id"]
-        mark_mock.assert_called_once()
-        assert mark_mock.call_args[0][:2] == ("monitor-job", False)
-
 class TestOneShotDispatchClaim:
     """run_one_job must claim a finite one-shot's dispatch BEFORE run_job so a
     tick that dies mid-execution can't re-fire it forever (issue #38758)."""
@@ -1796,8 +1681,9 @@ class TestParallelTick:
 class TestDeliverResultTimeoutCancelsFuture:
     """When the live adapter's confirmation outlasts the wait, the outcome depends on whether the
     send had STARTED on the gateway loop. Started: it is in flight (a paced multi-chunk send can
-    legitimately outlast the wait) — leave it running and skip the standalone fallback, which would
-    duplicate it (#38922). Never started (wedged loop): nothing was sent, so fall through to
+    legitimately outlast the wait) — leave it running, stack no standalone send on it now (#38922),
+    and report it unconfirmed so the queue resends it (G3B-LIVE-TIMEOUT-01: never assumed delivered;
+    a duplicate is accepted). Never started (wedged loop): nothing was sent, so fall through to
     standalone or the message is silently dropped. ``future.cancel()`` cannot tell the two apart:
     a run_coroutine_threadsafe future stays PENDING until done, so cancel() returns True mid-send
     and kills it — these tests drive a real loop for that reason.
@@ -1820,10 +1706,11 @@ class TestDeliverResultTimeoutCancelsFuture:
             result = _deliver_result(job, "Hello world", adapters={Platform.TELEGRAM: adapter}, loop=loop)
         return result, standalone_send
 
-    def test_in_flight_send_outlasting_the_wait_keeps_running_and_is_not_duplicated(self, monkeypatch):
+    def test_in_flight_send_outlasting_the_wait_keeps_running_and_stays_owed(self, monkeypatch):
         import asyncio
         import threading
-        import time
+
+        from tests.waiting import wait_until
 
         loop = asyncio.new_event_loop()
         threading.Thread(target=loop.run_forever, daemon=True).start()
@@ -1839,10 +1726,10 @@ class TestDeliverResultTimeoutCancelsFuture:
         adapter.send = slow_send
         try:
             result, standalone_send = self._deliver(monkeypatch, adapter, loop)
-            time.sleep(0.6)
+            wait_until(lambda: "finished" in events, what="the in-flight send to run to its end")
         finally:
             loop.call_soon_threadsafe(loop.stop)
-        assert result is None, f"expected the in-flight send to count as delivered, got {result!r}"
+        assert result and "still in flight" in result, f"an unconfirmed send is not delivered, got {result!r}"
         standalone_send.assert_not_awaited()
         assert events == ["started", "finished"], "the in-flight send must not be cancelled mid-way"
 

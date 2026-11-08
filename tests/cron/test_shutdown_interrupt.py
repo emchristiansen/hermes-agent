@@ -17,6 +17,12 @@ from unittest.mock import patch
 import pytest
 
 
+def _queued_row(execution_id, job, content, **kwargs):
+    """A stand-in for ``cron.delivery_queue.enqueue`` returning what the real one does: the queued row,
+    with the content and failure flag it holds."""
+    return {"status": "pending", "content": content, "for_failure": kwargs.get("for_failure", False)}
+
+
 @pytest.fixture(autouse=True)
 def _reset_scheduler_state():
     """Every test starts from a clean slate and leaves one behind, since
@@ -590,7 +596,7 @@ class TestRunOneJobHonoursInterruptedFlag:
                  return_value="This run was interrupted.",
              ) as mock_summarize, \
              patch("cron.scheduler._is_cron_silence_response", return_value=False), \
-             patch("cron.delivery_queue.enqueue", return_value={"status": "pending"}) as mock_deliver, \
+             patch("cron.delivery_queue.enqueue", side_effect=_queued_row) as mock_deliver, \
              patch("cron.scheduler.mark_job_run"):
             result = sched.run_one_job(job)
 

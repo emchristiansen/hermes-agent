@@ -119,7 +119,16 @@ OpenAI API-to-local session affinity; those remain separate integration paths.
   historical pre-extension sessions without a receipt are not silently treated as CLI.
 - Never-started queued local inputs resume through the same authority FIFO after bootstrap
   readiness. Interrupted started inputs become `unknown`, are never replayed, and pause
-  their followers. Reattachment can inspect the unknown snapshot without running it.
+  their followers; an unattended automation message instead settles and is queued again at the
+  FIFO tail, at least once (`gateway/session_unattended_unknown.py`). A lost Bot Chat delivery is first
+  offered to Bot Chat's own recovery (`recover_lost_delivery`) before it settles: a bound retry lets the
+  receipt follow it to the reply, and an already selected answer settles it with nothing re-run. Only
+  a well-formed `NotEligible` falls back to the ordinary copy, whose reply has no receipt route.
+  Anything else keeps the row `unknown`. Where the authority's claim steps past its deferrals, a failed
+  recovery first closes the lost turn's transcript (so no later input merges into it) and is deferred
+  on the authority's backoff while the session's later inputs move; otherwise a storage fault is
+  retried in place and the session's later inputs wait behind it. A cron run or Kanban attempt
+  settles without a copy. Reattachment can inspect the unknown snapshot without running it.
 - Compression publication atomically advances the receipt's private `entry.session_id` and
   route alongside the child transcript. The receipt retains its creation `session_id`, policy,
   principal/profile binding, and explicit approved `lineage`. Recovery validates compression

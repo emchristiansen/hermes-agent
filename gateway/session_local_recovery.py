@@ -357,15 +357,29 @@ def local_receipt_ids(authority):
             'SELECT key FROM state_meta WHERE key LIKE ?', (POLICY_PREFIX + '%',))]
 
 
+def _awaits_a_person(row) -> bool:
+    """Whether ``row`` keeps a restarted owner from scheduling its session's drain: an ``unknown`` turn
+    only a person may resolve (one a person submitted, ``is_unattended``). Every other ``unknown`` row
+    is no person's to resolve, so the drain is scheduled for it and for everything queued behind it:
+    * an owed owner-restart result (boot could not publish it): the drain settles it once published;
+    * a lost unattended message, a lost correlated Bot Chat delivery included, that boot left
+      ``unknown`` (``settle_recovered_unattended`` could not settle it, or does not settle that kind):
+      the drain recovers it (``settle_unattended_unknown``: Bot Chat's own recovery for a correlated
+      delivery, its worker custody and storage-fault retries included) and the messages behind it run.
+    Without this, a message queued behind it before the restart waits for new input that may never
+    come (G3A-BOOT-01)."""
+    if row['status'] != 'unknown' or row['outcome'] == OWNER_RESTART:
+        return False
+    from gateway.session_unattended_unknown import is_unattended
+    return not is_unattended(row)
+
+
 def recover_local_sessions(authority, *, schedule=False):
     for sid in local_receipt_ids(authority):
         try:
             ref = restore_local_session(authority, sid)
             pending = list_session_admissions(authority.db, session_id=sid)
-            # An owed owner-restart result (boot could not publish it) is no person's to resolve:
-            # the drain settles it once published (``settle_unattended_unknown``).
-            if schedule and pending and not any(row['status'] == 'unknown' and row['outcome'] != OWNER_RESTART
-                                                for row in pending):
+            if schedule and pending and not any(_awaits_a_person(row) for row in pending):
                 authority._schedule(ref)
         except (_ReceiptRefused, _CatchUpPending):
             continue  # logged: the check that refused it, or the catch-up handed to a worker

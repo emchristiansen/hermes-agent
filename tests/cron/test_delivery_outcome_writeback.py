@@ -1,8 +1,8 @@
 """A queued cron delivery's real outcome is written back onto the run that queued it.
 
 The in-process run hands its send to the durable queue and books ``delivery_queued`` /
-ledger ``queued``. Once a gateway drain sends or refuses it, the job and the ledger must
-say what actually happened (main's inline ``ok``/``delivered`` and ``delivery_failed``/
+ledger ``queued``. Once a gateway drain sends it, or puts it back for a resend after an error,
+the job and the ledger must say what actually happened (main's inline ``ok``/``delivered`` and ``delivery_failed``/
 ``failed`` + error) — including when the drain wins the race against the run's own
 bookkeeping write.
 """
@@ -52,6 +52,10 @@ def test_drained_delivery_outcome_is_written_back(tmp_path, monkeypatch, transpo
         assert (saved["last_status"], saved["last_delivery_error"]) == ("ok", None)
         assert row["delivery_outcome"] == "delivered"
     else:
-        assert saved["last_status"] == "delivery_failed"
+        # Not a whole-chat refusal, so the send is uncertain (at least once, t_034a540c): still owed and
+        # resent; the run says why meanwhile (whichever side's write lands last).
+        assert saved["last_status"] == "delivery_queued"
         assert "transport refused" in saved["last_delivery_error"]
-        assert row["delivery_outcome"] == "failed"
+        assert row["delivery_outcome"] == "queued"
+        from cron import delivery_queue
+        assert delivery_queue.get_status(row["id"])["status"] == "pending"

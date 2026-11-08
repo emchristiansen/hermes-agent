@@ -491,6 +491,142 @@ async def test_unclean_restart_delivers_a_persisted_unledgered_reply_instead_of_
     _close_store_db(store)
 
 
+@pytest.mark.asyncio
+async def test_unclean_restart_ledgers_every_other_reply_when_one_ledger_write_fails(tmp_path, monkeypatch):
+    """G4 (t_034a540c, at-least-once): a ledger write refused for one crash-left reply must not keep
+    the other persisted replies from their redelivery; the refused one's exact persisted reply goes to
+    the owed-reply spool instead (owner8288 crash window 2), so it is not answered afresh either."""
+    import gateway.delivery_ledger as dl
+    from gateway.delivery_ledger import sweep_recoverable
+
+    monkeypatch.setattr(dl, "_spool_dir", lambda: tmp_path / "owed_replies")
+    runner, store = _db_runner(tmp_path)
+    runner._schedule_flood_redelivery = lambda platform, profile=None: None
+    refused = _turn(store, "refused", marked=True, reply="answer the store refused")
+    owed = _turn(store, "owed", marked=True, reply="answer still owed")
+    real = dl.record_crash_left_reply
+
+    def flaky(**kwargs):
+        if kwargs["content"] == "answer the store refused":
+            raise OSError("disk I/O error")
+        return real(**kwargs)
+    monkeypatch.setattr(dl, "record_crash_left_reply", flaky)
+
+    assert await runner._recover_unclean_sessions() == (0, 2)
+
+    # The spooled reply was adopted into the ledger in the same boot (the ledger refused only the first write).
+    assert sorted(r["content"] for r in sweep_recoverable(deliverable_platforms={"discord"})) == [
+        "answer still owed"]
+    assert dl.spooled_replies() == [] and _entry_for(store, owed).active_turn_token is None
+    entry = _entry_for(store, refused)
+    assert (entry.resume_pending, entry.active_turn_token) == (False, None)
+    with dl._connect() as conn:
+        assert sorted(r[0] for r in conn.execute("SELECT content FROM delivery_obligations")) == [
+            "answer still owed", "answer the store refused"]
+    _close_store_db(store)
+
+
+@pytest.mark.asyncio
+async def test_unclean_restart_never_reruns_a_turn_whose_reply_waits_in_the_owed_reply_spool(tmp_path, monkeypatch):
+    """G4 (t_034a540c): the dead process spooled the exact reply of the marked turn because the ledger
+    refused it. Even with the ledger still refusing now, that turn is owed delivery from the spool, not a
+    fresh answer: its marker clears without a resume; a turn with no spooled reply still resumes. The
+    spool names the turn it belongs to (G4-STARTUP-01): only that exact turn is skipped."""
+    import gateway.delivery_ledger as dl
+
+    monkeypatch.setattr(dl, "_spool_dir", lambda: tmp_path / "owed_replies")
+    runner, store = _db_runner(tmp_path)
+    spooled = _turn(store, "spooled", marked=True, reply="the answer as stored")
+    other = _turn(store, "other", marked=True, reply=None)
+    spooled_entry = _entry_for(store, spooled)
+    dl.spool_owed_reply(obligation_id="ob-spooled", session_key=spooled_entry.session_key,
+                        platform="discord", chat_id="spooled", thread_id="thread-1", content="the exact sent bytes",
+                        turn_token=spooled_entry.active_turn_token)
+
+    def refuse(**kwargs):
+        raise OSError("disk I/O error")
+    monkeypatch.setattr(dl, "record_crash_left_reply", refuse)
+
+    assert await runner._recover_unclean_sessions() == (1, 0)
+    entry = _entry_for(store, spooled)
+    assert (entry.resume_pending, entry.active_turn_token) == (False, None)
+    assert _entry_for(store, other).resume_pending is True
+    assert [r["content"] for r in dl.spooled_replies()] == ["the exact sent bytes"]
+    _close_store_db(store)
+
+
+@pytest.mark.asyncio
+async def test_a_spooled_reply_that_names_no_turn_never_suppresses_the_marked_turns_own_reply(tmp_path, monkeypatch):
+    """G4-STARTUP-01, at-least-once over exactness: a spooled reply without a turn token (written before
+    spool rows named their turn) cannot prove it is the marked turn's reply. The marked turn's persisted
+    reply is ledgered as well, so at worst the chat gets it twice; neither copy is dropped."""
+    import gateway.delivery_ledger as dl
+
+    monkeypatch.setattr(dl, "_spool_dir", lambda: tmp_path / "owed_replies")
+    runner, store = _db_runner(tmp_path)
+    marked = _turn(store, "marked", marked=True, reply="the marked turn's reply")
+    dl.spool_owed_reply(obligation_id="ob-legacy", session_key=_entry_for(store, marked).session_key,
+                        platform="discord", chat_id="marked", thread_id="thread-1", content="a spooled reply")
+
+    assert await runner._recover_unclean_sessions() == (0, 1)
+    entry = _entry_for(store, marked)
+    assert (entry.resume_pending, entry.active_turn_token) == (False, None)
+    assert [r["content"] for r in dl.spooled_replies()] == ["a spooled reply"]
+    with dl._connect() as conn:
+        assert [r[0] for r in conn.execute("SELECT content FROM delivery_obligations")] == [
+            "the marked turn's reply"]
+    _close_store_db(store)
+
+
+@pytest.mark.asyncio
+async def test_a_crash_left_reply_the_ledger_still_refuses_is_spooled_not_answered_afresh(tmp_path, monkeypatch):
+    """G4 crash window 2 (owner8288): the dead process persisted its final reply to the transcript but
+    never ledgered it, and at boot the ledger STILL refuses. The persisted reply's exact bytes and
+    recipient go to the owed-reply spool, so the turn's marker clears WITHOUT a resume (no fresh answer);
+    the spool is adopted once the ledger accepts. A refused spool still resumes the turn (never drops)."""
+    import gateway.delivery_ledger as dl
+
+    monkeypatch.setattr(dl, "_spool_dir", lambda: tmp_path / "owed_replies")
+    runner, store = _db_runner(tmp_path)
+    runner._schedule_flood_redelivery = lambda platform, profile=None: None
+    owed = _turn(store, "owed", marked=True, reply="the persisted exact reply")
+    other = _turn(store, "other", marked=True, reply=None)
+
+    def refuse(**kwargs):
+        raise OSError("disk I/O error")
+    monkeypatch.setattr(dl, "record_crash_left_reply", refuse)
+    monkeypatch.setattr(dl, "adopt_spooled_replies", lambda: (_ for _ in ()).throw(OSError("disk I/O error")))
+    runner._SPOOL_ADOPT_BACKOFF_SECONDS = (60.0, 60.0)  # the ledger keeps refusing for this test
+
+    assert await runner._recover_unclean_sessions() == (1, 1)
+    entry = _entry_for(store, owed)
+    assert (entry.resume_pending, entry.active_turn_token) == (False, None)  # not re-run
+    assert _entry_for(store, other).resume_pending is True  # no reply persisted: it still resumes
+    (spooled,) = dl.spooled_replies()
+    assert (spooled["content"], spooled["session_key"], spooled["chat_id"], spooled["platform"]) == (
+        "the persisted exact reply", entry.session_key, "owed", "discord")
+    for task in list(getattr(runner, "_background_tasks", ()) or ()):
+        task.cancel()
+    _close_store_db(store)
+
+
+@pytest.mark.asyncio
+async def test_a_crash_left_reply_neither_store_accepts_still_resumes_its_turn(tmp_path, monkeypatch):
+    import gateway.delivery_ledger as dl
+
+    monkeypatch.setattr(dl, "_spool_dir", lambda: tmp_path / "owed_replies")
+    runner, store = _db_runner(tmp_path)
+    owed = _turn(store, "owed", marked=True, reply="the persisted exact reply")
+
+    def refuse(**kwargs):
+        raise OSError("disk I/O error")
+    monkeypatch.setattr(dl, "record_crash_left_reply", refuse)
+    monkeypatch.setattr(dl, "spool_owed_reply", refuse)
+    assert await runner._recover_unclean_sessions() == (1, 0)
+    assert _entry_for(store, owed).resume_pending is True and dl.spooled_replies() == []
+    _close_store_db(store)
+
+
 _WAKE = {"display_kind": "internal_notification"}
 
 

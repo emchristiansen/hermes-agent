@@ -87,7 +87,9 @@ def run_env(monkeypatch, tmp_path):
         assert s.drain_delivery_queue(adapters={}, loop=None) == 1
         result = delivery_queue.get_status("exec-t")
         assert result is not None
-        assert result["status"] == ("delivered" if transport["success"] else "failed")
+        # An unclassified send error is uncertain: the row goes back to ``pending`` (content kept,
+        # backing off) for a resend, at least once (t_034a540c); the backoff keeps the next drain idle.
+        assert result["status"] == ("delivered" if transport["success"] else "pending")
         assert s.drain_delivery_queue(adapters={}, loop=None) == 0
 
     state["drain"] = drain
@@ -429,7 +431,9 @@ class TestOutcomeBookkeeping:
         run_env["drain"](for_failure=True)
         assert [c["chat_id"] for c in run_env["send"]] == ["D0OPS"]
         assert "failed" in run_env["send"][0]["message"].lower()
-        assert self._outcome(run_env) == ("delivered" if transport_success else "failed")
+        # A refused send that is not a whole-chat refusal is uncertain (at least once, t_034a540c): the
+        # notice stays owed (``queued``) and is resent, never booked a terminal failure.
+        assert self._outcome(run_env) == ("delivered" if transport_success else "queued")
         assert alerted == (["inc-b1"] if transport_success else []), (
             "only a delivered failure ping may mark the incident alerted"
         )

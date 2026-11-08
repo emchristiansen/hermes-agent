@@ -839,10 +839,19 @@ class SessionAuthority:
         captured = self.pending_results.get(admission_id)
         before = get_session_admission(self.db, admission_id=admission_id)
         prepared = None
+        answered = False  # the captured answer is (or already was) the committed result
         if captured is not None and before is not None and before['status'] == 'unknown':
             from gateway.session_results import prepare_result
             row = get_session_admission(self.db, admission_id=admission_id)
             prepared = prepare_result(row, captured['result'].get('final_response') or '', 'completed', captured)
+            answered = True
+        elif captured is not None and before is not None and before['status'] == 'terminal' and (
+                before['generation'] == generation):
+            # A repeat after this resolution committed but before its follow-up handed the answer
+            # over (G3A-POSTCOMMIT-01: an uncertain commit, or a failure between the two). This owner
+            # still holds the captured answer, so it is owed if it is the committed result.
+            from gateway.session_results import admission_result
+            answered = admission_result(self.db, admission_id) is not None
         # The transcript boundary commits WITH the terminal transition: a follower can never be
         # claimed with the discarded text left open to be merged into its request. With a captured
         # result the answer is normally already the transcript tail, so the closer is a no-op.
@@ -855,30 +864,44 @@ class SessionAuthority:
             # captured result this resolution commits as the turn's own answer.
             _terminal_write=lambda conn, lost: close_discarded_turn(self.db, conn, lost, None if (
                 prepared is not None and lost['owner_epoch'] == self.epoch) else notice)),
-            then=partial(self._resolved_unknown, ref, admission_id, prepared, captured))
+            then=partial(self._resolved_unknown, ref, admission_id, answered, captured))
 
-    async def _resolved_unknown(self, ref, admission_id, prepared, captured, row):
-        self.pending_results.pop(admission_id, None)
-        if prepared is not None and row['owner_epoch'] == self.epoch:
-            # The captured result committed: viewers told the turn is unknown get its completion,
-            # unless the drain still owns the claim (resolution raced its recovery stamp) and
-            # publishes the committed result itself.
-            from gateway.session_settlement_recovery import _publish_completion
-            live = self.sessions[ref.session_id]
-            with live.event_stream.lock:
-                if live.event_stream.execution.get('admission_id') != admission_id:
-                    _publish_completion(self, live, ref, row, row,
-                                        captured['result'].get('final_response') or '', captured)
-        # Its own write txn + unlink, so it runs after the resolution commits; a discarded image
-        # would otherwise stay on disk forever (the drain releases only settled turns).
-        from gateway.session_ingress_media import release_admission_media
-        await asyncio.to_thread(release_admission_media, self.db, admission_id)
-        # Before the successor can run: a committed captured answer reaches the chat it was
-        # owed to (a turn fenced unknown already released its delivery waiter), exactly once.
+    async def _resolved_unknown(self, ref, admission_id, answered, captured, row):
+        owed = answered and row['owner_epoch'] == self.epoch
+        # First, before any step that can fail (G3A-POSTCOMMIT-01): a committed captured answer reaches
+        # the chat it was owed to (a turn fenced unknown already released its delivery waiter). The row
+        # is terminal now, so no later resolution knows this answer is owed; a failure below must not
+        # leave it behind. A kill before this send leaves it to the boot ledger.
         from gateway.session_ingress import deliver_resolved
-        await deliver_resolved(self, admission_id, owed=prepared is not None and row['owner_epoch'] == self.epoch)
-        self._publish_pending(ref)
-        self._schedule(ref)
+        try:
+            await deliver_resolved(self, admission_id, owed=owed)
+        finally:
+            self.pending_results.pop(admission_id, None)
+        try:
+            if owed:
+                # The captured result committed: viewers told the turn is unknown get its completion,
+                # unless the drain still owns the claim (resolution raced its recovery stamp) and
+                # publishes the committed result itself.
+                from gateway.session_settlement_recovery import _publish_completion
+                live = self.sessions[ref.session_id]
+                with live.event_stream.lock:
+                    if live.event_stream.execution.get('admission_id') != admission_id:
+                        _publish_completion(self, live, ref, row, row,
+                                            captured['result'].get('final_response') or '', captured)
+            # Its own write txn + unlink, so it runs after the resolution commits; a discarded image
+            # would otherwise stay on disk forever (the drain releases only settled turns). A failure
+            # here leaves those bytes to ``sweep_settled_media``; the committed resolution stands.
+            from gateway.session_ingress_media import release_admission_media
+            try:
+                await asyncio.to_thread(release_admission_media, self.db, admission_id)
+            except (OSError, sqlite3.OperationalError):
+                import logging
+                logging.getLogger(__name__).warning(
+                    'Media of resolved admission %s not released; the sweep collects it', admission_id, exc_info=True)
+        finally:
+            # The FIFO behind the resolved turn resumes whatever the cleanup did.
+            self._publish_pending(ref)
+            self._schedule(ref)
         return self._receipt(row)
 
     async def interrupt(self, actor, ref, generation):

@@ -1,5 +1,6 @@
 """Fence an unsettled claim in a live owner without inventing a terminal result."""
 import asyncio
+import json
 import logging
 import sqlite3
 
@@ -21,12 +22,27 @@ def _mark_unknown(authority, row):
         if current['status'] != 'started':
             raise RuntimeStoreError('stale_generation')
         conn.execute("UPDATE session_admissions SET status='unknown' WHERE admission_id=?", (row['admission_id'],))
+        _unknown_linked_workers(conn, current)
         # A steer it carried is never replayed: interrupted if delivered, else queued again.
         settle_steer_transfers(conn, epoch=authority.epoch, generation=row['generation'],
                                transfers=transfers, outcome='unknown')
         conn.execute('UPDATE sessions SET runtime_revision=runtime_revision+1 WHERE id=?', (row['target_session_id'],))
         return 'unknown'
     return authority.db._execute_write(write)
+
+
+def _unknown_linked_workers(conn, row):
+    """A business worker this claim's generation registered is ``unknown`` once the claim is: the host turn
+    has returned, so nobody here holds its custody, yet it may still be running. Never ``terminal`` without its
+    real disposition (its own finish, or an explicit Discard): its lease and receipts stay as they are, and a
+    later claim fences it the way an owner restart's ``unknown`` worker is fenced (Q-UWC2 (2a)). The scope is
+    ``_retire_admission_workers``': the logical FIFO owner and its current physical transcript, at this exact
+    generation and owner epoch, which the caller has just checked in this same write."""
+    lineage = json.loads(row['lineage_json'])
+    targets = list({row['target_session_id'], lineage[-1] if lineage else row['target_session_id']})
+    conn.execute(f"UPDATE worker_executions SET status='unknown' WHERE session_id IN ({','.join('?' * len(targets))}) "
+                 "AND generation=? AND owner_epoch=? AND status IN ('registered','running')",
+                 (*targets, row['generation'], row['owner_epoch']))
 
 
 def _transfers(authority, live, row):
@@ -128,7 +144,8 @@ def owner_stop_notice(captured, outcome, row=None):
     ``agent.restart_drain_timeout: 0`` a restart interrupts in-flight turns at once; the admission
     settles ``interrupted`` and is never replayed, so the viewer is told the restart did it.
     An unattended ``row`` (cron, automation, webhook) has nobody to resend it, so it gets the
-    neutral automation copy instead of resend advice (#134889 GW-20, GW-10's rule)."""
+    neutral automation copy instead of resend advice (#134889 GW-20, GW-10's rule); an unattended
+    message is queued again by ``finish_result`` (``redelivers_message``), and its copy says so."""
     # The cause is the one the turn recorded when it was interrupted (stop() interrupts with these
     # reasons), never the runner's flags at publication: a user Stop whose settlement was delayed
     # until after shutdown began is still the user's Stop.
@@ -137,10 +154,10 @@ def owner_stop_notice(captured, outcome, row=None):
     notice = {_INTERRUPT_REASON_GATEWAY_RESTART: RESTART_INTERRUPT_NOTICE,
               _INTERRUPT_REASON_GATEWAY_SHUTDOWN: SHUTDOWN_INTERRUPT_NOTICE}.get(cause)
     if notice is not None and row is not None:
-        from gateway.session_unattended_unknown import is_unattended
+        from gateway.session_unattended_unknown import is_unattended, redelivers_message
         if is_unattended(row):
-            from agent.turn_failure_copy import AUTOMATION_INTERRUPTED_NOTICE
-            return AUTOMATION_INTERRUPTED_NOTICE
+            from agent.turn_failure_copy import AUTOMATION_INTERRUPTED_NOTICE, AUTOMATION_REDELIVERED_NOTICE
+            return AUTOMATION_REDELIVERED_NOTICE if redelivers_message(row) else AUTOMATION_INTERRUPTED_NOTICE
     return notice
 
 
@@ -209,6 +226,17 @@ async def settle_with_retry(authority, live, ref, row, response, outcome, captur
     read back by ``finish_result``, and a failure after the commit (``settled`` set) never retries.
     A fence refusal (``RuntimeStoreError``) is not transient and is raised at once."""
     from gateway.session_runtime_workers import track_mutation
+    from gateway.session_unattended_unknown import correlated_bot_delivery
+    if owner_stop_notice(captured, outcome, row) is not None and correlated_bot_delivery(row):
+        # A Bot Chat delivery the owner's stop cut short is recovered by Bot Chat itself, from an owner
+        # loop and before the row settles (its receipt binds the retry first). Not here: fence it
+        # ``unknown`` (no settlement, no copy, its partial reply not kept as an answer); the unknown
+        # exit of a drain, or the next owner's, makes that recovery (gateway/session_unattended_unknown).
+        authority.pending_results.pop(row['admission_id'], None)
+        await recover_failed_settlement(authority, row)
+        logger.warning('Bot Chat delivery %s interrupted by the owner stop: left unknown for its '
+                       'correlated recovery', row['admission_id'])
+        return None
     for delay in (*_SETTLE_RETRY_DELAYS_S, None):
         try:
             return await asyncio.shield(track_mutation(authority, asyncio.to_thread(

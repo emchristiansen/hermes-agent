@@ -31,7 +31,8 @@ def _patch_pipeline(monkeypatch, *, success=True, output="out", final="final res
 
     def fake_deliver(execution_id, job, content, **kwargs):
         calls.append(("enqueue", job["id"]))
-        return {"status": "pending"}
+        # The real enqueue's return: the queued row, with the content and failure flag it holds.
+        return {"status": "pending", "content": content, "for_failure": kwargs.get("for_failure", False)}
 
     def fake_mark(jid, ok, err=None, delivery_error=None, **_kw):
         calls.append(("mark", jid, ok))
@@ -90,7 +91,8 @@ def test_run_one_job_agent_declared_failure_is_delivered_verbatim(monkeypatch):
     # Delivery rides the durable queue on the canonical path; the composed content is what lands.
     monkeypatch.setattr(
         "cron.delivery_queue.enqueue",
-        lambda execution_id, job, content, **kw: delivered.append(content) or {"status": "pending"})
+        lambda execution_id, job, content, **kw: delivered.append(content) or {
+            "status": "pending", "content": content, "for_failure": kw.get("for_failure", False)})
 
     s.run_one_job({"id": "verbatim", "name": "nightly export", "deliver": "telegram"})
 
@@ -172,7 +174,9 @@ def test_run_one_job_exception_delivers_failure_alert(monkeypatch):
 
 
 def test_run_one_job_exception_records_failure_alert_delivery_error(monkeypatch):
-    """A failed fallback alert must populate last_delivery_error."""
+    """A failed fallback alert is never silent or dropped: it stays owed in the delivery queue with
+    its send error, for a resend (at least once -- Eric's instruction for t_034a540c)."""
+    from cron import delivery_queue
     marked = []
 
     monkeypatch.setattr(
@@ -195,8 +199,10 @@ def test_run_one_job_exception_records_failure_alert_delivery_error(monkeypatch)
 
     assert s.run_one_job({"id": "j4", "deliver": "telegram"}) is False
     assert marked == [
-        (("j4", False, "provider failed"), {"delivery_error": "send failed: 502"})
+        (("j4", False, "provider failed"), {"delivery_error": None})
     ]
+    owed = delivery_queue.get_status("exec-j4")
+    assert owed["status"] == "pending" and "send failed: 502" in owed["error"]
 
 
 def _patch_escaped_failure(monkeypatch, delivered, *, exec_id, err):
@@ -395,10 +401,10 @@ def test_run_one_job_installs_secret_scope_under_multiplex(monkeypatch, tmp_path
         scope_during_run["base_url"] = ss.get_secret("OPENROUTER_BASE_URL")
         return (True, "out", "final", None)
 
-    def fake_deliver(*args, **kwargs):
+    def fake_deliver(execution_id, job, content, **kwargs):
         scope_during_delivery["scope"] = ss.current_secret_scope()
         scope_during_delivery["base_url"] = ss.get_secret("OPENROUTER_BASE_URL")
-        return {"status": "pending"}
+        return {"status": "pending", "content": content, "for_failure": kwargs.get("for_failure", False)}
 
     monkeypatch.setattr(s, "run_job", fake_run_job)
     monkeypatch.setattr(s, "save_job_output", lambda jid, out: f"/tmp/{jid}.txt")

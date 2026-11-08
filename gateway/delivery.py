@@ -45,6 +45,26 @@ class PartialDeliveryError(RuntimeError):
         self.result = result
 
 
+class RefusedDeliveryError(RuntimeError):
+    """The platform refused the send and said how long to wait (``SendResult.retry_after``, e.g. a
+    Telegram flood ``flood_control:<seconds>``). Callers must not resend it sooner, by any lane."""
+
+    def __init__(self, message: str, result: Any, retry_after: float):
+        super().__init__(message)
+        self.result = result
+        self.retry_after = retry_after
+
+
+def _send_result_retry_after(result: Any) -> Optional[float]:
+    """The positive wait a failed result asks for, else None."""
+    raw = result.get("retry_after") if isinstance(result, dict) else getattr(result, "retry_after", None)
+    try:
+        wait = float(raw) if raw is not None else None
+    except (TypeError, ValueError):
+        return None
+    return wait if wait is not None and wait > 0 else None
+
+
 @dataclass(frozen=True)
 class DeliveryTransport:
     """Resolved live transport for one logical delivery platform."""
@@ -330,5 +350,8 @@ class DeliveryRouter:
             from gateway.platforms.base import BasePlatformAdapter
             if BasePlatformAdapter._is_partial_delivery(result):
                 raise PartialDeliveryError(error, result)
+            retry_after = _send_result_retry_after(result)
+            if retry_after is not None:
+                raise RefusedDeliveryError(error or f"{target.platform.value} refused the send", result, retry_after)
             raise RuntimeError(error or f"{target.platform.value} delivery failed")
         return result

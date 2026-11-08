@@ -125,7 +125,8 @@ def _tick(job, home, deliveries, resolve):
          patch("hermes_cli.runtime_provider.resolve_runtime_provider", side_effect=resolve), \
          patch("cron.delivery_queue.enqueue",
                side_effect=lambda execution_id, jb, content, **kw: (
-                   deliveries.append(content), {"status": "pending"})[1]), \
+                   deliveries.append(content),
+                   {"status": "pending", "content": content, "for_failure": kw.get("for_failure", False)})[1]), \
          patch("run_agent.AIAgent") as agent_cls:
         agent_cls.return_value.run_conversation.side_effect = RuntimeError("model said no")
         sched.run_one_job(dict(job))

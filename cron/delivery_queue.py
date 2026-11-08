@@ -2,13 +2,30 @@
 
 A restart-safe cron worker executes outside the gateway cgroup.  It cannot own
 relay/E2EE adapter objects, so it queues the final send here.  A gateway claims
-each row at most once.  If that gateway dies after claiming, the outcome is
-marked unknown and never retried: losing a delivery is safer than duplicating a
-possibly-completed send.
+a row before touching the transport; the row keeps the job's stored result text,
+so resending it never re-runs the job.
+
+Delivery is AT LEAST ONCE (Eric's instruction for t_034a540c: a duplicate is
+fine, a lost message is not).  A claim whose outcome is uncertain -- the
+claiming gateway died mid-send, or finished but could not persist its outcome --
+goes back to ``pending`` with its content, one more ``attempts`` and a
+``not_before`` backoff, so the next drain sends it again (possibly a duplicate)
+while later rows, which have no backoff, are claimed first and never wait
+behind it.  A send that RETURNS or raises an error is uncertain too (a timeout
+or a partial fan-out does not prove nothing was sent): it goes back to
+``pending`` the same way and is resent to every target, duplicates accepted.
+A :class:`Refused` result (every target refused, or none resolved) is still owed
+and held at the longest backoff for a later drain.  A :class:`RefusedUntil` result
+(the platform said how long to wait) is resent too, but never claimed before that
+wait has passed.  Only :class:`PolicyDropped`
+(the text went out; the media policy drops the attachments) is booked ``failed``.  A worker that stops
+waiting leaves the row to the gateway.  ``unknown`` is only left by older
+builds (whose fence also cleared the content).
 """
 
 from __future__ import annotations
 
+import contextvars
 import json
 import logging
 import os
@@ -17,6 +34,7 @@ import threading
 import time
 import uuid
 from contextlib import contextmanager
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Iterator, Optional
 
@@ -31,17 +49,61 @@ DELIVERY_DB: Optional[Path] = None
 _PROCESS_ID = uuid.uuid4().hex
 _lock = threading.RLock()
 _ACTIVE_DELIVERIES: set[str] = set()
+_SENDING: contextvars.ContextVar[Optional[dict]] = contextvars.ContextVar("cron_delivery_sending", default=None)
 _TERMINAL = ("delivered", "failed", "unknown", "suppressed")
 MAX_TERMINAL_DELIVERIES = 1000
 DEFAULT_DELIVERY_WAIT_TIMEOUT_SECONDS = 300.0
+# Backoff before an uncertain send is claimed again, by the attempts already spent (the last tier
+# repeats): a send that keeps killing its gateway is retried, but never ahead of the rows behind it.
+RETRY_BACKOFF_SECONDS = (30.0, 120.0, 600.0, 1800.0, 3600.0)
+
+
+@dataclass(frozen=True)
+class Refused:
+    """Every target refused the message, none resolved (dead chat, config outage), or a requested
+    lane resolved none while the others were sent. Still owed:
+    the row is HELD -- ``pending`` with its content at the longest backoff tier -- so each later
+    drain resends once one accepts. A recipient an earlier attempt was addressed to stays bound
+    (``cron.delivery_binding``: never readdressed); only a target that never resolved resolves again
+    under the current config."""
+
+    error: str
+
+
+@dataclass(frozen=True)
+class PolicyDropped:
+    """The text was sent and the only errors are attachments the media policy drops on every lane
+    (denied prefix, missing file): an explicit policy disposition, booked ``failed`` with ``error``."""
+
+    error: str
+
+
+@dataclass(frozen=True)
+class RefusedUntil:
+    """A target refused the send and said how long to wait, *retry_after* seconds (a platform rate
+    limit: ``cron.uncertain_send``). Still owed, resent like any uncertain send, but its ``not_before``
+    is at least that wait from now -- a later deadline than the platform's, never an earlier one -- so
+    no drain, in this process or after a restart, sends it sooner. *held*: another target refused it
+    outright as well (:class:`Refused`)."""
+
+    error: str
+    retry_after: float
+    held: bool = False
+
+
+SendOutcome = Optional[str | Refused | RefusedUntil | PolicyDropped]
+
+
+def retry_backoff_seconds(attempts: int) -> float:
+    return RETRY_BACKOFF_SECONDS[min(max(int(attempts), 1), len(RETRY_BACKOFF_SECONDS)) - 1]
 
 
 def _prune_terminal_unlocked(conn: sqlite3.Connection) -> None:
     """Redact terminal payloads and retain only bounded outcome metadata."""
     conn.execute(
-        """UPDATE deliveries SET job_json='{}', content=''
+        """UPDATE deliveries SET job_json='{}', content='', binding_json=NULL
            WHERE status IN ('delivered','failed','unknown','suppressed')
-             AND (job_json != '{}' OR content != '')"""
+             AND (job_json != '{}' OR content != '' OR binding_json IS NOT NULL)"""
     )
     keep = max(0, int(MAX_TERMINAL_DELIVERIES))
     terminal_count = int(
@@ -72,6 +134,26 @@ def _prune_terminal_unlocked(conn: sqlite3.Connection) -> None:
                )""",
             (excess,),
         )
+
+
+def obligation_key(execution_id: str, kind: str) -> str:
+    """Queue key of one send of an execution (*kind* ``result`` or ``failure-notice``) when the
+    execution's own slot (keyed by its execution id) already holds another delivery of it. The key
+    embeds the real execution id; the queued job keeps it as ``execution_id``. No execution has
+    this id, so the run-ledger write-back (``cron.delivery_outcome``) leaves the execution's own
+    delivery outcome to its own row."""
+    return f"{execution_id}#{kind}"
+
+
+def failure_notice_key(execution_id: str) -> str:
+    """``obligation_key`` of a crashed run's failure notice."""
+    return obligation_key(execution_id, "failure-notice")
+
+
+def split_obligation_key(key: str) -> tuple[str, Optional[str]]:
+    """``(execution_id, kind)`` of a queue key: ``kind`` is None for an execution's own slot."""
+    execution_id, separator, kind = str(key).partition("#")
+    return (execution_id, kind) if separator else (execution_id, None)
 
 
 def queue_path(home: Optional[Path] = None) -> Path:
@@ -134,6 +216,11 @@ def _initialize_schema(conn: sqlite3.Connection) -> None:
         conn, "deliveries", "for_failure",
         "for_failure INTEGER NOT NULL DEFAULT 0",
     )
+    # Uncertain claims returned to ``pending``: how many, and the earliest next claim (epoch s).
+    add_column_if_missing(conn, "deliveries", "attempts", "attempts INTEGER NOT NULL DEFAULT 0")
+    add_column_if_missing(conn, "deliveries", "not_before", "not_before REAL")
+    # The recipients a send was first addressed to (``cron.delivery_binding``), kept across resends.
+    add_column_if_missing(conn, "deliveries", "binding_json", "binding_json TEXT")
 
 
 def _connect() -> sqlite3.Connection:
@@ -168,8 +255,11 @@ def enqueue(
     content: str,
     *,
     for_failure: bool = False,
+    binding: Optional[dict] = None,
 ) -> dict:
-    """Persist one idempotent delivery request before the worker waits."""
+    """Persist one idempotent delivery request before the worker waits. *binding*: the recipients an
+    earlier attempt of the send was addressed to (``cron.delivery_binding``); an existing row keeps
+    its own."""
     with _transaction() as conn:
         # Serialize the tombstone check and insert with retention in other
         # processes, which can move a terminal delivery into the tombstone table.
@@ -187,14 +277,15 @@ def enqueue(
             }
         conn.execute(
             """INSERT OR IGNORE INTO deliveries
-               (execution_id, job_json, content, for_failure, status, created_at)
-               VALUES (?, ?, ?, ?, 'pending', ?)""",
+               (execution_id, job_json, content, for_failure, status, created_at, binding_json)
+               VALUES (?, ?, ?, ?, 'pending', ?, ?)""",
             (
                 str(execution_id),
                 json.dumps(job, ensure_ascii=False, sort_keys=True),
                 str(content),
                 int(bool(for_failure)),
                 _hermes_now().isoformat(),
+                json.dumps(binding, ensure_ascii=False, sort_keys=True) if binding else None,
             ),
         )
         row = conn.execute(
@@ -225,15 +316,19 @@ def get_status(execution_id: str) -> Optional[dict]:
     }
 
 
-def claim_next() -> Optional[dict]:
-    """Atomically claim one pending send before touching the transport."""
+def claim_next(execution_id: Optional[str] = None) -> Optional[dict]:
+    """Atomically claim one pending send whose backoff has passed, before touching the transport
+    (only *execution_id*'s row when given)."""
     pid = os.getpid()
     started = _process_start_time(pid)
+    only = "AND execution_id=? " if execution_id is not None else ""
     with _transaction() as conn:
         # created_at carries a DST-varying offset: order by instant, not text.
         row = conn.execute(
             "SELECT execution_id FROM deliveries WHERE status='pending' "
-            "ORDER BY julianday(created_at), created_at, execution_id LIMIT 1"
+            "AND (not_before IS NULL OR not_before <= ?) " + only +
+            "ORDER BY julianday(created_at), created_at, execution_id LIMIT 1",
+            (time.time(),) + ((execution_id,) if execution_id is not None else ()),
         ).fetchone()
         if row is None:
             return None
@@ -251,7 +346,43 @@ def claim_next() -> Optional[dict]:
         _ACTIVE_DELIVERIES.add(row["execution_id"])
     result = dict(claimed)
     result["job"] = json.loads(result.pop("job_json"))
+    binding = result.pop("binding_json", None)
+    result["binding"] = json.loads(binding) if binding else None
     return result
+
+
+def sending_row(job: dict) -> Optional[dict]:
+    """The claimed row :func:`drain` is sending when *job* is that row's own job, else None: its
+    queue key (a per-obligation identity) and ``binding`` (the recipients an earlier attempt was
+    addressed to), for ``cron.delivery_binding``."""
+    row = _SENDING.get()
+    return row if row is not None and row["job"] is job else None
+
+
+@contextmanager
+def sending(row: dict) -> Iterator[None]:
+    """Send *row*'s job, within the block, as a queued send of it would be: under its key and its
+    ``binding`` (:func:`sending_row`). A send kept outside the queue (``cron.owed_custody``) also
+    carries ``store_binding``, which stores a newly resolved binding where it is kept."""
+    token = _SENDING.set(row)
+    try:
+        yield
+    finally:
+        _SENDING.reset(token)
+
+
+def bind_recipients(execution_id: str, binding: dict) -> None:
+    """Store *binding* (``cron.delivery_binding``) on the row this process is sending, before the
+    send; raises when it cannot (the claim was lost or the queue refused the write)."""
+    with _transaction() as conn:
+        cur = conn.execute(
+            """UPDATE deliveries SET binding_json=?
+               WHERE execution_id=? AND status='delivering' AND owner_process_id=? AND owner_pid=?""",
+            (json.dumps(binding, ensure_ascii=False, sort_keys=True), str(execution_id), _PROCESS_ID,
+             os.getpid()),
+        )
+    if cur.rowcount != 1:
+        raise RuntimeError(f"cron delivery {execution_id}: not claimed by this process")
 
 
 def _finish(execution_id: str, *, error: Optional[str], suppressed: bool = False) -> bool:
@@ -280,15 +411,18 @@ def _finish(execution_id: str, *, error: Optional[str], suppressed: bool = False
 
 
 def recover_abandoned() -> int:
-    """Fence dead delivery owners as unknown; never replay uncertain sends.
+    """Return uncertain claims to ``pending`` for another send; never drop their content.
 
-    The firer settled long ago against a ``queued`` row, so each fenced row's outcome is written
-    back here (job ``delivery_failed`` + error, ledger ``failed``) instead of leaving the run at
-    ``delivery_queued`` forever."""
-    fenced: list[tuple[Optional[str], str]] = []
+    A ``delivering`` row whose claiming gateway died (or, in this process, is no longer being sent:
+    the send finished but its outcome could not be written) may or may not have reached the target.
+    It goes back to ``pending`` with ``attempts`` + 1 and a ``not_before`` backoff, so the next drain
+    resends the stored content -- a possible duplicate, accepted -- after the rows queued behind it.
+    Not terminal, so the run keeps ``delivery_queued`` until a drain settles it. Returns the count."""
+    requeued = 0
+    now = time.time()
     with _transaction() as conn:
         rows = conn.execute(
-            "SELECT execution_id, job_json, owner_process_id, owner_pid, owner_started_at "
+            "SELECT execution_id, owner_process_id, owner_pid, owner_started_at, attempts "
             "FROM deliveries WHERE status='delivering'"
         ).fetchall()
         for row in rows:
@@ -299,57 +433,98 @@ def recover_abandoned() -> int:
                         continue
             elif _owner_is_live(int(row["owner_pid"]), row["owner_started_at"]):
                 continue
-            error = (
+            attempts = int(row["attempts"] or 0) + 1
+            note = (
                 "Gateway finished delivery but could not persist its outcome; "
-                "send was not retried."
+                "resending (may duplicate)."
                 if same_process
-                else "Gateway exited during delivery; send outcome is unknown and was not retried."
+                else "Gateway exited during delivery; outcome unknown, resending (may duplicate)."
             )
             cur = conn.execute(
-                """UPDATE deliveries SET status='unknown', finished_at=?, error=?
+                """UPDATE deliveries SET status='pending', owner_process_id=NULL, owner_pid=NULL,
+                   owner_started_at=NULL, attempts=?, not_before=?, error=?
                    WHERE execution_id=? AND status='delivering'""",
-                (
-                    _hermes_now().isoformat(),
-                    error,
-                    row["execution_id"],
-                ),
+                (attempts, now + retry_backoff_seconds(attempts), note, row["execution_id"]),
             )
             if cur.rowcount:
-                # Read the job id now: pruning below redacts a terminal row's job_json.
-                fenced.append((json.loads(row["job_json"] or "{}").get("id"), row["execution_id"]))
-        _prune_terminal_unlocked(conn)
-    from cron.delivery_outcome import settle_quietly
-
-    for job_id, execution_id in fenced:
-        settle_quietly(job_id, execution_id)
-    return len(fenced)
+                requeued += 1
+                logger.warning("Cron delivery %s: %s (attempt %d)", row["execution_id"], note, attempts)
+    return requeued
 
 
-def drain(
-    send: Callable[[dict, str, bool], Optional[str]], *, limit: int = 20
-) -> int:
-    """Deliver pending rows through *send*, terminalizing every claimed row."""
+def _resend_later(execution_id: str, error: str, *, held: bool = False,
+                  retry_after: Optional[float] = None) -> bool:
+    """Return this process's claim to ``pending`` after a send that reported an error: content kept,
+    ``attempts`` + 1 and a ``not_before`` backoff (the longest tier when *held*: refused; never less
+    than a platform's *retry_after*), so later rows go first and this one is resent."""
+    with _transaction() as conn:
+        row = conn.execute(
+            "SELECT attempts FROM deliveries WHERE execution_id=? AND status='delivering' "
+            "AND owner_process_id=? AND owner_pid=?",
+            (execution_id, _PROCESS_ID, os.getpid()),
+        ).fetchone()
+        if row is None:
+            return False
+        attempts = int(row["attempts"] or 0) + 1
+        backoff = RETRY_BACKOFF_SECONDS[-1] if held else retry_backoff_seconds(attempts)
+        note = (f"refused; held and retried every {int(backoff)}s until a target accepts: {error}" if held
+                else f"send reported an error; resending (may duplicate): {error}")
+        if retry_after is not None and retry_after > backoff:
+            backoff = float(retry_after)
+            note = f"refused by the platform for {retry_after:g}s; not resent before then: {error}"
+        note = redact_sensitive_text(note, force=True, redact_url_credentials=True)
+        cur = conn.execute(
+            """UPDATE deliveries SET status='pending', owner_process_id=NULL, owner_pid=NULL,
+               owner_started_at=NULL, attempts=?, not_before=?, error=?
+               WHERE execution_id=? AND status='delivering' AND owner_process_id=? AND owner_pid=?""",
+            (attempts, time.time() + backoff, note, execution_id, _PROCESS_ID, os.getpid()),
+        )
+    if cur.rowcount == 1:
+        logger.warning("Cron delivery %s: %s (attempt %d)", execution_id, note, attempts)
+    return cur.rowcount == 1
+
+
+def drain(send: Callable[[dict, str, bool], SendOutcome], *, limit: int = 20,
+          execution_id: Optional[str] = None) -> int:
+    """Send due rows through *send*: ``None`` is delivered, :class:`PolicyDropped` is booked
+    ``failed``, :class:`Refused` is held for a later drain, :class:`RefusedUntil` waits out the
+    platform's deadline, and any other error (returned or raised) puts the row back for a resend
+    after the backoff. With *execution_id*, only that
+    row is sent (the producing process's first attempt at a row it just queued)."""
     recover_abandoned()
     processed = 0
-    for _ in range(max(0, limit)):
-        row = claim_next()
+    for _ in range(max(0, limit if execution_id is None else 1)):
+        row = claim_next(execution_id)
         if row is None:
             break
         with _lock:
             _ACTIVE_DELIVERIES.add(row["execution_id"])
+        sending = _SENDING.set(row)
         try:
             try:
-                error = send(
-                    row["job"], row["content"], bool(row["for_failure"])
-                )
-            except BaseException as exc:
-                error = f"{type(exc).__name__}: {exc}"
-            if _finish(row["execution_id"], error=error,
-                       suppressed=bool(row["job"].get("_notification_all_targets_suppressed"))):
+                outcome = send(row["job"], row["content"], bool(row["for_failure"]))
+            except Exception as exc:
+                # The transport raised: as uncertain as a returned error; traceback kept in the log.
+                logger.warning("Cron delivery %s: send raised", row["execution_id"], exc_info=True)
+                outcome = f"{type(exc).__name__}: {exc}"
+            # A BaseException (interpreter exit, interrupt) leaves the row ``delivering``;
+            # ``recover_abandoned`` returns it to ``pending``.
+            if isinstance(outcome, (Refused, RefusedUntil)) or (isinstance(outcome, str) and outcome):
+                typed = not isinstance(outcome, str)
+                if _resend_later(row["execution_id"], outcome.error if typed else outcome,
+                                 held=isinstance(outcome, Refused) or getattr(outcome, "held", False),
+                                 retry_after=getattr(outcome, "retry_after", None)):
+                    from cron.delivery_outcome import note_owed_quietly
+
+                    note_owed_quietly(row["job"].get("id"), row["execution_id"])
+            elif _finish(row["execution_id"],
+                         error=outcome.error if isinstance(outcome, PolicyDropped) else None,
+                         suppressed=bool(row["job"].get("_notification_all_targets_suppressed"))):
                 from cron.delivery_outcome import settle_quietly
 
                 settle_quietly(row["job"].get("id"), row["execution_id"])
         finally:
+            _SENDING.reset(sending)
             with _lock:
                 _ACTIVE_DELIVERIES.discard(row["execution_id"])
         processed += 1
@@ -357,47 +532,25 @@ def drain(
 
 
 def _terminalize_wait_timeout(execution_id: str) -> str:
-    """Fence a delivery whose worker can no longer wait for confirmation.
+    """The worker's wait budget ran out: leave the send to the gateway, never fence it.
 
-    A row still ``pending`` was provably never attempted, so it is left queued
-    for whichever gateway comes up next (a restart that includes an update can
-    easily exceed the worker's wait budget).  That is a deferral, not a
-    failure: report success so the job is not recorded ``delivery_failed`` for
-    a message the drain will still send.  Only a row caught mid-send is
-    uncertain and gets fenced ``unknown``.
-    """
-    now = _hermes_now().isoformat()
-    uncertain_error = (
-        "timed out while gateway delivery was in progress; outcome is unknown and "
-        "was not retried"
-    )
-    with _transaction() as conn:
-        row = conn.execute(
-            "SELECT status FROM deliveries WHERE execution_id=?",
-            (str(execution_id),),
-        ).fetchone()
-        if row is not None and row["status"] == "pending":
-            logger.warning(
-                "Cron delivery %s: no live gateway within the wait budget; "
-                "left queued for the next gateway",
-                execution_id,
-            )
-            return ""
-        conn.execute(
-            """UPDATE deliveries SET status='unknown', finished_at=?, error=?
-               WHERE execution_id=? AND status='delivering'""",
-            (now, uncertain_error, str(execution_id)),
-        )
-        row = conn.execute(
-            "SELECT status, error FROM deliveries WHERE execution_id=?",
-            (str(execution_id),),
-        ).fetchone()
-        _prune_terminal_unlocked(conn)
+    A row still ``pending`` or ``delivering`` is the gateway's to send (a restart that includes an
+    update can easily exceed the wait budget; a dead claimer's row is resent by the next drain).
+    That is a deferral, not a failure: report success so the job is not recorded
+    ``delivery_failed`` for a message still owed; the caller books it ``delivery_queued`` and the
+    drain writes the real outcome back (``cron.delivery_outcome``)."""
+    row = get_status(execution_id)
     if row is None:
         return "timed out waiting for live gateway delivery"
+    if row["status"] in ("pending", "delivering"):
+        logger.warning(
+            "Cron delivery %s: not finished within the wait budget (%s); left queued for the gateway",
+            execution_id, row["status"],
+        )
+        return ""
     if row["status"] in {"delivered", "suppressed"}:
         return ""
-    return str(row["error"] or f"delivery {row['status']}")
+    return str(row.get("error") or f"delivery {row['status']}")
 
 
 def enqueue_and_wait(
@@ -408,7 +561,7 @@ def enqueue_and_wait(
     for_failure: bool = False,
     timeout: Optional[float] = None,
 ) -> Optional[str]:
-    """Queue delivery and wait for a gateway's terminal at-most-once outcome."""
+    """Queue delivery and wait for a gateway's terminal outcome (at least once: see module doc)."""
     queued = enqueue(execution_id, job, content, for_failure=for_failure)
     if queued["status"] in _TERMINAL:
         return None if queued["status"] in {"delivered", "suppressed"} else str(

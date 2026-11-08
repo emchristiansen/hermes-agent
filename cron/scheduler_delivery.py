@@ -738,10 +738,12 @@ def _deliver_to_bot_chat(job: dict, content: str, profile: str, *,
         from hermes_cli.config_effective import load_user_config_effective
         suppress_notification = for_failure and not warning_notifications_enabled(
             BOT_CHAT_POLICY_PLATFORM, load_user_config_effective(home / "config.yaml"))
-        # run_one_job/claim_fire attach the durable execution id before delivery. The
-        # transient fallback supports direct helper callers, never deduping recurring
-        # runs by their (potentially identical) output or previous last_run timestamp.
-        run_id = job.get("execution_id")
+        # run_one_job/claim_fire attach the durable execution id before delivery; a queued send
+        # beside another of its execution's sends carries its own obligation key instead
+        # (cron.delivery_binding). The transient fallback supports direct helper callers, never
+        # deduping recurring runs by their (potentially identical) output or previous last_run.
+        from cron.delivery_binding import obligation_identity
+        run_id = obligation_identity(job)
         if not run_id:
             run_id = job.setdefault("_bot_chat_run_id", uuid.uuid4().hex)
         key = hashlib.sha256(json.dumps(
@@ -868,38 +870,61 @@ def _delivery_lane_value(job: dict, *, for_failure: bool = False):
     return job.get("deliver", "local")
 
 
-def _resolve_delivery_targets(job: dict, *, for_failure: bool = False) -> list[dict]:
+def _resolve_delivery_targets(job: dict, *, for_failure: bool = False, bound: Optional[dict] = None,
+                              resolved_parts: Optional[dict] = None, unresolved_parts: Optional[list] = None,
+                              members: Optional[dict] = None) -> list[dict]:
     """Resolve auto-delivery targets from comma-separated ``deliver``; ``all`` expands to every
     platform with a home channel and combines with explicit targets. Dedup by (platform, chat_id,
     thread_id). ``for_failure=True`` (failure summaries, interrupted-run notices, drift/preflight
     alerts) resolves from ``failure_deliver`` INSTEAD when the job carries one —
-    ``failure_deliver: local`` is the structural opt-out; absent, failures follow ``deliver``."""
+    ``failure_deliver: local`` is the structural opt-out; absent, failures follow ``deliver``.
+    *bound* maps a lane part to the target an earlier attempt of the same send was addressed to: it is
+    reused as is (and kept even when the lane no longer expands to it); every other part resolves
+    now and lands in *resolved_parts* (``cron.delivery_binding``). *members* maps a routing token to the
+    parts it expanded to for that send: reused as is, else expanded now and recorded. A requested part
+    that resolves to no target (a bare platform with no home channel yet) lands in *unresolved_parts*;
+    ``local`` and an origin-less ``origin`` are no recipient to owe (#43014)."""
     deliver = _normalize_deliver_value(_delivery_lane_value(job, for_failure=for_failure))
     if deliver == "local":
         return []
 
     seen = {}
     targets = []
+    bound = bound or {}
+    parts = []
+    members = {} if members is None else members
     for raw in deliver.split(","):
         raw = raw.strip()
-        if not raw:
-            continue
-        from_broadcast = raw.lower() in _ROUTING_TOKENS
-        for part in _expand_routing_tokens(raw):
+        if raw and raw.lower() in _ROUTING_TOKENS:
+            if raw.lower() not in members:
+                members[raw.lower()] = _expand_routing_tokens(raw)
+            parts += [(part, True) for part in members[raw.lower()]]
+        elif raw:
+            parts.append((raw, False))
+    listed = {part for part, _ in parts}
+    parts += [(part, False) for part in bound if part not in listed]
+    for part, from_broadcast in parts:
+        if part in bound:
+            target = dict(bound[part])
+        else:
             target = _resolve_single_delivery_target(job, part, from_broadcast=from_broadcast)
-            if not target:
-                continue
-            key = (target["platform"].lower(), str(target["chat_id"]), target.get("thread_id"))
-            kept = seen.get(key)
-            if kept is None:
-                seen[key] = target
-                targets.append(target)
-            elif (
-                # Keep origin/origin_fallback/home provenance regardless of broadcast token order.
-                _MIRROR_PROVENANCE_RANK.get(str(target.get("_resolved_from") or ""), 0)
-                > _MIRROR_PROVENANCE_RANK.get(str(kept.get("_resolved_from") or ""), 0)
-            ):
-                kept["_resolved_from"] = target.get("_resolved_from")
+            if target and resolved_parts is not None:
+                resolved_parts[part] = dict(target)
+        if not target:
+            if unresolved_parts is not None and part.lower() not in ("local", "origin"):
+                unresolved_parts.append(part)
+            continue
+        key = (target["platform"].lower(), str(target["chat_id"]), target.get("thread_id"))
+        kept = seen.get(key)
+        if kept is None:
+            seen[key] = target
+            targets.append(target)
+        elif (
+            # Keep origin/origin_fallback/home provenance regardless of broadcast token order.
+            _MIRROR_PROVENANCE_RANK.get(str(target.get("_resolved_from") or ""), 0)
+            > _MIRROR_PROVENANCE_RANK.get(str(kept.get("_resolved_from") or ""), 0)
+        ):
+            kept["_resolved_from"] = target.get("_resolved_from")
     return targets
 
 
@@ -1118,6 +1143,7 @@ class _TargetDelivery:
     opened_thread_id: Optional[str]
     live_adapter_ready: bool = False
     live_error: Optional[str] = None  # the live lane's own rejection string, e.g. "send_path_degraded"
+    withheld: Optional[str] = None  # in flight or refused with a wait: no fallback now (cron.uncertain_send)
 
     @property
     def is_relay(self) -> bool:
@@ -1311,15 +1337,11 @@ def _live_send_text(
             logger.warning("Job '%s': %s, falling back to standalone", job["id"], msg)
             target_errors.append(msg)
             return False, False, None
-        logger.warning(
-            "Job '%s': live adapter send to %s:%s timed out "
-            "after 60s; already dispatched (in flight), "
-            "assuming delivered (skipping standalone fallback "
-            "to avoid duplicate)",
-            job["id"], t.platform_name, t.chat_id)
-        return True, True, None
+        # In flight but unconfirmed: NOT delivered. Left running; the queue resends it (G3B-LIVE-TIMEOUT-01).
+        return _uncertain.note_in_flight(t, _LIVE_SEND_CONFIRM_TIMEOUT_SECS, target_errors)
     except PartialDeliveryError as ex:
         # The head of a split send is already on screen: a standalone resend would duplicate it.
+        _uncertain.note_refusal(t, ex, delivery_errors)  # a flood refusal of the tail keeps its wait
         raw = getattr(ex.result, "raw_response", None) or {}
         _note_target_error(
             job, f"live adapter send to {t.where} delivered {raw.get('delivered_chunks', '?')} of "
@@ -1330,6 +1352,7 @@ def _live_send_text(
         # a failed SendResult's error string, so this is where send_path_degraded arrives.
         t.live_error = str(ex)
         target_errors.append(f"live adapter send failed: {ex}")
+        _uncertain.note_refusal(t, ex, target_errors)  # a platform's wait bars the fallback (G3B-FLOOD-01)
         raise
 
     # _deliver_to_platform returns a SendResult, or a plain dict {"success": True, "delivered":
@@ -1464,13 +1487,13 @@ def _deliver_via_live_adapter(
             )
 
         # Media rides the same DM-topic-aware routing as text. Skipped after a confirmation
-        # timeout (loop contended, text already assumed delivered) — record the drop instead.
+        # timeout (loop contended; the whole send is resent) — record the drop instead.
         # Send extracted media files as native attachments via the live adapter, using the same
         # DM-topic-aware routing as the text send (#22773 — media previously used a bare thread_id and
         # landed in the General lane for private DM topics). Skip on an in-flight confirmation timeout: the
-        # gateway loop is contended, so each media send would also block its 30s budget, and the text
-        # payload is already assumed delivered (#38922). Record the skipped attachments so the drop is
-        # visible rather than silently lost.
+        # gateway loop is contended, so each media send would also block its 30s budget (#38922); the
+        # unconfirmed send is resent whole, attachments included. Record the skipped attachments so the
+        # drop is visible rather than silently lost.
         if adapter_ok and not timed_out and media_files:
             _live_send_media(t, media_metadata, media_files, delivery_errors)
         elif timed_out and media_files:
@@ -1496,7 +1519,7 @@ def _deliver_via_live_adapter(
         err_msg = f"live adapter delivery to {t.where} failed: {e}"
         if not any(err_msg in err for err in target_errors):
             target_errors.append(err_msg)
-        _warn_live_lane_failure(job, err_msg, t.is_relay)
+        _warn_live_lane_failure(job, err_msg, t.is_relay or bool(t.withheld))  # withheld: no fallback now
     return delivered
 
 
@@ -1614,6 +1637,7 @@ def _deliver_standalone(
         logger.error("Job '%s': %s", job["id"], err)
     if err is not None:
         target_errors.append(err)
+        _uncertain.note_refusal(t, result or err, target_errors)
         delivery_errors.extend(target_errors)
         # A satellite profile's worker has no platform token, so standalone cannot stand in for a
         # live adapter that is only waiting to reconnect: keep the payload for that adapter.
@@ -1771,14 +1795,24 @@ def _deliver_result(
     ``failure_deliver`` override when present (NS-788). Returns None on success, else an error."""
     job.pop("_bot_chat_delivery_receipts", None)
     job.pop("_notification_all_targets_suppressed", None)
-    targets = _resolve_delivery_targets(job, for_failure=for_failure)
+    job.pop("_delivery_disposition", None)
+    job.pop(_uncertain.RETRY_AFTER_KEY, None)
+    from cron.delivery_binding import bound_targets
+    unresolved_parts: list = []
+    targets, binding_error = bound_targets(job, for_failure=for_failure, unresolved=unresolved_parts)
+    if binding_error:  # not sent: never to anyone but the send's own recipients
+        return binding_error
     if not targets:
         _record_delivery_verification(job, [])
-        return _unresolved_delivery_outcome(job, for_failure)
+        unresolved = _unresolved_delivery_outcome(job, for_failure)
+        if unresolved:
+            # No target resolved (possibly a config outage): still owed, held for a later drain.
+            job["_delivery_disposition"] = "refused"
+        return unresolved
 
     # Restart-safe workers have no live gateway adapters: hand the send back through a durable
     # queue so the current or replacement gateway performs it with relay/E2EE parity. The execution
-    # id is the idempotency key (the queue never retries an uncertain claimed send). Match on THIS
+    # id is the idempotency key (the queue resends an uncertain claimed send: at least once). Match on THIS
     # job's own attempt: a worker's script may dispatch another job in-process (`hermes cron run`),
     # and that nested delivery must not be keyed under the outer execution id.
     external_execution = os.environ.get("_HERMES_CRON_EXTERNAL_WORKER", "")
@@ -1796,6 +1830,11 @@ def _deliver_result(
         from cron.jobs import get_job
         refreshed = get_job(job["id"]) or {}
         job["last_delivery_queued"] = refreshed.get("last_delivery_queued")
+        if delivery_status and delivery_status["status"] in ("pending", "delivering"):
+            # The wait ran out with the send still owed: book it queued (not delivered); the drain
+            # writes its real outcome back onto this run (cron.delivery_outcome).
+            job["last_delivery_queued"] = {"canonical": {"status": delivery_status["status"],
+                                                         "execution_id": external_execution}}
         return error
 
     from gateway.config import load_gateway_config
@@ -1901,7 +1940,7 @@ def _deliver_result(
             target_errors=target_errors, delivery_errors=delivery_errors,
             unverified_targets=unverified_targets,
         )
-        if not delivered:
+        if not delivered and not _uncertain.withhold_fallback(t, target_errors, delivery_errors):
             _deliver_standalone(
                 t, cleaned_delivery_content, media_files, target_errors, delivery_errors)
 
@@ -1911,6 +1950,21 @@ def _deliver_result(
         job["_notification_all_targets_suppressed"] = True
     else:
         delivery_errors.extend(policy_drop_errors)
+    # A requested lane with no recipient yet was not sent: the send stays owed, never delivered
+    # without it. A later attempt resends every lane (to the recipients already bound; duplicates
+    # accepted) and this one once it resolves.
+    unresolved_errors = [f"no delivery target resolved for {part!r}; not sent" for part in unresolved_parts]
+    delivery_errors.extend(unresolved_errors)
+    from gateway.dead_targets import classify_dead_error
+
+    # A queued send's disposition when EVERY error is definite: "refused" when any target refused
+    # the whole chat or a lane has no recipient yet (held for a later drain, still owed), "policy"
+    # when the only errors are attachments the media policy drops (the text went out). Anything
+    # else -- a timeout, a transport error, one target of a fan-out failing -- is uncertain and
+    # resent (at least once).
+    owed = [error for error in delivery_errors if error not in policy_drop_errors]
+    if delivery_errors and all(classify_dead_error(error) or error in unresolved_errors for error in owed):
+        job["_delivery_disposition"] = "refused" if owed else "policy"
     _record_delivery_verification(job, unverified_targets)
     return "; ".join(delivery_errors) if delivery_errors else None
 
@@ -1921,3 +1975,4 @@ from cron import scheduler as _sched
 from cron import scheduler_delivery_origin as _origin
 from cron import scheduler_preflight as _preflight
 from cron import scheduler_script as _script
+from cron import uncertain_send as _uncertain

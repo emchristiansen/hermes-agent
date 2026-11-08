@@ -427,6 +427,30 @@ def scheduler_for_profile_mode(
     return InProcessCronScheduler()
 
 
+def _drain_ticked_queue(adapters, loop) -> None:
+    """After this process's own tick of a profile (never a yielded one), send that profile's owed
+    queued deliveries through the adapters the tick fires its jobs with -- the same authority and
+    routing a direct send used: a live adapter where the tick has one, Bot Chat admission and the
+    profile's own standalone senders otherwise (Desktop ticks with no adapters). A target that only
+    a live gateway can serve (relay-fronted) stays owed and is resent by that gateway's drain. A
+    result whose send failed or was left uncertain (a timeout, a producer that died mid-send) is
+    resent on a later tick, at least once, without running its job again, even for a profile the
+    gateway's housekeeping drain does not cover. Sends the run ledger kept while the queue
+    refused writes are queued first (``requeue_kept_deliveries``). The two are independent: a ledger
+    that cannot be read keeps its sends for a later tick and never holds back the queue's own."""
+    from cron.scheduler import drain_delivery_queue, requeue_kept_deliveries
+
+    try:
+        requeue_kept_deliveries()
+    except Exception:
+        logger.warning("Cron sends kept on the run ledger not queued after tick; kept for a later tick",
+                       exc_info=True)
+    try:
+        drain_delivery_queue(adapters, loop)
+    except Exception:
+        logger.warning("Cron delivery queue drain after tick failed; left for the next drain", exc_info=True)
+
+
 class InProcessCronScheduler(CronScheduler):
     """Default in-process 60s ticker; ``start()`` blocks until ``stop_event``. ``can_dispatch`` is
     an optional drain gate; skipped ticks leave due jobs intact for the next allowed tick."""
@@ -494,6 +518,7 @@ class InProcessCronScheduler(CronScheduler):
                         verbose=False, adapters=adapters, loop=loop, sync=False,
                         can_dispatch=can_dispatch,
                     )
+                    _drain_ticked_queue(adapters, loop)
                 ok = True
             except BaseException as e:
                 # BaseException, not Exception: a SystemExit must not silently kill the ticker;
@@ -623,6 +648,7 @@ class InProcessCronScheduler(CronScheduler):
                                     verbose=False, adapters=tick_adapters_for(_pname), loop=loop,
                                     sync=False, can_dispatch=can_dispatch,
                                 )
+                                _drain_ticked_queue(tick_adapters_for(_pname), loop)
                         except CronTickYielded as e:
                             # Yield for THIS profile only; one fresh gateway must not stop others.
                             logger.info("Cron tick yielded for profile at %s: %s", home, e)

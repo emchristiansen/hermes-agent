@@ -3,6 +3,11 @@
 The ledger records what is known about each attempt; it is not a retry queue. Interrupted attempts
 become ``unknown`` only after their owner process is proved gone — a start-time reading that fails
 to match the claim-time fingerprint is not proof of death. Terminal states are immutable.
+
+One exception to "not a retry queue": an attempt's send that the delivery queue (``cron/deliveries.db``)
+refused to accept is kept on the attempt's own row (``owed_deliveries``: exact text and the job snapshot
+it was addressed with) until a later tick hands it to the queue (``keep_owed_delivery``,
+``owed_deliveries``, ``clear_owed_delivery``). Such a row is never pruned while it holds one.
 """
 
 from __future__ import annotations
@@ -92,6 +97,7 @@ def _initialize_schema(conn: sqlite3.Connection) -> None:
     add_column_if_missing(conn, "executions", "delivery_outcome", "delivery_outcome TEXT")
     add_column_if_missing(conn, "executions", "scheduled_instant", "scheduled_instant TEXT")
     add_column_if_missing(conn, "executions", "progress_at", "progress_at TEXT")
+    add_column_if_missing(conn, "executions", "owed_deliveries", "owed_deliveries TEXT")
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_executions_occurrence "
         "ON executions(job_id, scheduled_instant) WHERE status='completed'"
@@ -99,10 +105,12 @@ def _initialize_schema(conn: sqlite3.Connection) -> None:
 
 
 @contextmanager
-def _transaction() -> Iterator[sqlite3.Connection]:
+def _transaction(*, immediate: bool = False) -> Iterator[sqlite3.Connection]:
+    """``immediate`` takes the write lock before the first read (``BEGIN IMMEDIATE``): a read-modify-write
+    of one row is then atomic across processes, which ``_lock`` alone (this process) is not."""
     from hermes_cli.sqlite_util import transaction
 
-    with _lock, transaction(_connect()) as conn:
+    with _lock, transaction(_connect(), immediate=immediate) as conn:
         yield conn
 
 
@@ -202,12 +210,56 @@ def _prune_unlocked(conn: sqlite3.Connection) -> None:
     conn.execute(
         """DELETE FROM executions WHERE id IN (
              SELECT id FROM executions
-             WHERE status IN ('completed','failed','unknown')
+             WHERE status IN ('completed','failed','unknown') AND owed_deliveries IS NULL
              ORDER BY julianday(finished_at) DESC, finished_at DESC,
                       julianday(claimed_at) DESC, claimed_at DESC, id DESC LIMIT -1 OFFSET ?
            )""",
         (max(0, int(MAX_TERMINAL_EXECUTIONS)),),
     )
+
+
+def keep_owed_delivery(execution_id: str, kind: str, payload: dict[str, Any]) -> bool:
+    """Keep one send the delivery queue refused on its attempt's row, under *kind* (``result`` or
+    ``failure-notice``), never overwriting the attempt's other kind. False when no such row exists."""
+    import json
+
+    with _transaction(immediate=True) as conn:  # atomic across processes: never loses another kind
+        row = conn.execute("SELECT owed_deliveries FROM executions WHERE id=?", (str(execution_id),)).fetchone()
+        if row is None:
+            return False
+        owed = json.loads(row["owed_deliveries"] or "{}")
+        owed[str(kind)] = payload
+        conn.execute("UPDATE executions SET owed_deliveries=? WHERE id=?",
+                     (json.dumps(owed, ensure_ascii=False, sort_keys=True), str(execution_id)))
+    return True
+
+
+def owed_deliveries() -> list[tuple[str, str, dict[str, Any]]]:
+    """Every kept send, ``(execution_id, kind, payload)``, results before failure notices."""
+    import json
+
+    with _transaction() as conn:
+        rows = conn.execute(
+            "SELECT id, owed_deliveries FROM executions WHERE owed_deliveries IS NOT NULL "
+            "ORDER BY julianday(claimed_at), claimed_at, id").fetchall()
+    kept = [(row["id"], kind, payload) for row in rows
+            for kind, payload in json.loads(row["owed_deliveries"]).items()]
+    return sorted(kept, key=lambda item: item[1] != "result")
+
+
+def clear_owed_delivery(execution_id: str, kind: str) -> None:
+    """Drop one kept send once the queue holds it (or it was sent)."""
+    import json
+
+    with _transaction(immediate=True) as conn:  # atomic across processes: never loses another kind
+        row = conn.execute("SELECT owed_deliveries FROM executions WHERE id=?", (str(execution_id),)).fetchone()
+        if row is None or row["owed_deliveries"] is None:
+            return
+        owed = json.loads(row["owed_deliveries"])
+        owed.pop(str(kind), None)
+        conn.execute("UPDATE executions SET owed_deliveries=? WHERE id=?",
+                     (json.dumps(owed, ensure_ascii=False, sort_keys=True) if owed else None,
+                      str(execution_id)))
 
 
 def create_execution(

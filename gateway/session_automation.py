@@ -451,14 +451,17 @@ def snapshot_local_automation(authority, adapter, event, identity, entry):
 
 
 def check_local_automation(authority, ref, row, *, route=None):
+    from gateway.session_unattended_unknown import request_derives_from
     live = authority.sessions.get(ref.session_id)
     route = route or (live.route if live is not None else None)
     payload = row['payload']
     descriptor = payload['local_automation_v1']
+    # A redelivered copy of a lost message keeps its producer's identity under a request id built
+    # from it (``build_recovered_request_id``, gateway/session_unattended_unknown).
     if (not route or set(payload) != {'text', 'local_automation_v1'}
             or row['principal_id'] != 'automation:' + route
             or descriptor['owner'] != ref.session_id or descriptor['route'] != route
-            or descriptor['identity'] != row['request_id']):
+            or not request_derives_from(row['request_id'], descriptor['identity'])):
         raise RuntimeStoreError('permission_denied')
     entry = authority.runner.session_store.lookup_by_session_key(route)
     if (entry is None or entry.suspended or (entry.session_id != descriptor['target']
@@ -512,6 +515,18 @@ async def admit_automation(authority, adapter, event, identity, replaces=()):
 _ROUTE_WAKE_PRODUCERS = frozenset({'kanban-wake', 'loop-tick'})
 
 
+def _route_wake_identity(row):
+    """The parsed producer identity (``[producer, route, uuid]``) of a native automation row, read
+    from its descriptor and bound to its request id: the original's, or a recovered copy's built from
+    it (``request_derives_from``), never parsed out of the request id. None for anything else."""
+    from gateway.session_unattended_unknown import request_derives_from
+    identity = row['payload'].get('native_text_v1', {}).get('automation', {}).get('identity')
+    if not request_derives_from(row['request_id'], identity):
+        return None
+    parsed = _identities([identity])
+    return parsed[0] if parsed else None
+
+
 async def move_route_wakes(runner, session_key, old_session_id):
     """After the route rotated (/new, /reset, compression-exhaustion reset), carry the old owner's
     still-queued route wakes to the fresh session, as main's #114456 kept a parked internal wake
@@ -538,10 +553,9 @@ async def move_route_wakes(runner, session_key, old_session_id):
         return
     actor = Principal('messaging-control', authority.profile_id, frozenset({'session:submit', 'session:control'}), 'reset')
     for row in rows:
-        automation = row['payload'].get('native_text_v1', {}).get('automation', {})
-        identity = json.loads(row['request_id']) if automation and row['request_id'].startswith('[') else None
+        identity = _route_wake_identity(row)
         if (row['status'] != 'queued' or row['principal_id'] != 'automation:' + session_key
-                or not isinstance(identity, list) or identity[:1] not in ([p] for p in _ROUTE_WAKE_PRODUCERS)):
+                or identity is None or identity[:1] not in ([p] for p in _ROUTE_WAKE_PRODUCERS)):
             continue
         try:
             await authority.cancel_queued(actor, old, row['admission_id'])
