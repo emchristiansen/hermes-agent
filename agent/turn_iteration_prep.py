@@ -296,22 +296,34 @@ def _current_turn_start(messages: Any, idx: Any, user_message: Any) -> int:
     return next((i for i in range(len(messages) - 1, -1, -1) if _anchors_current_turn(messages, i, user_message)), -1)
 
 
+TURN_HEAD_STEER = "_turn_head_steer"
+
+
 def _inject_steer_after_newest_tool_result(agent: Any, messages: Any, steer_text: str, *, turn_start: int) -> None:
     """Insert the steer marker as a standalone user row after the newest tool message of THIS turn
-    (after ``turn_start``, this turn's user row). With none — the first iteration, e.g. a steer
-    accepted during turn-start compression — or an unproven ``turn_start``, put the text back, with
-    its tickets, for the post-tool-batch drain or the turn-end settlement. A tool row of an earlier
-    turn is history: a steer spliced there is past context the model is told is already handled,
-    so the drain would book a delivery that never happened."""
+    (after ``turn_start``, this turn's user row). With none yet — the first iteration, e.g. messages
+    handed to a turn as it adopts its agent, or a steer accepted during turn-start compression — the
+    row follows this turn's still-unanswered user row, so the model sees it in this very call rather
+    than after a later tool batch or as a later turn of its own. Only an unproven ``turn_start``
+    puts the text back, with its tickets, for the post-tool-batch drain or the turn-end settlement.
+    A tool row of an earlier turn is history: a steer spliced there is past context the model is
+    told is already handled, so the drain would book a delivery that never happened."""
+    from agent.prompt_builder import steer_user_row
     if not isinstance(turn_start, int) or turn_start < 0:
         turn_start = len(messages)
     for _si in range(len(messages) - 1, turn_start, -1):
         _sm = messages[_si]
         if isinstance(_sm, dict) and _sm.get("role") == "tool":
-            from agent.prompt_builder import steer_user_row
             messages.insert(_si + 1, steer_user_row(steer_text))
             logger.debug("Pre-API-call steer drain: appended user row after tool msg at index %d", _si)
             return
+    if turn_start < len(messages) and all(
+            isinstance(_sm, dict) and _sm.get("role") == "user" for _sm in messages[turn_start:]):
+        # Marked (never stored or sent: a private key) so this turn's sequence repair keeps it its own
+        # row instead of folding it into the user row it follows (``_merge_consecutive_users``).
+        messages.append({**steer_user_row(steer_text), TURN_HEAD_STEER: True})
+        logger.debug("Pre-API-call steer drain: appended user row after this turn's user row at index %d", turn_start)
+        return
     from agent.agent_runtime_helpers import _requeue_pending_steer
     _requeue_pending_steer(agent, steer_text)
 

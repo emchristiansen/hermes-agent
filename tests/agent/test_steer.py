@@ -12,7 +12,7 @@ import threading
 import pytest
 
 from agent.agent_runtime_helpers_placeholders import _INTERRUPTED_PLACEHOLDER
-from agent.prompt_builder import STEER_MARKER_OPEN, format_steer_marker
+from agent.prompt_builder import STEER_DISPLAY_KIND, STEER_MARKER_OPEN, format_steer_marker, steer_user_row
 from run_agent import AIAgent
 from tools.registry import registry
 
@@ -755,6 +755,42 @@ class TestPreApiCallSteerDrain:
         assert STEER_MARKER_OPEN in messages[-1]["content"]
         assert "focus on error handling" in messages[-1]["content"]
         assert agent._pending_steer is None
+
+    def test_first_iteration_steer_lands_after_this_turns_user_row(self):
+        """A message handed to the turn before its first API call (no tool row yet) is in THAT
+        call: a standalone steer row after this turn's user row, not put back to wait for a tool
+        batch that a single-inference reply never makes, then for a turn of its own."""
+        from agent.turn_iteration_prep import _inject_steer_after_newest_tool_result
+
+        agent = _bare_agent()
+        earlier_tool = {"role": "tool", "content": "old output", "tool_call_id": "tc0"}
+        turn_row = {"role": "user", "content": "this turn's message"}
+        messages = [
+            {"role": "user", "content": "earlier"},
+            {"role": "assistant", "content": "", "tool_calls": [
+                {"id": "tc0", "function": {"name": "terminal", "arguments": "{}"}}
+            ]},
+            earlier_tool,
+            {"role": "assistant", "content": "earlier reply"},
+            turn_row,
+        ]
+        agent.steer("a human message that arrived meanwhile")
+        _inject_steer_after_newest_tool_result(agent, messages, agent._drain_pending_steer(), turn_start=4)
+        assert messages[3]["content"] == "earlier reply" and messages[4] is turn_row
+        assert messages[-1]["role"] == "user" and messages[-1]["display_kind"] == STEER_DISPLAY_KIND
+        assert "a human message that arrived meanwhile" in messages[-1]["content"]
+        assert turn_row["content"] == "this turn's message"
+        assert agent._pending_steer is None
+
+    def test_unproven_turn_start_still_puts_the_steer_back(self):
+        from agent.turn_iteration_prep import _inject_steer_after_newest_tool_result
+
+        agent = _bare_agent()
+        messages = [{"role": "user", "content": "x"}]
+        agent.steer("later")
+        _inject_steer_after_newest_tool_result(agent, messages, agent._drain_pending_steer(), turn_start=-1)
+        assert messages == [{"role": "user", "content": "x"}]
+        assert "later" in (agent._pending_steer or "")
 
 
 

@@ -135,7 +135,8 @@ def _tool_call(call_id: str):
                            function=SimpleNamespace(name=_PROBE_TOOL, arguments="{}"))
 
 
-def _run_turn(monkeypatch, tmp_path, *, tool_rounds: int = 2, compress: bool = True, loop_compress: bool = False):
+def _run_turn(monkeypatch, tmp_path, *, tool_rounds: int = 2, compress: bool = True, loop_compress: bool = False,
+              steer_in_final_call: bool = False):
     from tests.agent.test_run_agent import _mock_response
 
     agent, db = _make_agent(monkeypatch, tmp_path)
@@ -152,6 +153,8 @@ def _run_turn(monkeypatch, tmp_path, *, tool_rounds: int = 2, compress: bool = T
     def model_call(api_kwargs):
         payloads.append([dict(m) for m in api_kwargs["messages"]])
         if len(payloads) > tool_rounds:
+            if steer_in_final_call:  # handed over while the turn's last (text-only) request is in flight
+                assert agent.steer(FOLLOW, ticket="admission-483", delivered_by={}) is True
             return _mock_response(content="Handled.", finish_reason="stop")
         if len(payloads) == 1:
             if not compress:  # no summary call to land in: the wake is handed over during the first request
@@ -194,6 +197,10 @@ def _turn_start(payload: list[dict]) -> int:
     return max(i for i, m in enumerate(payload) if m.get("role") == "user" and INBOUND in str(m.get("content")))
 
 
+def _wake_index(payload: list[dict]) -> int:
+    return min(i for i, m in enumerate(payload) if m.get("role") == "user" and WAKE in str(m.get("content")))
+
+
 def test_steer_accepted_during_preflight_compression_reaches_this_turn(monkeypatch, tmp_path):
     """A4: the wake booked ``steered`` must reach the model inside this turn, after this turn's
     user row and after one of this turn's tool results, never spliced into earlier history."""
@@ -209,24 +216,45 @@ def test_steer_accepted_during_preflight_compression_reaches_this_turn(monkeypat
                     delivered.append((i, start, payload[i - 1].get("role")))
         assert delivered, "the steered wake never reached a request"
         for i, start, before in delivered:
-            assert i > start, f"wake spliced into history at {i}, before this turn's user row at {start}"
-            assert before == "tool"
+            # Handed over before the first request: in THAT request, never before this turn's user row.
+            # The wire copy may fold the steer row into this turn's user row (strict alternation).
+            assert i >= start, f"wake spliced into history at {i}, before this turn's user row at {start}"
+        assert _wake_index(payloads[0]) >= _turn_start(payloads[0])
         # The gateway's settlement reads it consumed, so the admission's ``steered`` outcome is true.
         assert agent.withdraw_steer("admission-481") is False
     finally:
         db.close()
 
 
-def test_steer_with_no_tool_batch_left_in_the_turn_goes_back_unconsumed(monkeypatch, tmp_path):
-    """A4, other branch: the turn answers without a tool call, so no tool batch of this turn can carry
-    the wake. It must reach no request (not even as history) and read unconsumed at settlement, so
-    the gateway returns the admission to its own queue place instead of booking a false ``steered``."""
+def test_steer_handed_over_before_the_first_request_reaches_it_with_no_tool_batch(monkeypatch, tmp_path):
+    """Earliest model visibility: a turn that answers in ONE text-only call still sees the wake handed
+    over before that call (here during turn-start compression) IN that call, after this turn's user
+    row, persisted as its own steer row; settlement reads it consumed, so ``steered`` is true."""
     agent, db, result, payloads, rows = _run_turn(monkeypatch, tmp_path, tool_rounds=0)
     try:
         assert result["completed"] is True and len(payloads) == 1
-        assert not any(WAKE in str(m.get("content")) for m in payloads[0])
-        assert not any(WAKE in str(r.get("content")) for r in rows)
-        assert agent.withdraw_steer("admission-481") is True
+        assert _wake_index(payloads[0]) >= _turn_start(payloads[0])
+        steer_rows = [r for r in rows if r.get("display_kind") == STEER_DISPLAY_KIND]
+        assert len(steer_rows) == 1 and WAKE in steer_rows[0]["content"]
+        assert INBOUND not in steer_rows[0]["content"]
+        assert len([r for r in rows if INBOUND in str(r.get("content"))]) == 1
+        assert agent.withdraw_steer("admission-481") is False
+        assert result.get("pending_steer") is None
+    finally:
+        db.close()
+
+
+def test_steer_handed_over_during_the_final_call_goes_back_unconsumed(monkeypatch, tmp_path):
+    """A message handed over while the turn's last, text-only request is in flight reaches no request
+    and no stored row of this turn and reads unconsumed, so the gateway returns it (no false
+    ``steered``) and the next claim's adoption hands it to that turn's first request."""
+    agent, db, result, payloads, rows = _run_turn(monkeypatch, tmp_path, tool_rounds=0, compress=False,
+                                                  steer_in_final_call=True)
+    try:
+        assert result["completed"] is True and len(payloads) == 1
+        assert not any(FOLLOW in str(m.get("content")) for m in payloads[0])
+        assert not any(FOLLOW in str(r.get("content")) for r in rows)
+        assert agent.withdraw_steer("admission-483") is True
     finally:
         db.close()
 

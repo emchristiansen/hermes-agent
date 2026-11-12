@@ -682,6 +682,10 @@ def _merge_consecutive_users(messages: list[dict]) -> tuple[list[dict], int]:
             # A /steer row that ended the previous run is already persisted; merging the next
             # prompt into it would rewrite it in place and re-break replay parity.
             and prev.get("display_kind") != STEER_DISPLAY_KIND
+            # Nor fold the steer the pre-API drain put right after this turn's user row on its first
+            # iteration: it is its own row for the rest of the turn (the stored pair folds like any
+            # other once reloaded, when the private mark is gone).
+            and not msg.get("_turn_head_steer")
             # Only merge plain-text content; leave multimodal (list or undecodable sentinel) content alone.
             and _plain_text(prev.get("content", "")) and _plain_text(msg.get("content", ""))
         ):
