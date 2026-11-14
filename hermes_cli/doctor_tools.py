@@ -510,8 +510,11 @@ def _warn_partially_stripped_toolsets(f: Finding) -> None:
     """An enabled CLI toolset that agent.disabled_toolsets cuts down still reads as available above;
     name the missing tools and the entry removing them (#134593)."""
     from hermes_cli.config import load_config
-    from hermes_cli.tools_config import _get_platform_tools, toolsets_partially_stripped
+    from hermes_cli.tools_config import _get_platform_tools, toolsets_partially_stripped, toolsets_tools_disabled
     config = load_config() or {}
-    for ts, (tools, by, hint) in toolsets_partially_stripped(config, _get_platform_tools(config, "cli")).items():
+    enabled = _get_platform_tools(config, "cli")
+    for ts, (tools, by, hint) in toolsets_partially_stripped(config, enabled).items():
         check_warn(f"{ts} (partly disabled)", f"({', '.join(tools)} removed by agent.disabled_toolsets: {', '.join(by)})")
         f.issues.append(f"{ts}: {hint[0].upper()}{hint[1:]} {', '.join(tools)}")
+    for ts, tools in toolsets_tools_disabled(config, enabled).items():  # deliberate per-tool removal: no repair issue
+        check_warn(f"{ts} (partly disabled)", f"({', '.join(tools)} removed by agent.disabled_tools)")

@@ -276,9 +276,9 @@ def _tool_defs_cache_key(
     """Memo key for get_tool_definitions, or None when caching must be bypassed.
 
     Covers every argument plus everything that changes the result without one:
-    registry generation, check_fn cache epoch, config.yaml stat signature (dynamic
-    schemas), kanban context, profile scope. check_fn verdicts expire the entry
-    itself (see get_tool_definitions).
+    ``agent.disabled_tools``, registry generation, check_fn cache epoch, config.yaml
+    stat signature (dynamic schemas), kanban context, profile scope. check_fn
+    verdicts expire the entry itself (see get_tool_definitions).
     """
     profile_scope = check_fn_cache_scope()
     if profile_scope == CHECK_FN_CACHE_BYPASS:
@@ -292,7 +292,8 @@ def _tool_defs_cache_key(
     from tools.environments.sandbox_scope import hosted_scope
     return (
         registry.current_scope_key(), frozenset(enabled_toolsets) if enabled_toolsets is not None else None,
-        frozenset(disabled_toolsets) if disabled_toolsets else None, registry._generation, cfg_fp,
+        frozenset(disabled_toolsets) if disabled_toolsets else None, configured_disabled_tools() or None,
+        registry._generation, cfg_fp,
         bool(os.environ.get("HERMES_KANBAN_TASK")), bool(skip_tool_search_assembly),
         _is_delegated_child_context(), _is_dispatcher_owned_worker(), profile_scope, check_fn_cache_epoch(),
         hosted_scope() is not None,
@@ -354,7 +355,43 @@ def _select_tool_names(enabled_toolsets: Optional[list[str]], disabled_toolsets:
     # disabled toolset are strictly stripped out. See issue #17309.
     if disabled_toolsets:
         _apply_toolset_selection(tools, disabled_toolsets, quiet_mode, disable=True)
+    _subtract_disabled_tools(tools, quiet_mode)
     return tools
+
+
+def configured_disabled_tools(config: Optional[dict] = None) -> frozenset:
+    """Tool names ``agent.disabled_tools`` removes from every session of the active profile (or of
+    *config*), legacy aliases mapped to the current name; empty when the key is absent or empty.
+    Read here rather than threaded beside ``disabled_toolsets``: every selection (agent load, MCP
+    refresh, pinned tools[], tool_search bridge, delegate children, gateway/TUI/ACP/cron builders)
+    already funnels through :func:`_select_tool_names`, and dispatch refuses the name below."""
+    if config is None:
+        try:
+            from hermes_cli.config import load_config_readonly
+            config = load_config_readonly() or {}
+        except Exception as e:  # pragma: no cover — an unreadable config must not break tool loading
+            logger.debug("agent.disabled_tools unreadable: %s", e)
+            return frozenset()
+    agent_cfg = config.get("agent") if isinstance(config, dict) else None
+    if not isinstance(agent_cfg, dict) or not agent_cfg.get("disabled_tools"):
+        return frozenset()
+    from agent.skill_utils import parse_config_string_list
+    names = (name.strip() for name in parse_config_string_list(agent_cfg["disabled_tools"]))
+    return frozenset(_LEGACY_TOOL_ALIASES.get(name, name) for name in names if name)
+
+
+def _subtract_disabled_tools(tools: set, quiet_mode: bool) -> None:
+    """Remove ``agent.disabled_tools`` from *tools* — after the toolset subtraction, so a composite
+    cannot re-add one — warning (like an unknown toolset) about a name no registered tool has."""
+    disabled = configured_disabled_tools()
+    if not disabled:
+        return
+    tools.difference_update(disabled)
+    if not quiet_mode:
+        for name in sorted(disabled):
+            if registry.get_entry(name) is None:
+                print(f"⚠️  Unknown tool in agent.disabled_tools: {name}")
+        print(f"🚫 Disabled tools: {', '.join(sorted(disabled))}")
 
 
 # --- Dynamic schema rewrites -------------------------------------------------
@@ -933,6 +970,10 @@ def handle_function_call(
         # Callers outside the agent loop (execute_code RPC, the session kernel, the MCP bridge,
         # connector batches) meet the same allowlist before bridges, connectors or the registry.
         return tool_error(refusal)
+    if function_name in configured_disabled_tools():
+        # Never in this profile's schemas, so a hallucinated or replayed call (or one through
+        # execute_code, the bridge's tool_call, a connector batch) meets the unknown-tool refusal.
+        return tool_error(f"Unknown tool: {function_name}")
 
     def _emit(result: Any, **extra: Any) -> Any:
         """Emit post_tool_call with this call's identity fields; returns *result*."""

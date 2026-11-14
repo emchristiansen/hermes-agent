@@ -264,6 +264,9 @@ DEFAULT_CONFIG = {
         # vision_analyze and prepend the description. vision_analyze stays a tool regardless.
         "image_input_mode": "auto",
         "disabled_toolsets": [],
+        # Individual tool names removed after toolset selection (e.g. [skill_manage] keeps skills_list
+        # and skill_view); see model_tools.configured_disabled_tools.
+        "disabled_tools": [],
         # Model name (any reasonable spelling) -> effort level; overrides agent.reasoning_effort
         # when the current model matches. Edit in config.yaml (no CLI support: dots in keys).
         "reasoning_overrides": {},

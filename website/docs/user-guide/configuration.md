@@ -1056,6 +1056,23 @@ every entry here that the enabled toolsets fully cover.
 
 Leaving the list empty, or omitting the key, is a no-op.
 
+To remove single tools rather than whole toolsets, list tool names under
+`agent.disabled_tools`. The rest of each toolset stays:
+
+```yaml
+agent:
+  disabled_tools:
+    - skill_manage   # skills_list and skill_view stay
+```
+
+A listed tool is subtracted after `agent.disabled_toolsets`, everywhere that
+list applies (CLI, gateway, TUI, ACP, cron, kanban workers, delegated
+subagents). It is also left out of the `tool_search` catalog, even when
+`tools.tool_search.defer` names it. A call to it is refused as an unknown
+tool. `hermes tools list` and `hermes doctor` name the enabled toolsets it
+cuts down. An unknown name is reported (`Unknown tool in agent.disabled_tools`)
+and otherwise ignored.
+
 ## Git Worktree Isolation
 
 Enable isolated git worktrees for running multiple agents in parallel on the same repo:

@@ -710,6 +710,20 @@ def toolsets_partially_stripped(config: dict, enabled_toolsets: set[str]) -> dic
     return report
 
 
+def toolsets_tools_disabled(config: dict, enabled_toolsets: set[str]) -> dict[str, list[str]]:
+    """``{toolset: [tools]}`` for enabled toolsets that ``agent.disabled_tools`` cuts down: the per-tool
+    counterpart of :func:`toolsets_partially_stripped` for inspection surfaces."""
+    from model_tools import configured_disabled_tools
+    from toolsets import resolve_toolset, validate_toolset
+
+    disabled = configured_disabled_tools(config)
+    if not disabled:
+        return {}
+    report = {name: sorted(disabled.intersection(resolve_toolset(name)))
+              for name in sorted(enabled_toolsets) if validate_toolset(name)}
+    return {name: tools for name, tools in report.items() if tools}
+
+
 def _recover_platform_native_toolsets(enabled_toolsets: set[str], platform: str, *, skip: set[str]) -> None:
     """Add non-configurable platform toolsets (discord, feishu_*) in place: in the default composite but not in
     CONFIGURABLE_TOOLSETS, so never in a checklist or saved list. Runs for BOTH ``_get_platform_tools`` branches."""

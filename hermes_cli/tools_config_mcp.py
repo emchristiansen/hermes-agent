@@ -184,9 +184,11 @@ def _apply_mcp_change(config: dict, targets: list[str], action: str) -> set[str]
     return failed_servers
 
 
-def _print_tools_list(enabled_toolsets: set, mcp_servers: dict, platform: str = "cli", stripped: dict | None = None):
+def _print_tools_list(enabled_toolsets: set, mcp_servers: dict, platform: str = "cli", stripped: dict | None = None,
+                      tools_disabled: dict | None = None):
     """Print a summary of enabled/disabled toolsets and MCP tool filters. ``stripped`` is
-    ``tools_config.toolsets_partially_stripped`` output: enabled rows that agent.disabled_toolsets cuts down."""
+    ``tools_config.toolsets_partially_stripped`` output: enabled rows that agent.disabled_toolsets cuts down;
+    ``tools_disabled`` is ``tools_config.toolsets_tools_disabled`` output, the same for agent.disabled_tools."""
     from hermes_cli.tools_config import CONFIGURABLE_TOOLSETS, _get_effective_configurable_toolsets
 
     effective_all = _get_effective_configurable_toolsets()
@@ -200,6 +202,9 @@ def _print_tools_list(enabled_toolsets: set, mcp_servers: dict, platform: str = 
             if ts_key in (stripped or {}) and ts_key in enabled_toolsets:
                 tools, by, hint = stripped[ts_key]
                 print(color(f"      ⚠ {', '.join(tools)} removed by agent.disabled_toolsets: {', '.join(by)} ({hint})",
+                            Colors.YELLOW))
+            if ts_key in (tools_disabled or {}) and ts_key in enabled_toolsets:
+                print(color(f"      ⚠ {', '.join(tools_disabled[ts_key])} removed by agent.disabled_tools",
                             Colors.YELLOW))
 
     print(f"Built-in toolsets ({platform}):")
@@ -258,9 +263,10 @@ def tools_disable_enable_command(args):
         return
 
     if action == "list":
-        from hermes_cli.tools_config import toolsets_partially_stripped
+        from hermes_cli.tools_config import toolsets_partially_stripped, toolsets_tools_disabled
         enabled = _get_platform_tools(config, platform, include_default_mcp_servers=False)
-        _print_tools_list(enabled, config.get("mcp_servers") or {}, platform, toolsets_partially_stripped(config, enabled))
+        _print_tools_list(enabled, config.get("mcp_servers") or {}, platform, toolsets_partially_stripped(config, enabled),
+                          toolsets_tools_disabled(config, enabled))
         return
 
     targets: list[str] = args.names
