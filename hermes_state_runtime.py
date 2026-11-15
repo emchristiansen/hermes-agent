@@ -230,6 +230,9 @@ def claim_session_input(db, *, epoch: int, session_id: str, _guard=None, head=_A
             return None
         generation = session['runtime_generation'] + 1
         conn.execute('UPDATE sessions SET runtime_generation=? WHERE id=?', (generation, session_id))
+        incarnation = _session(conn, session_id)['runtime_incarnation']
+        conn.execute('UPDATE session_admissions SET generation_incarnation=? WHERE admission_id=?',
+                     (incarnation, row['admission_id']))
         changed = conn.execute("UPDATE session_admissions SET status='started',owner_epoch=?,generation=? WHERE admission_id=? AND status='queued'", (epoch, generation, row['admission_id']))
         if changed.rowcount != 1:
             raise RuntimeStoreError('stale_generation')
@@ -243,7 +246,8 @@ def claim_session_input(db, *, epoch: int, session_id: str, _guard=None, head=_A
 
 
 def settle_session_input(db, *, epoch: int, admission_id: str, generation: int, outcome: str,
-                         result: dict | None = None, _transfers=None, _terminal_write=None) -> dict:
+                         result: dict | None = None, _transfers=None, _terminal_write=None,
+                         expected_incarnation=None) -> dict:
     """``_terminal_write(conn, row)`` is the owner's same-transaction effect (a transcript notice,
     ``gateway.session_results.finish_result``); like ``resolve_unknown_session_input``'s it must
     not commit, may run again on SQLite retry, and raising rolls the settlement back."""
@@ -254,6 +258,9 @@ def settle_session_input(db, *, epoch: int, admission_id: str, generation: int, 
         _epoch(conn, epoch)
         row = _admission(conn, admission_id)
         session = _session(conn, row['target_session_id'])
+        if expected_incarnation is not None and (row['generation_incarnation'] != expected_incarnation
+                or session['runtime_incarnation'] != expected_incarnation):
+            raise RuntimeStoreError('stale_generation')
         if (row['status'] != 'started' or row['owner_epoch'] != epoch
                 or type(generation) is not int or row['generation'] != generation
                 or session['runtime_generation'] != generation):
@@ -267,8 +274,10 @@ def settle_session_input(db, *, epoch: int, admission_id: str, generation: int, 
             conn.execute('INSERT INTO state_meta(key,value) VALUES(?,?) '
                          'ON CONFLICT(key) DO UPDATE SET value=excluded.value',
                          (RESULT_PREFIX + admission_id, encoded))
-        conn.execute("UPDATE session_admissions SET status='terminal',outcome=? WHERE admission_id=?", (outcome, admission_id))
-        settle_steer_transfers(conn, epoch=epoch, generation=generation, transfers=_transfers, outcome=outcome)
+        conn.execute("UPDATE session_admissions SET status='terminal',outcome=?,settled_incarnation=? WHERE admission_id=?",
+                     (outcome, expected_incarnation, admission_id))
+        settle_steer_transfers(conn, epoch=epoch, generation=generation, transfers=_transfers,
+                              outcome=outcome, expected_incarnation=expected_incarnation)
         conn.execute('UPDATE sessions SET runtime_revision=runtime_revision+1 WHERE id=?', (row['target_session_id'],))
         return _row(_admission(conn, admission_id))
     return db._execute_write(write)
@@ -307,7 +316,8 @@ def steer_replayed(row) -> bool:
 
 def _requeue_transfer(conn, *, admission_id: str, epoch: int, generation: int) -> bool:
     """A transfer still bound to the claim ``(epoch, generation)`` goes back to its FIFO place (``seq``)."""
-    return conn.execute("UPDATE session_admissions SET status='queued',outcome=NULL,generation=NULL "
+    return conn.execute("UPDATE session_admissions SET status='queued',outcome=NULL,generation=NULL,"
+                        "generation_incarnation=NULL,settled_incarnation=NULL "
                         "WHERE admission_id=? AND status='terminal' AND outcome=? AND owner_epoch=? "
                         "AND generation=?", (admission_id, STEERING, epoch, generation)).rowcount == 1
 
@@ -328,13 +338,16 @@ def steer_session_input(db, *, epoch: int, admission_id: str, generation: int) -
                 "SELECT 1 FROM session_admissions WHERE target_session_id=? AND status='started' "
                 "AND owner_epoch=? AND generation=?", (row['target_session_id'], epoch, generation)).fetchone() is None:
             raise RuntimeStoreError('session_idle')
-        conn.execute("UPDATE session_admissions SET status='terminal',outcome=?,owner_epoch=?,generation=? "
-                     "WHERE admission_id=?", (STEERING, epoch, generation, admission_id))
+        incarnation = _session(conn, row['target_session_id'])['runtime_incarnation']
+        conn.execute("UPDATE session_admissions SET status='terminal',outcome=?,owner_epoch=?,generation=?,"
+                     "generation_incarnation=?,settled_incarnation=NULL WHERE admission_id=?",
+                     (STEERING, epoch, generation, incarnation, admission_id))
         return _row(_admission(conn, admission_id)), True
     return db._execute_write(write)
 
 
-def settle_steer_transfers(conn, *, epoch: int, generation: int, transfers, outcome: str) -> None:
+def settle_steer_transfers(conn, *, epoch: int, generation: int, transfers, outcome: str,
+                          expected_incarnation=None) -> None:
     """In the receiving claim's terminal write: each admission bound to it settles ``steered`` only if
     its text reached the claim's agent (``transfers[id]``) and the claim completed; a delivered text
     under any other ending is ``interrupted`` (never replayed); an undelivered one is queued again."""
@@ -342,9 +355,10 @@ def settle_steer_transfers(conn, *, epoch: int, generation: int, transfers, outc
         if not delivered:
             _requeue_transfer(conn, admission_id=admission_id, epoch=epoch, generation=generation)
             continue
-        conn.execute("UPDATE session_admissions SET outcome=? WHERE admission_id=? AND status='terminal' "
+        conn.execute("UPDATE session_admissions SET outcome=?,settled_incarnation=? WHERE admission_id=? AND status='terminal' "
                      "AND outcome=? AND owner_epoch=? AND generation=?",
-                     ('steered' if outcome == 'completed' else 'interrupted', admission_id, STEERING, epoch, generation))
+                     ('steered' if outcome == 'completed' else 'interrupted', expected_incarnation,
+                      admission_id, STEERING, epoch, generation))
 
 
 def revert_steer_input(db, *, epoch: int, admission_id: str, generation: int) -> bool:
@@ -606,6 +620,7 @@ def _import_legacy_row(conn, row, epoch, principal_id):
         target, json.dumps(chain), encoded, digest, intent, status, row['outcome'], epoch, generation))
     if generation is not None:
         conn.execute('UPDATE sessions SET runtime_generation=MAX(runtime_generation,?) WHERE id=?', (generation, target))
+        conn.execute('UPDATE sessions SET runtime_incarnation=NULL WHERE id=?', (target,))
 
 
 def import_legacy_session_admissions(db, *, epoch: int, source_path, principal_id: str,
@@ -647,6 +662,7 @@ def import_legacy_session_admissions(db, *, epoch: int, source_path, principal_i
                     raise RuntimeStoreError('invalid_params')
                 target = _canonical_chain(conn, _text(execution['root']))[-1]
                 conn.execute('UPDATE sessions SET runtime_generation=MAX(runtime_generation,?) WHERE id=?', (generation, target))
+                conn.execute('UPDATE sessions SET runtime_incarnation=NULL WHERE id=?', (target,))
             for row in rows:
                 _import_legacy_row(conn, row, epoch, principal_id)
             conn.execute('INSERT INTO state_meta(key,value) VALUES(?,?)', (_IMPORT_KEY, marker))

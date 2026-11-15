@@ -70,3 +70,23 @@ def test_outbox_dir_only_names_paths_inside_worker_outboxes(tmp_path, bad):
     assert outbox_dir(tmp_path, "admission-worker:" + "ab" * 16).parent == tmp_path / "worker-outboxes"
     with pytest.raises(ValueError):
         outbox_dir(tmp_path, "admission-worker:" + bad if bad else bad)
+
+
+def test_bootstrap_identity_cannot_disagree_with_scope_or_inherit_an_assignment(monkeypatch):
+    import os
+    from agent.managed_worker import bind_worker_policy
+    monkeypatch.setattr('agent.safe_worker_policy._bind_worker_config', lambda config: None)
+    frame = {'scope': {'generation': 3}, 'policy': {'config_json': '{}'}, 'ignore_user_config': False,
+             'lifecycle_v1': {'generation': 2, 'incarnation': 'a' * 64}}
+    with pytest.raises(ValueError, match='invalid_lifecycle_incarnation'):
+        bind_worker_policy(frame)
+    frame['lifecycle_v1']['generation'] = 3
+    monkeypatch.setenv('HERMES_RUNTIME_INCARNATION', 'b' * 64)
+    monkeypatch.setenv('HERMES_RUNTIME_GENERATION', '4')
+    bind_worker_policy(frame)
+    assert os.environ['HERMES_RUNTIME_INCARNATION'] == 'a' * 64
+    assert os.environ['HERMES_RUNTIME_GENERATION'] == '3'
+    del frame['lifecycle_v1']
+    bind_worker_policy(frame)
+    assert 'HERMES_RUNTIME_INCARNATION' not in os.environ
+    assert 'HERMES_RUNTIME_GENERATION' not in os.environ

@@ -96,6 +96,8 @@ def reserve_admission_worker(authority, *, admission_id, process, principal_id, 
         # The private worker fence follows its physical assignment; admission/FIFO
         # generation and identity remain on the logical owner.
         conn.execute('UPDATE sessions SET runtime_generation=? WHERE id=?', (generation, sid))
+        from hermes_state_incarnation import copy_runtime_incarnation
+        copy_runtime_incarnation(conn, owner, sid)
         if sid != owner:
             conn.execute("UPDATE session_admissions SET lineage_json=json_insert(lineage_json,'$[#]',?) "
                          "WHERE admission_id=?", (sid, admission_id))

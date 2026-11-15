@@ -122,9 +122,12 @@ def main():
             try:
                 with closing(connect(board='owned')) as conn:
                     launched = dispatch.dispatch_once(conn, board='owned', max_spawn=1)
-                    assert [s[0] for s in launched.spawned] == [tid], launched
+                    assert [s[0] for s in launched.spawned] == [tid], (launched,
+                        [dict(r) for r in conn.execute('SELECT id,status,current_run_id FROM tasks')],
+                        [dict(r) for r in conn.execute('SELECT kind,payload FROM task_events')])
                     task = kb.get_task(conn, tid)
-                    params = dict(task_id=tid, board='owned', run_id=task.current_run_id, claim_lock=task.claim_lock)
+                    params = dict(task_id=tid, board='owned', run_id=task.current_run_id, claim_lock=task.claim_lock,
+                                  incarnation=kb.get_run(conn, task.current_run_id).incarnation)
                     assert peer.blocked.wait(55), 'model never reached'
                     active = kb.get_task(conn, tid)
                     receipt.update(client_pid=clients[0].pid, stored_pid=active.worker_pid, run_id=task.current_run_id)
@@ -183,8 +186,23 @@ def main():
             with closing(sqlite3.connect((home / 'state.db').as_uri() + '?mode=ro', uri=True)) as db:
                 receipt['source'] = db.execute('SELECT source FROM sessions WHERE id=?', (sid,)).fetchone()[0]
                 receipt['admissions'] = db.execute('SELECT count(*) FROM session_admissions').fetchone()[0]
+                admission = db.execute('SELECT admission_id,request_id,target_session_id,status,generation_incarnation,settled_incarnation '
+                                       'FROM session_admissions').fetchone()
+                assert db.execute('SELECT version FROM lifecycle_identity_contract').fetchall() == [(1,)]
+                assert admission[2:4] == (sid, 'terminal'), admission
+                assert admission[4] and len(admission[4]) == 64 and admission[4] == admission[5], admission
+                from gateway.session_kanban import claim_request
+                assert admission[1] == claim_request(params)
+                receipt['admission_certificate'] = dict(admission_id=admission[0], request_id=admission[1],
+                                                       generation_incarnation=admission[4], settled_incarnation=admission[5])
             with closing(connect(board='owned')) as conn:
                 receipt['task_status'] = kb.get_task(conn, tid).status
+                bindings = [json.loads(r[0]) for r in conn.execute(
+                    "SELECT payload FROM task_events WHERE task_id=? AND run_id=? AND kind='owner_admission_bound'",
+                    (tid, params['run_id']))]
+                assert len(bindings) == 1 and bindings[0]['admission_id'] == admission[0], bindings
+                assert bindings[0]['incarnation'] == params['incarnation']
+                receipt['attempt_incarnation'] = params['incarnation']
             wire = json.dumps(peer.requests)
             turns = [r for r in peer.requests if r.get('tools')]
             prefixes = [json.dumps([m for m in r['messages'] if m['role'] in {'system', 'developer'}]) for r in turns]

@@ -46,7 +46,7 @@ def _store_facts(db, session_ids):
     with db._read_ctx() as conn:
         rows = conn.execute(
             "SELECT s.id, s.source, s.title, s.started_at, s.ended_at, s.message_count, s.model, s.hidden, "
-            "s.archived, s.runtime_revision, s.runtime_generation, "
+            "s.archived, s.runtime_revision, s.runtime_generation, s.runtime_incarnation, "
             "(SELECT t.ended_at FROM state_meta m JOIN sessions t ON t.id = CASE WHEN json_valid(m.value) "
             "THEN json_extract(m.value, '$.entry.session_id') END WHERE m.key = ? || s.id) AS target_ended_at "
             "FROM sessions s WHERE s.id IN (SELECT value FROM json_each(?))", (POLICY_PREFIX, ids)).fetchall()
@@ -105,7 +105,7 @@ async def live_entries(authority, actor) -> list[LiveEntry]:
             masked = _masked_pending(live, pending.get(sid, []))
             state = _execution_state(masked)
             handle = SessionHandle(SessionRef(authority.profile_id, sid), authority.instance_id, authority.epoch,
-                                   row['runtime_revision'], row['runtime_generation'], state)
+                                   row['runtime_revision'], row['runtime_generation'], state, row['runtime_incarnation'])
             entries.append(LiveEntry(sid, live, handle, row, masked,
                                      closed_idle_unviewed(live, state, row['target_ended_at'])))
     return entries

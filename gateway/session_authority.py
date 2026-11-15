@@ -319,7 +319,7 @@ class SessionAuthority:
         state = 'unknown' if any(r['status'] == 'unknown' for r in pending) else (
             'running' if any(r['status'] == 'started' for r in pending) else 'idle')
         return SessionHandle(ref, self.instance_id, self.epoch, row['runtime_revision'],
-                             row['runtime_generation'], state)
+                             row['runtime_generation'], state, row['runtime_incarnation'])
 
     async def resolve(self, actor, ref):
         self.authorize(actor, ref, 'session:read')

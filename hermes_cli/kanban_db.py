@@ -638,6 +638,7 @@ class Task:
     block_kind: Optional[str] = None
     block_recurrences: int = 0               # unblock-loop counter, see BLOCK_RECURRENCE_LIMIT
     completion_contract: Optional[str] = None
+    incarnation: Optional[str] = None
 
     @classmethod
     def from_row(cls, row: sqlite3.Row) -> Task:
@@ -669,7 +670,7 @@ _TASK_EPOCH_COLUMNS = ("created_at", "started_at", "completed_at", "claim_expire
 _TASK_OPTIONAL_COLUMNS = (
     "branch_name", "project_id", "tenant", "result", "idempotency_key", "worker_pid",
     "max_runtime_seconds", "current_run_id", "workflow_template_id",
-    "current_step_key", "max_retries", "session_id", "completion_contract",
+    "current_step_key", "max_retries", "session_id", "completion_contract", "incarnation",
 )
 # Text columns where "" is stored/read as "not set".
 _TASK_EMPTY_IS_NULL_COLUMNS = (
@@ -698,6 +699,7 @@ class Run:
     summary: Optional[str]
     metadata: Optional[dict]
     error: Optional[str]
+    incarnation: Optional[str] = None
 
     @classmethod
     def from_row(cls, row: sqlite3.Row) -> Run:
@@ -711,6 +713,7 @@ class Run:
             **{col: _to_epoch(row[col]) for col in ("claim_expires", "last_heartbeat_at", "ended_at")},
             id=int(row["id"]), started_at=_to_epoch(row["started_at"]) or 0,
             metadata=_json_or(_lossy_text(row["metadata"])),
+            incarnation=row["incarnation"] if "incarnation" in row.keys() else None,
         )
 
 
@@ -775,6 +778,7 @@ class Event:
 
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS tasks (
+    incarnation TEXT,
     id                   TEXT PRIMARY KEY,
     title                TEXT NOT NULL,
     body                 TEXT,
@@ -908,7 +912,8 @@ CREATE TABLE IF NOT EXISTS task_events (
 -- workflow routing; in v1 the column is nullable and unused (kernel
 -- ignores it).
 CREATE TABLE IF NOT EXISTS task_runs (
-    id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    incarnation TEXT,
     task_id             TEXT NOT NULL,
     profile             TEXT,
     step_key            TEXT,
@@ -1267,8 +1272,8 @@ def create_task(
                         max_runtime_seconds,
                         skills, max_retries, model_override, provider_override,
                         reasoning_effort,
-                        goal_mode, goal_max_turns, session_id, completion_contract
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        goal_mode, goal_max_turns, session_id, completion_contract, incarnation
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, lower(hex(randomblob(32))))
                     """,
                     (
                         task_id, title.strip(), body, assignee, task_status, priority,
@@ -2151,8 +2156,8 @@ def _claim_and_open_run(
         INSERT INTO task_runs (
             task_id, profile, step_key, status,
             claim_lock, claim_expires, max_runtime_seconds,
-            started_at
-        ) VALUES (?, ?, ?, 'running', ?, ?, ?, ?)
+            started_at, incarnation
+        ) VALUES (?, ?, ?, 'running', ?, ?, ?, ?, lower(hex(randomblob(32))))
         """,
         (
             task_id, trow["assignee"] if trow else None, trow["current_step_key"] if trow else None,
@@ -4132,20 +4137,6 @@ def list_runs(
     return [Run.from_row(r) for r in rows]
 
 
-def get_run(conn: sqlite3.Connection, run_id: int) -> Optional[Run]:
-    row = conn.execute("SELECT * FROM task_runs WHERE id = ?", (int(run_id),)).fetchone()
-    return Run.from_row(row) if row else None
-
-
-def latest_run(conn: sqlite3.Connection, task_id: str) -> Optional[Run]:
-    """Return the most recent run regardless of outcome (active or closed)."""
-    row = conn.execute(
-        "SELECT * FROM task_runs WHERE task_id = ? "
-        "ORDER BY started_at DESC, id DESC LIMIT 1", (task_id,),
-    ).fetchone()
-    return Run.from_row(row) if row else None
-
-
 def latest_summary(conn: sqlite3.Connection, task_id: str) -> Optional[str]:
     """Newest non-empty run summary, or None. Workers hand off via ``summary`` and
     leave ``tasks.result`` NULL, so views need this or a done task looks empty."""
@@ -4199,6 +4190,7 @@ def current_run_started_ats(conn: sqlite3.Connection, task_ids: Iterable[str]) -
 
 
 # --- Split modules (imported at the tail: they import this module as ``_kb``) ---
+from hermes_cli.kanban_db_incarnation import get_run, latest_run
 from hermes_cli.kanban_db_boards import (
     _default_board_display_name,
     _dir_holds_board,

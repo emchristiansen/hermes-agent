@@ -81,6 +81,7 @@ class CanonicalSessionHandle(Result):
     revision: int
     execution_generation: int
     execution_state: Literal['idle', 'running', 'waiting', 'unknown', 'terminal']
+    execution_incarnation: str | None = None
 
 
 class CanonicalPendingAdmission(AdmissionStatus):

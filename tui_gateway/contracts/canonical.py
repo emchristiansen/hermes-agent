@@ -429,6 +429,7 @@ class KanbanRunParams(Params):
     run_id: int
     claim_lock: str
     db: str | None = None
+    incarnation: str | None = None
 
 
 class KanbanRunResult(Result):

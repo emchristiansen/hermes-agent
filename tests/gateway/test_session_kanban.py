@@ -28,9 +28,10 @@ def test_claim_freezes_task_policy_and_rejects_forgery(tmp_path, monkeypatch):
             goal_max_turns=3, model_override='loop-model', provider_override='custom')
         kb.recompute_ready(conn)
         task = kb.claim_task(conn, task_id)
+        incarnation = kb.get_run(conn, task.current_run_id).incarnation
     actor = Principal('owner', str(tmp_path), frozenset({'session:create'}), 'transport')
     connection = SimpleNamespace(authority=SimpleNamespace(profile_id=str(tmp_path)), actor=actor, native_owner=True)
-    params = dict(board='owned', task_id=task.id, run_id=task.current_run_id, claim_lock=task.claim_lock)
+    params = dict(board='owned', task_id=task.id, run_id=task.current_run_id, claim_lock=task.claim_lock, incarnation=incarnation)
     from gateway.session_kanban import build_kanban_policy
     config = {'model': {'default': 'loop-model', 'provider': 'custom'}, 'platform_toolsets': {'cli': ['terminal', 'file']},
               'agent': {'coding_context': 'focus'}}  # the worktree must not collapse a worker into the coding posture
@@ -75,6 +76,10 @@ def test_real_dispatcher_lifecycle(tmp_path, mode):
     assert receipt['tools'] and receipt['task_context'] and receipt['skill_context'] and receipt['hook_effect']
     assert receipt['admissions'] == 1 and receipt['retry_same_session']
     assert receipt['goal_continuation'] and receipt['stable_prefix']
+    certificate = receipt['admission_certificate']
+    assert certificate['generation_incarnation'] == certificate['settled_incarnation']
+    assert certificate['request_id'].startswith('kanban-v2:')
+    assert len(receipt['attempt_incarnation']) == 64
     print(json.dumps(receipt))
 
 
@@ -120,6 +125,7 @@ def test_claim_reclaimed_before_admission_marker_is_refused(tmp_path, monkeypatc
         task_id = kb.create_task(conn, title='Owned race', assignee='default', workspace_kind='dir', workspace_path=str(workspace))
         kb.recompute_ready(conn)
         old = kb.claim_task(conn, task_id)
+        incarnation = kb.get_run(conn, old.current_run_id).incarnation
     config = {'model': {'default': 'loop-model', 'provider': 'custom'}, 'platform_toolsets': {'cli': ['terminal']}}
     monkeypatch.setattr('gateway.run._load_gateway_config', lambda: config)
     calls = []
@@ -139,7 +145,7 @@ def test_claim_reclaimed_before_admission_marker_is_refused(tmp_path, monkeypatc
     authority = SimpleNamespace(profile_id=str(tmp_path), db=db, submit=submit)
     actor = Principal('owner', str(tmp_path), frozenset({'session:create'}), 'transport')
     connection = SimpleNamespace(authority=authority, actor=actor, native_owner=True, resume=resume)
-    params = dict(board='owned', task_id=task_id, run_id=old.current_run_id, claim_lock=old.claim_lock)
+    params = dict(board='owned', task_id=task_id, run_id=old.current_run_id, claim_lock=old.claim_lock, incarnation=incarnation)
     from gateway.session_kanban import run_task
     with pytest.raises(RuntimeStoreError, match='stale_kanban_claim'):
         asyncio.run(run_task(connection, params))

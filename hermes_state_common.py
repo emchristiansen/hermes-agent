@@ -462,6 +462,8 @@ CREATE TABLE IF NOT EXISTS sessions (
     id TEXT PRIMARY KEY,
     runtime_revision INTEGER NOT NULL DEFAULT 0,
     runtime_generation INTEGER NOT NULL DEFAULT 0,
+    runtime_incarnation TEXT,
+    runtime_terminal_incarnation TEXT,
     source TEXT NOT NULL,
     created_source TEXT,
     user_id TEXT,
@@ -602,6 +604,8 @@ CREATE TABLE IF NOT EXISTS session_admissions (
     outcome TEXT,
     owner_epoch INTEGER,
     generation INTEGER,
+    generation_incarnation TEXT,
+    settled_incarnation TEXT,
     UNIQUE (principal_id, target_session_id, request_id),
     CHECK (status != 'started' OR (owner_epoch IS NOT NULL AND generation IS NOT NULL))
 );

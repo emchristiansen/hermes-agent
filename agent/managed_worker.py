@@ -107,7 +107,7 @@ def encode_frame(frame):
 
 
 def validate_bootstrap(frame):
-    if set(frame) - {'attachments_v1'} != BOOTSTRAP_FIELDS or frame['version'] != 1:
+    if set(frame) - {'attachments_v1', 'lifecycle_v1'} != BOOTSTRAP_FIELDS or frame['version'] != 1:
         raise ValueError('invalid_managed_worker_bootstrap')
     scope = frame['scope']
     fields = {'profile_id', 'session_id', 'execution_id', 'generation', 'pid', 'birth', 'secret', 'epoch'}
@@ -134,6 +134,19 @@ def bind_worker_policy(frame):
     server definitions included). Ordinary sessions keep plugins, MCP and hooks; bypass sessions
     also bind the safe / ignore-user-config policy.
     """
+    lifecycle = frame.get('lifecycle_v1') or {}
+    incarnation = lifecycle.get('incarnation')
+    if incarnation is not None:
+        if (not isinstance(incarnation, str) or len(incarnation) != 64
+                or any(c not in '0123456789abcdef' for c in incarnation)
+                or type(lifecycle.get('generation')) is not int
+                or lifecycle['generation'] != frame['scope']['generation']):
+            raise ValueError('invalid_lifecycle_incarnation')
+        os.environ['HERMES_RUNTIME_INCARNATION'] = incarnation  # health: allow HX002 -- captured producer identity, not configurable behavior
+        os.environ['HERMES_RUNTIME_GENERATION'] = str(lifecycle['generation'])  # health: allow HX002 -- same immutable execution binding
+    else:
+        os.environ.pop('HERMES_RUNTIME_INCARNATION', None)
+        os.environ.pop('HERMES_RUNTIME_GENERATION', None)
     config = json.loads(frame['policy']['config_json'])
     if not frame['ignore_user_config']:
         from agent.safe_worker_policy import _bind_worker_config

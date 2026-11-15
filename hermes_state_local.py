@@ -4,7 +4,7 @@ import threading
 import time
 from collections import OrderedDict
 
-from hermes_state_runtime import RuntimeStoreError, _epoch, _json
+from hermes_state_runtime import RuntimeStoreError, _epoch, _json, _session
 
 POLICY_PREFIX = 'gateway.local_policy.v1:'
 API_BINDING_PREFIX = 'gateway.api.binding.v1.'
@@ -67,7 +67,8 @@ def commit_local_session(db, *, epoch, receipt):
         from gateway.session_policy import created_surface
         created = created_surface(policy['source'])
         conn.execute('''INSERT INTO sessions(id,source,created_source,user_id,session_key,chat_id,chat_type,
-            model,cwd,profile_name,origin_json,started_at) VALUES(?,?,?,?,?,?,'dm',?,?,?,?,?)
+            model,cwd,profile_name,origin_json,started_at,runtime_incarnation)
+            VALUES(?,?,?,?,?,?,'dm',?,?,?,?,?,lower(hex(randomblob(32))))
             ON CONFLICT(id) DO NOTHING''',
             (sid, policy['source'], created, receipt['principal_id'], route,
              entry['origin']['chat_id'], policy['model'], _row_cwd(policy), db._own_profile_name(),
@@ -401,7 +402,7 @@ def local_receipt(db, session_id):
         raise RuntimeStoreError('storage_unavailable') from exc
 
 
-def end_idle_local_session(db, *, epoch, session_id, target_id, reason):
+def end_idle_local_session(db, *, epoch, session_id, target_id, reason, expected_incarnation=None):
     """Stamp ``ended_at`` on *target_id* only while the logical *session_id*'s FIFO is idle.
 
     The idle check and the stamp share one owner write txn, so an admission committed first keeps
@@ -414,6 +415,15 @@ def end_idle_local_session(db, *, epoch, session_id, target_id, reason):
         if conn.execute("SELECT 1 FROM worker_executions WHERE session_id IN (?,?) AND status IN ('registered','running','unknown')",
                         (session_id, target_id)).fetchone():
             return 0
-        return db._end_and_bump(conn, 'UPDATE sessions SET ended_at=?, end_reason=? WHERE id=? AND ended_at IS NULL',
-                                (time.time(), reason, target_id), target_id, reason)
+        current = _session(conn, target_id)
+        if expected_incarnation is not None and current['runtime_incarnation'] != expected_incarnation:
+            raise RuntimeStoreError('stale_generation')
+        unqualified = conn.execute('''SELECT 1 FROM session_admissions WHERE target_session_id=?
+            AND generation=? AND (generation_incarnation IS NULL OR settled_incarnation IS NULL
+            OR generation_incarnation != settled_incarnation) LIMIT 1''',
+            (session_id, current['runtime_generation'])).fetchone()
+        terminal = expected_incarnation if not unqualified else None
+        return db._end_and_bump(conn, '''UPDATE sessions SET ended_at=?, end_reason=?,
+            runtime_terminal_incarnation=? WHERE id=? AND ended_at IS NULL''',
+            (time.time(), reason, terminal, target_id), target_id, reason)
     return db._execute_write(write)

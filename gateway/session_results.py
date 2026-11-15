@@ -48,7 +48,8 @@ def _redacted(value):
 
 def retain_result(db, *, epoch, row, result):
     return settle_session_input(db, epoch=epoch, admission_id=row['admission_id'],
-                                generation=row['generation'], outcome='completed', result=_redacted(result))
+                                generation=row['generation'], outcome='completed', result=_redacted(result),
+                                expected_incarnation=row.get('generation_incarnation'))
 
 
 def prepare_result(row, response, outcome, result=None):
@@ -80,7 +81,8 @@ def finish_result(db, *, epoch, row, response, outcome, result=None, prepared=No
     with db._read_ctx() as conn:
         _epoch(conn, epoch)
         current = _admission(conn, row['admission_id'])
-        if current['owner_epoch'] != epoch or current['generation'] != row['generation']:
+        if (current['owner_epoch'] != epoch or current['generation'] != row['generation']
+                or current['generation_incarnation'] != row.get('generation_incarnation')):
             raise RuntimeStoreError('stale_generation')
         if current['status'] == 'terminal':
             saved = conn.execute('SELECT value FROM state_meta WHERE key=?',
@@ -105,7 +107,7 @@ def finish_result(db, *, epoch, row, response, outcome, result=None, prepared=No
         db, conn, row, notice, replace_after=row.get('transcript_mark'), display_metadata=display_metadata))
     settled = settle_session_input(db, epoch=epoch, admission_id=row['admission_id'],
         generation=row['generation'], outcome=outcome, result=stored, _transfers=transfers,
-        _terminal_write=write)
+        _terminal_write=write, expected_incarnation=row.get('generation_incarnation'))
     return settled, response
 
 

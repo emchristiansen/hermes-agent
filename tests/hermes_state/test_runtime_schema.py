@@ -15,6 +15,9 @@ def test_schema_reconciles_existing_sessions_without_losing_history(tmp_path):
     db.append_message('existing', role='user', content='retained')
     db.close()
     with sqlite3.connect(path) as legacy:
+        # Remove the new producer trigger when constructing a genuinely pre-contract schema.
+        legacy.execute('DROP TRIGGER IF EXISTS sessions_incarnation_advance')
+        legacy.execute('DROP TRIGGER IF EXISTS sessions_incarnation_reopen')
         legacy.execute('ALTER TABLE sessions DROP COLUMN runtime_generation')
         legacy.execute('ALTER TABLE sessions DROP COLUMN runtime_revision')
         for table in ('worker_receipts', 'worker_executions', 'session_admissions', 'runtime_epoch'):

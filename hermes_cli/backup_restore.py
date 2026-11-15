@@ -205,6 +205,38 @@ def _restore_destination_epoch(dst: Path) -> int:
 
 
 @contextmanager
+def _restore_board_source(src: Path, dst: Path):
+    """A restored in-flight claim is historical, never a re-admitted executor.
+
+    Stage qualification removal before publishing pages: a crash must not expose
+    the snapshot's old live tokens. Retain terminal evidence and the source image.
+    No replacement identity is minted for a historical lifecycle.
+    """
+    with closing(sqlite3.connect(read_only_db_uri(src), uri=True)) as conn:
+        tables = {r[0] for r in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('tasks','task_runs')")}
+        if tables != {'tasks', 'task_runs'}:
+            yield src
+            return
+        columns = {r[1] for r in conn.execute('PRAGMA table_info(task_runs)')}
+        if 'incarnation' not in columns:
+            yield src
+            return
+        if conn.execute('SELECT version FROM lifecycle_identity_contract').fetchall() != [(1,)]:
+            raise OSError('Unsupported board lifecycle identity contract for restore')
+    with tempfile.TemporaryDirectory(prefix='.restore-board-', dir=dst.parent) as work:
+        prepared = Path(work) / 'kanban.db'
+        if not _safe_copy_db(src, prepared):
+            raise OSError('Unable to stage board lifecycle qualification for restore')
+        with closing(sqlite3.connect(prepared)) as conn:
+            with conn:
+                conn.execute("UPDATE tasks SET incarnation=NULL WHERE status NOT IN ('done','archived')")
+                conn.execute("UPDATE task_runs SET incarnation=NULL WHERE ended_at IS NULL")
+        prepared.chmod(src.stat().st_mode)
+        yield prepared
+
+
+@contextmanager
 def _restore_epoch_source(src: Path, dst: Path):
     """Stage an epoch floor into the image BEFORE publishing it atomically.
 
@@ -216,7 +248,8 @@ def _restore_epoch_source(src: Path, dst: Path):
     into a separate output rather than silently restoring with a recycled epoch.
     """
     if dst.name != 'state.db' and dst.resolve().name != 'state.db':
-        yield src
+        with _restore_board_source(src, dst) as prepared:
+            yield prepared
         return
     floor = _restore_destination_epoch(dst)
     if floor <= _restore_epoch(src):

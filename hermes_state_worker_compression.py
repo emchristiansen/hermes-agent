@@ -344,6 +344,8 @@ def worker_publish(db, conn, sid, payload):
     publish_on_connection(db, conn, parent_session_id=sid, **dict(payload, model_config=cfg))
     _migrate_worker_automation(db, conn, sid, child)
     conn.execute('UPDATE sessions SET runtime_generation=? WHERE id=?', (worker['generation'], child))
+    from hermes_state_incarnation import copy_runtime_incarnation
+    copy_runtime_incarnation(conn, sid, child)
     conn.execute('UPDATE worker_executions SET session_id=? WHERE execution_id=?', (child, worker['execution_id']))
     # The FIFO/retry key is immutable; only physical lineage follows rotation.
     conn.execute("UPDATE session_admissions SET lineage_json=json_insert(lineage_json,'$[#]',?) "

@@ -863,6 +863,7 @@ _RENAMED_TASK_COLUMNS = (
 # NULL / 0 defaults below reproduce the behaviour existing rows had before the
 # column existed.
 _LATER_TASK_COLUMNS = (
+    ("incarnation", "incarnation TEXT"),
     ("max_runtime_seconds", "max_runtime_seconds INTEGER"),
     ("last_heartbeat_at", "last_heartbeat_at INTEGER"),
     ("current_run_id", "current_run_id INTEGER"),
@@ -901,6 +902,7 @@ _NOTIFY_SUB_COLUMNS = (
 )
 
 _TASK_RUN_COLUMNS = (
+    ("incarnation", "incarnation TEXT"),
     # Spawn-time start fingerprint of the run's worker_pid (PID-reuse guard for the
     # terminal-worker reaper; NULL = legacy row, never signalled).
     ("worker_started_at", "worker_started_at INTEGER"),
@@ -994,6 +996,13 @@ def _migrate_add_optional_columns(conn: sqlite3.Connection) -> None:
         conn.execute("UPDATE task_events SET kind = ? WHERE kind = ?", (new, old))
 
     _rebuild_drifted_tables(conn)
+    conn.execute('CREATE VIEW IF NOT EXISTS lifecycle_identity_contract AS SELECT 1 AS version')
+    conn.execute('''CREATE TRIGGER IF NOT EXISTS tasks_incarnation_reopen
+        AFTER UPDATE OF status ON tasks
+        WHEN OLD.status IN ('done','archived') AND NEW.status NOT IN ('done','archived')
+        BEGIN
+          UPDATE tasks SET incarnation=lower(hex(randomblob(32))) WHERE id=NEW.id;
+        END''')
 
 
 def _backfill_legacy_inflight_runs(conn: sqlite3.Connection) -> None:
@@ -1084,7 +1093,7 @@ _REBUILD_SPECS = {
         " worker_pid INTEGER, worker_started_at INTEGER, max_runtime_seconds INTEGER,"
         " last_heartbeat_at INTEGER, started_at INTEGER NOT NULL,"
         " ended_at INTEGER, outcome TEXT, summary TEXT, metadata TEXT,"
-        " error TEXT)",
+        " error TEXT, incarnation TEXT)",
         (
             "CREATE INDEX idx_runs_task ON task_runs(task_id, started_at)",
             "CREATE INDEX idx_runs_status ON task_runs(status)",
@@ -1225,6 +1234,20 @@ def _execute_boundary_with_retry(conn: sqlite3.Connection, sql: str) -> None:
             time.sleep(random.uniform(_BUSY_RETRY_MIN_S, _BUSY_RETRY_MAX_S))
 
 
+def _check_worker_incarnation(conn):
+    """Fence a worker's whole mutation transaction, including its final lifecycle verb."""
+    import os
+    task, run, path = (os.environ.get(k) for k in
+                       ('HERMES_KANBAN_TASK', 'HERMES_KANBAN_RUN_ID', 'HERMES_KANBAN_DB'))
+    actual = _main_db_file(conn)
+    if not (task and run and path and actual and Path(path).resolve() == Path(actual).resolve()):
+        return
+    row = conn.execute('SELECT r.incarnation,t.incarnation FROM task_runs r JOIN tasks t ON t.id=r.task_id WHERE r.id=? AND r.task_id=?', (run, task)).fetchone()
+    if (row is None or row[0] != os.environ.get('HERMES_KANBAN_INCARNATION')  # health: allow HX002 -- mutation fence compares captured identity, not a behavior setting
+            or row[1] != os.environ.get('HERMES_KANBAN_TASK_INCARNATION')):  # health: allow HX002 -- same captured task lifecycle, never adopt a reopened row
+        raise PermissionError('stale_kanban_incarnation')
+
+
 def _main_db_file(conn: sqlite3.Connection) -> Optional[str]:
     """Filesystem path of *conn*'s main database (None for in-memory / unreadable)."""
     try:
@@ -1259,6 +1282,7 @@ def write_txn(conn: sqlite3.Connection, *, allow_nested: bool = False):
         savepoint = f"hermes_nested_{secrets.token_hex(8)}"
         conn.execute(f"SAVEPOINT {savepoint}")
         try:
+            _check_worker_incarnation(conn)
             yield conn
         except Exception:
             with contextlib.suppress(sqlite3.OperationalError):
@@ -1271,6 +1295,7 @@ def write_txn(conn: sqlite3.Connection, *, allow_nested: bool = False):
 
     _execute_boundary_with_retry(conn, "BEGIN IMMEDIATE")
     try:
+        _check_worker_incarnation(conn)
         yield conn
     except Exception:
         # SQLite may already have auto-rolled-back (EIO, contention, corruption);

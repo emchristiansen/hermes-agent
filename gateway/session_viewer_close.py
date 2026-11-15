@@ -304,7 +304,8 @@ async def settle_viewer_close(authority, session_id):
     del authority.pending_closes[session_id]
     from gateway.session_acp_lifecycle import end_idle_viewer_session, reopen_if_reattached
     from gateway.session_runtime_workers import tracked_write
-    ended = await tracked_write(authority, partial(end_idle_viewer_session, authority, session_id, close.reason),
+    ended = await tracked_write(authority, partial(end_idle_viewer_session, authority, session_id, close.reason,
+                                                  expected_incarnation=(row or {}).get('runtime_incarnation')),
                                 then=partial(reopen_if_reattached, authority, session_id))
     if not ended:
         await _requeue_if_busy(authority, session_id, live, target, close)

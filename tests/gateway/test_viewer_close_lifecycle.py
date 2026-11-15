@@ -92,6 +92,40 @@ async def test_last_viewer_close_commits_memory_and_finalizes_on_the_owner(tmp_p
 
 
 @pytest.mark.asyncio
+async def test_delayed_close_does_not_adopt_a_later_execution_identity(tmp_path, monkeypatch):
+    from gateway import session_acp_lifecycle, session_runtime_workers
+    from hermes_state_runtime import admit_session_input, claim_session_input, settle_session_input
+    db, authority, calls = await _owner(tmp_path, monkeypatch)
+    viewer, subscription = await _open(db, authority, tmp_path)
+    entered, release = asyncio.Event(), asyncio.Event()
+    original = session_runtime_workers.tracked_write
+
+    async def delayed(authority, func, **kwargs):
+        if getattr(func, 'func', None) is session_acp_lifecycle.end_idle_viewer_session:
+            entered.set()
+            await release.wait()
+        return await original(authority, func, **kwargs)
+
+    monkeypatch.setattr(session_runtime_workers, 'tracked_write', delayed)
+    closing = asyncio.create_task(_call(viewer, 'session.detach', session_id='chat',
+                                       subscription_id=subscription, end_reason='cli_close'))
+    try:
+        await entered.wait()
+        admit_session_input(db, epoch=authority.epoch, principal_id='native', session_id='chat',
+                            request_id='new-turn', payload={'text': 'new work'})
+        row = claim_session_input(db, epoch=authority.epoch, session_id='chat')
+        settle_session_input(db, epoch=authority.epoch, admission_id=row['admission_id'],
+                             generation=row['generation'], expected_incarnation=row['generation_incarnation'],
+                             outcome='completed')
+    finally:
+        release.set()
+        await closing
+    assert db.get_session('chat')['ended_at'] is None
+    assert db.get_session('chat')['runtime_terminal_incarnation'] is None
+    assert calls == []
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize('reason', ['new_session', 'tui_close'])  # classic CLI /new; Ink /new or resume switch
 async def test_a_viewer_new_resets_the_session_on_the_owner_after_finalize(tmp_path, monkeypatch, reason):
     db, authority, calls = await _owner(tmp_path, monkeypatch)
