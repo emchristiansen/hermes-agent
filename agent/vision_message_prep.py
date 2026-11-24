@@ -180,7 +180,18 @@ class VisionMessagePrepMixin:
         cache = getattr(self, "_transport_cache", None)
         if cache is None:
             cache = self._transport_cache = {}
-        if cache.get(mode) is None:
+        if getattr(self, '_terminal_consultation_only', False):
+            if mode == 'codex_responses':
+                from agent.transports.codex import ResponsesApiTransport
+                expected = ResponsesApiTransport
+            elif mode == 'chat_completions':
+                from agent.transports.chat_completions import ChatCompletionsTransport
+                expected = ChatCompletionsTransport
+            else:
+                raise RuntimeError('consultation effect fence does not cover this API mode')
+            if type(cache.get(mode)) is not expected:
+                cache[mode] = expected()
+        elif cache.get(mode) is None:
             from agent.transports import get_transport
             cache[mode] = get_transport(mode)
         return cache[mode]

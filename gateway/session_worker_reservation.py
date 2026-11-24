@@ -59,6 +59,32 @@ def reserve_admission_worker(authority, *, admission_id, process, principal_id, 
     """
     authority._require_admission_open()
     pid, birth = verify_worker_identity(process, hello)
+    # Adoption tickets authenticate the local worker peer, not the admission's
+    # submitting principal, which may be a remote user or an automation route.
+    # Bind the claim to that same verified OS identity while independently
+    # retaining the admission-principal check in the transaction below.
+    if os.name == 'nt':
+        from gateway.runtime_bootstrap_windows import _process_sid
+        peer_sid = _process_sid(pid)
+        if peer_sid != _process_sid(os.getpid()):
+            raise RuntimeStoreError('permission_denied')
+        peer_subject = 'sid:' + peer_sid
+    else:
+        import psutil
+        try:
+            uids = psutil.Process(pid).uids()
+        except psutil.Error as exc:
+            raise RuntimeStoreError('worker_not_live') from exc
+        # SO_PEERCRED and getpeereid need not report the real UID on every
+        # supported platform. Refuse split credentials rather than guessing.
+        if uids.real != os.getuid() or uids.effective != os.getuid():
+            raise RuntimeStoreError('permission_denied')
+        peer_subject = f'uid:{uids.real}'
+    # Recheck the original process incarnation after the separate credential
+    # lookup so a recycled PID cannot lend its credentials to this reservation.
+    verified_pid, verified_birth = verify_worker_identity(process, hello)
+    if (verified_pid, verified_birth) != (pid, birth):
+        raise RuntimeStoreError('permission_denied')
     secret = secrets.token_urlsafe(32)
 
     def write(conn):
@@ -86,7 +112,7 @@ def reserve_admission_worker(authority, *, admission_id, process, principal_id, 
                          "WHERE admission_id=?", (sid, admission_id))
         scope = dict(profile_id=authority.profile_id, session_id=sid, execution_id=execution_id,
                      generation=generation, pid=pid, birth=birth, secret=secret)
-        claim = admission_fingerprint(canonical_target=sid, payload=scope | {'principal': principal_id})
+        claim = admission_fingerprint(canonical_target=sid, payload=scope | {'principal': peer_subject})
         conn.execute("INSERT INTO worker_executions(execution_id,session_id,kind,owner_epoch,generation,status,adoption_digest) "
                      "VALUES(?,?,'compute',?,?,'registered',?)",
                      (execution_id, sid, authority.epoch, generation, _secret_digest(claim)))
@@ -95,7 +121,7 @@ def reserve_admission_worker(authority, *, admission_id, process, principal_id, 
     return authority.db._execute_write(write)
 
 
-def lose_admission_worker(authority, row, scope, owner_restart=False):
+def lose_admission_worker(authority, row, scope, owner_restart=False, transfers=None):
     """Revoke a private assignment and pause its FIFO; no inference replay.
 
     This also fences a result already in the pipe at loss/shutdown. Retention
@@ -117,6 +143,16 @@ def lose_admission_worker(authority, row, scope, owner_restart=False):
         from hermes_state_runtime_workers import compact_terminal_receipts
         compact_terminal_receipts(conn, scope['execution_id'])
         conn.execute("UPDATE session_admissions SET status='unknown' WHERE admission_id=?", (row['admission_id'],))
+        from hermes_state_runtime import STEERING, settle_steer_transfers
+        settle_steer_transfers(conn, epoch=scope['epoch'], generation=scope['generation'],
+                               transfers=transfers, outcome='unknown')
+        # Transfers registered before the loss but committed while the loss write waited
+        # may not have appeared in the in-memory snapshot.  The loss transaction owns the
+        # generation now, so any remaining bound transfer is uncertain and must be retried.
+        conn.execute("UPDATE session_admissions SET status='queued',outcome=NULL,generation=NULL "
+                     "WHERE target_session_id=? AND status='terminal' AND outcome=? "
+                     "AND owner_epoch=? AND generation=?",
+                     (current['target_session_id'], STEERING, scope['epoch'], scope['generation']))
         if owner_restart:
             conn.execute(OWE_OWNER_RESTART + ' AND admission_id=?', (row['admission_id'],))
         conn.execute('UPDATE sessions SET runtime_revision=runtime_revision+1 WHERE id=?', (current['target_session_id'],))

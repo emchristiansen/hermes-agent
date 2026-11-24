@@ -277,6 +277,7 @@ class AIAgent(
         pass_session_id: bool = False, requested_provider: str | None = None,
         capabilities: dict[str, bool] | None = None, cwd: str | None = None,
         side_agent: bool = False, memory_manager=None,
+        terminal_consultation_only: bool = False,
         tool_result_metadata_callback: Optional[Callable[..., dict]] = None,
     ):
         """Forwarder — see ``agent.agent_init.init_agent`` (same keyword parameters, minus ``tool_delay``)."""
@@ -286,8 +287,9 @@ class AIAgent(
                           "no longer sleep between executions.", DeprecationWarning, stacklevel=2)
         from agent.agent_init import init_agent
         init_agent(self, **init_kwargs)
-        from agent.home_guidance import adopt_stored_prompt
-        adopt_stored_prompt(self)  # an agent built for an existing session continues its recorded home guidance
+        if not terminal_consultation_only:
+            from agent.home_guidance import adopt_stored_prompt
+            adopt_stored_prompt(self)  # an agent built for an existing session continues its recorded home guidance
 
     def _get_session_db_for_recall(self):
         """SessionDB for recall, opening the default state DB when no ``session_db`` was passed so the
@@ -949,9 +951,10 @@ class AIAgent(
         """Release every resource this agent holds (idempotent); each phase is guarded so one failure never
         blocks the rest."""
         session_messages = getattr(self, "_session_messages", None)
-        _quietly(self.shutdown_memory_provider, session_messages if isinstance(session_messages, list) else None)
-        self._close_task_resources(getattr(self, "session_id", None) or "")
-        self._close_active_children(soft=False)
+        if not getattr(self, "_terminal_consultation_only", False):
+            _quietly(self.shutdown_memory_provider, session_messages if isinstance(session_messages, list) else None)
+            self._close_task_resources(getattr(self, "session_id", None) or "")
+            self._close_active_children(soft=False)
         _quietly(self._drop_shared_client, lambda c: self._close_openai_client(c, reason="agent_close", shared=True))
         self._close_request_clients("agent_close")
         _quietly(self._close_codex_session)
@@ -969,8 +972,9 @@ class AIAgent(
             from agent.model_metadata_token_memo import forget_message_token_memo
             _quietly(forget_message_token_memo, (session_messages, getattr(self, "_cached_system_prompt", None),
                                                  getattr(self, "_cached_system_prompt_static", None)))
-        _quietly(self._trim_process_memory)
-        _quietly(self._finalize_owned_session_row)
+        if not getattr(self, "_terminal_consultation_only", False):
+            _quietly(self._trim_process_memory)
+            _quietly(self._finalize_owned_session_row)
 
     # -- close()/release_clients() phases -------------------------------------------------------------
 
@@ -1318,6 +1322,8 @@ class AIAgent(
         The segment planner splits the batch into runs of parallel-safe calls (read-only, non-overlapping file
         targets, opted-in MCP) separated by sequential barriers, run in emission order.
         """
+        if getattr(self, "_terminal_consultation_only", False):
+            raise RuntimeError("Tool dispatch is disabled during terminal consultation")
         tool_calls = assistant_message.tool_calls
         args = (assistant_message, messages, effective_task_id, api_call_count)
         self._executing_tools = True  # allow _vprint during tool execution even with stream consumers

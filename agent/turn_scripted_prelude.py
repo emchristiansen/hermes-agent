@@ -33,6 +33,8 @@ def prelude_call_id(session_id: str, name: str, args: dict, index: int) -> str:
 def run_scripted_prelude(agent: Any, s: Any, prelude: Prelude) -> Any:
     """Play ``prelude`` into the loop state ``s``; returns the last tool round's verdict, or None when
     no step ran. The caller ends the turn on ``return`` and skips the model on ``break``."""
+    if getattr(agent, "_terminal_consultation_only", False):
+        raise RuntimeError("Scripted preludes are disabled during terminal consultation")
     from agent.conversation_loop import _run_phase
 
     verdict, result = None, None

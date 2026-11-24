@@ -57,6 +57,8 @@ def run_tool_round(
     durability invariant: resume must see the executed block if a destructive tool restarts
     Hermes; a failed canonical append ends the turn rather than running tools from
     process-only state."""
+    if getattr(agent, '_terminal_consultation_only', False):
+        raise RuntimeError('Tool execution is disabled during terminal consultation')
     from agent.conversation_loop import _invalid_tool_name_error_content
 
     def _verdict(action: str, result: Optional[dict[str, Any]] = None) -> ToolRoundVerdict:

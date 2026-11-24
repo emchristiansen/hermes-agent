@@ -190,6 +190,8 @@ class WorkerControls:
         # any control frames already read ahead with that bootstrap.
         self.stream = stream if stream is not None else _control_input_stream()
         self.agent = None
+        self.steer_open = False
+        self.steer_tickets = set()
         self.stopped = threading.Event()
         self.finish = threading.Event()
         self.clarifications = {}
@@ -218,6 +220,16 @@ class WorkerControls:
                 if frame == {'type': 'finish'}:
                     self.finish.set()
                     return
+                if (set(frame) == {'type', 'ticket', 'text', 'delivered_by'} and frame['type'] == 'steer'
+                        and isinstance(frame['ticket'], str) and frame['ticket']
+                        and isinstance(frame['text'], str) and frame['text'].strip()
+                        and (frame['delivered_by'] is None or isinstance(frame['delivered_by'], dict))):
+                    with self.lock:
+                        ticket = frame['ticket']
+                        if self.steer_open and ticket not in self.steer_tickets:
+                            if self.agent.steer(frame['text'], ticket=ticket, delivered_by=frame['delivered_by']):
+                                self.steer_tickets.add(ticket)
+                    continue
                 if (set(frame) != {'type', 'prompt_id', 'value'} or frame['type'] not in {'approval', 'clarify'}
                         or not isinstance(frame['prompt_id'], str) or not isinstance(frame['value'], str)
                         or len(frame['value']) > 16384):
@@ -394,7 +406,9 @@ def execute(frame, channel, *, control_stream=None):
                 tool_start_callback=lambda call_id, name, args: channel.send('tool.start', **tool_frame(call_id, name, args)),
                 tool_complete_callback=lambda call_id, name, args, result: channel.send('tool.complete',
                                                                                          **tool_frame(call_id, name, args, result)))
-            controls.agent = agent
+            with controls.lock:
+                controls.agent = agent
+                controls.steer_open = True
             if controls.stopped.is_set():
                 from agent.interrupt_compat import request_hard_interrupt
                 request_hard_interrupt(agent)
@@ -416,6 +430,10 @@ def execute(frame, channel, *, control_stream=None):
                       **run_worker_turns(agent, frame, history)}
             result['_turn_input_tokens'] = max(0, (getattr(agent, 'session_prompt_tokens', 0) or 0) - before[0])
             result['_turn_output_tokens'] = max(0, (getattr(agent, 'session_completion_tokens', 0) or 0) - before[1])
+            with controls.lock:
+                controls.steer_open = False
+                steer_fates = {ticket: not agent.withdraw_steer(ticket) for ticket in controls.steer_tickets}
+            channel.send('steer_fates', fates=steer_fates)
             retire_agent(agent)
             agent = None
             # The auto-title thread bills through this store from a daemon thread; a title landing

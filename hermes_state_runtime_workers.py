@@ -36,7 +36,11 @@ def discard_orphan_workers_on_reset(conn, session_ids):
     Admission-linked work still requires its own Discard receipt. A running/registered worker
     remains a hard reset refusal, and transaction rollback preserves all fences on refusal.
     """
+    from hermes_state_runtime import RuntimeStoreError
     for sid in session_ids:
+        if conn.execute("SELECT 1 FROM worker_executions WHERE session_id=? AND status='unknown' "
+                        "AND execution_id LIKE 'consultation:%' LIMIT 1", (sid,)).fetchone():
+            raise RuntimeStoreError('unknown_execution')
         orphans = conn.execute("SELECT execution_id FROM worker_executions WHERE session_id=? AND status='unknown' "
                                "AND execution_id NOT LIKE 'admission-worker:%'", (sid,)).fetchall()
         for (execution_id,) in orphans:

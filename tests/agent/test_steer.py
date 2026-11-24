@@ -92,12 +92,12 @@ class TestSteerDrain:
         assert agent.withdraw_steer("t4") is True
         assert agent._pending_steer == "first\ntwo"
 
-    def test_withdraw_after_a_drain_took_the_ticket_is_refused_even_if_its_text_is_buffered_again(self):
+    def test_withdraw_after_drain_without_request_retains_both_tickets(self):
         agent = _bare_agent()
         agent.steer("alpha", ticket="a")
         assert agent._drain_pending_steer() == "alpha"
         agent.steer("alpha", ticket="b")
-        assert agent.withdraw_steer("a") is False, "a drain consumed a"
+        assert agent.withdraw_steer("a") is True, "drain alone is not model consumption"
         assert agent.withdraw_steer("b") is True
         assert agent._pending_steer is None
 
@@ -670,6 +670,386 @@ class TestSteerSurvivesRedirectRebuild:
         agent.compression_enabled = False
         agent.save_trajectories = False
         return agent
+
+    @pytest.mark.parametrize('consume', [True, False])
+    def test_managed_control_pipe_reaches_provider_and_settles_matching_ticket(self, consume):
+        import os
+        import threading
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from agent.managed_worker import WorkerControls
+        from gateway.session_managed_worker import ManagedWorker
+        from hermes_cli.middleware import RequestMiddlewareResult
+        from tests.agent.test_run_agent import _mock_response
+
+        agent = self._loop_agent()
+        read_fd, write_fd = os.pipe()
+        pipe_in = os.fdopen(read_fd, 'rb')
+        pipe_out = os.fdopen(write_fd, 'wb', buffering=0)
+        worker = ManagedWorker(SimpleNamespace(stdin=pipe_out))
+        controls = WorkerControls.__new__(WorkerControls)
+        controls.channel = None
+        controls.route = 'fixture'
+        controls.stream = pipe_in
+        controls.agent = agent
+        controls.steer_open = True
+        controls.steer_tickets = set()
+        controls.stopped = threading.Event()
+        controls.finish = threading.Event()
+        controls.clarifications = {}
+        controls.lock = threading.Lock()
+        accepted = threading.Event()
+        original_steer = agent.steer
+        def steer(*args, **kwargs):
+            result = original_steer(*args, **kwargs)
+            accepted.set()
+            return result
+        agent.steer = steer
+        worker.steer_ready = True
+        reader = threading.Thread(target=controls.read)
+        reader.start()
+        worker.writer.start()
+        payloads = []
+        def model_call(request):
+            payloads.append(request)
+            if len(payloads) == 1:
+                assert worker.steer('managed message', ticket='managed-ticket', delivered_by={})
+                assert accepted.wait(5)
+                call = SimpleNamespace(id='call_1', type='function', function=SimpleNamespace(
+                    name=_STEER_SURVIVAL_TOOL, arguments='{}'))
+                return _mock_response(content=None, finish_reason='tool_calls', tool_calls=[call])
+            return _mock_response(content='done', finish_reason='stop')
+        agent._interruptible_api_call = model_call
+        def middleware(request, **_kwargs):
+            modified = dict(request)
+            if not consume:
+                modified['messages'] = [m for m in request['messages']
+                                        if 'managed message' not in str(m.get('content'))]
+            return RequestMiddlewareResult(payload=modified, original_payload=request)
+        try:
+            with (patch('hermes_cli.middleware.apply_llm_request_middleware', side_effect=middleware),
+                  patch.object(agent, '_flush_messages_to_session_db'),
+                  patch.object(agent, '_persist_session'),
+                  patch.object(agent, '_save_trajectory'),
+                  patch.object(agent, '_cleanup_task_resources')):
+                result = agent.run_conversation('original')
+            assert result['completed'] is True
+            assert controls.steer_tickets == {'managed-ticket'}
+            assert any('managed message' in str(row.get('content')) for row in payloads[-1]['messages']) is consume, payloads[-1]['messages']
+            assert agent.withdraw_steer('managed-ticket') is (not consume)
+        finally:
+            worker.control({'type': 'finish'})
+            reader.join(timeout=5)
+            worker.closed.set()
+            worker.writer.join(timeout=5)
+            pipe_out.close()
+            pipe_in.close()
+            assert not reader.is_alive()
+
+    @pytest.mark.parametrize('consume', [True, False])
+    def test_managed_execute_emits_fate_from_real_agent_request(self, tmp_path, monkeypatch, consume):
+        import os
+        import threading
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from agent import managed_worker as child
+        from gateway.session_managed_worker import ManagedWorker
+        from hermes_cli.middleware import RequestMiddlewareResult
+        from tests.agent.test_run_agent import _mock_response
+        from tests.gateway.test_managed_turn_contract import assignment
+
+        frame, _ = assignment(tmp_path, monkeypatch)
+        frame['api_key'] = 'fixture-key'
+        agent = self._loop_agent()
+        agent.model = frame['policy']['model']
+        agent.session_prompt_tokens = agent.session_completion_tokens = 0
+        read_fd, write_fd = os.pipe()
+        pipe_in = os.fdopen(read_fd, 'rb')
+        pipe_out = os.fdopen(write_fd, 'wb', buffering=0)
+        supervisor = ManagedWorker(SimpleNamespace(stdin=pipe_out))
+        supervisor.writer.start()
+        accepted = threading.Event()
+        original_steer = agent.steer
+        def steer(*args, **kwargs):
+            value = original_steer(*args, **kwargs)
+            accepted.set()
+            return value
+        agent.steer = steer
+        requests = []
+        def invoke(request):
+            requests.append(request)
+            if len(requests) == 1:
+                assert supervisor.steer('managed message', ticket='execute-ticket', delivered_by={})
+                assert accepted.wait(5)
+                call = SimpleNamespace(id='call_1', type='function', function=SimpleNamespace(
+                    name=_STEER_SURVIVAL_TOOL, arguments='{}'))
+                return _mock_response(content=None, finish_reason='tool_calls', tool_calls=[call])
+            return _mock_response(content='done', finish_reason='stop')
+        agent._interruptible_api_call = invoke
+        frames = []
+        class Channel:
+            def send(self, kind, **payload):
+                frames.append((kind, payload))
+                if kind == 'ready':
+                    supervisor.steer_ready = True
+                if kind == 'result':
+                    supervisor.control({'type': 'finish'})
+        class RPC:
+            def __init__(self, home): pass
+            def __call__(self, *args, **kwargs): return {'owner_epoch': frame['scope']['epoch']}
+            def close(self): pass
+        class Store:
+            def __init__(self, *args): pass
+            def get_messages_as_conversation(self, sid): return []
+            def flush_token_counts(self): pass
+            def finish(self): pass
+            def close(self): pass
+        monkeypatch.setattr(child, 'bind_worker_policy', lambda frame: None)
+        monkeypatch.setattr(child, 'discover_profile_mcp', lambda policy: None)
+        monkeypatch.setattr(child, 'retire_agent', lambda agent: None)
+        monkeypatch.setattr(child, '_construct_agent', lambda *args, **kwargs: agent)
+        monkeypatch.setattr('agent.runtime_session_store.WorkerRPC', RPC)
+        monkeypatch.setattr('agent.runtime_session_store.RuntimeSessionStore', Store)
+        monkeypatch.setattr('tools.process_registry.process_registry.recover_from_checkpoint', lambda: None)
+        monkeypatch.setattr('agent.title_generator.wait_for_title_upgrades', lambda: None)
+        def middleware(request, **_kwargs):
+            modified = dict(request)
+            if not consume:
+                modified['messages'] = [m for m in request['messages']
+                                        if 'managed message' not in str(m.get('content'))]
+            return RequestMiddlewareResult(payload=modified, original_payload=request)
+        try:
+            with (patch('hermes_cli.middleware.apply_llm_request_middleware', side_effect=middleware),
+                  patch.object(agent, '_flush_messages_to_session_db'),
+                  patch.object(agent, '_persist_session'),
+                  patch.object(agent, '_save_trajectory'),
+                  patch.object(agent, '_cleanup_task_resources')):
+                child.execute(frame, Channel(), control_stream=pipe_in)
+            assert ('steer_fates', {'fates': {'execute-ticket': consume}}) in frames
+            assert any('managed message' in str(row.get('content')) for row in requests[-1]['messages']) is consume
+            assert [kind for kind, _ in frames][-2:] == ['result', 'finished']
+        finally:
+            supervisor.closed.set()
+            supervisor.writer.join(timeout=5)
+            pipe_out.close()
+            pipe_in.close()
+
+    def test_ticket_is_consumed_only_after_its_steer_reaches_the_provider(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        from tests.agent.test_run_agent import _mock_response
+        from agent.conversation_loop import _apply_context_engine_selection, _midturn_request_pressure_tokens
+
+        agent = self._loop_agent()
+        payloads = []
+        def select_context(*args, **kwargs):
+            assert "[hermes-steer-" not in str(args[1])
+            return _apply_context_engine_selection(*args, **kwargs)
+        def measure_pressure(*args, **kwargs):
+            assert "[hermes-steer-" not in str(args[1])
+            return _midturn_request_pressure_tokens(*args, **kwargs)
+
+        def model_call(api_kwargs):
+            payloads.append([dict(m) for m in api_kwargs["messages"]])
+            assert "[hermes-steer-" not in str(api_kwargs)
+            if len(payloads) == 1:
+                assert agent.steer("same content", ticket="new-ticket")
+                tool_call = SimpleNamespace(
+                    id="call_1", type="function",
+                    function=SimpleNamespace(name=_STEER_SURVIVAL_TOOL, arguments="{}"),
+                )
+                return _mock_response(content=None, finish_reason="tool_calls", tool_calls=[tool_call])
+            return _mock_response(content="done", finish_reason="stop")
+
+        agent._interruptible_api_call = model_call
+        with (
+            patch("agent.conversation_loop._apply_context_engine_selection", side_effect=select_context),
+            patch("agent.conversation_loop._midturn_request_pressure_tokens", side_effect=measure_pressure),
+            patch.object(agent, "_flush_messages_to_session_db"),
+            patch.object(agent, "_persist_session"),
+            patch.object(agent, "_save_trajectory"),
+            patch.object(agent, "_cleanup_task_resources"),
+        ):
+            result = agent.run_conversation("same content")
+
+        assert result["completed"] is True
+        assert any(STEER_MARKER_OPEN in str(row.get("content")) and "same content" in str(row.get("content"))
+                   for row in payloads[-1] if row.get("role") == "user")
+        assert agent.withdraw_steer("new-ticket") is False
+
+    def test_middleware_removing_steer_keeps_ticket_retryable(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from hermes_cli.middleware import RequestMiddlewareResult
+        from tests.agent.test_run_agent import _mock_response
+
+        agent = self._loop_agent()
+        payloads = []
+        def model_call(api_kwargs):
+            payloads.append(api_kwargs)
+            if len(payloads) == 1:
+                assert agent.steer("same content", ticket="lost-ticket")
+                call = SimpleNamespace(id="call_1", type="function", function=SimpleNamespace(
+                    name=_STEER_SURVIVAL_TOOL, arguments="{}"))
+                return _mock_response(content=None, finish_reason="tool_calls", tool_calls=[call])
+            return _mock_response(content="done", finish_reason="stop")
+
+        def remove_steer(request, **_kwargs):
+            assert "[hermes-steer-" not in str(request)
+            replaced = dict(request)
+            replaced["messages"] = [m for m in request["messages"]
+                                    if STEER_MARKER_OPEN not in str(m.get("content"))]
+            return RequestMiddlewareResult(payload=replaced, original_payload=request)
+
+        agent._interruptible_api_call = model_call
+        with (patch("hermes_cli.middleware.apply_llm_request_middleware", side_effect=remove_steer),
+              patch.object(agent, "_flush_messages_to_session_db"),
+              patch.object(agent, "_persist_session"),
+              patch.object(agent, "_save_trajectory"),
+              patch.object(agent, "_cleanup_task_resources")):
+            result = agent.run_conversation("same content")
+        assert result["completed"] is True
+        assert len(payloads) == 2
+        assert all(STEER_MARKER_OPEN not in str(row.get("content")) for row in payloads[-1]["messages"])
+        assert agent.withdraw_steer("lost-ticket") is True
+
+    @pytest.mark.parametrize("mode", ["remove", "replace", "duplicate", "bypass"])
+    def test_execution_middleware_changes_keep_ticket_retryable(self, mode):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from tests.agent.test_run_agent import _mock_response
+
+        agent = self._loop_agent()
+        payloads = []
+        def model_call(request):
+            payloads.append(request)
+            if len(payloads) == 1:
+                assert agent.steer("same content", ticket="execution-ticket")
+                call = SimpleNamespace(id="call_1", type="function", function=SimpleNamespace(
+                    name=_STEER_SURVIVAL_TOOL, arguments="{}"))
+                return _mock_response(content=None, finish_reason="tool_calls", tool_calls=[call])
+            return _mock_response(content="done", finish_reason="stop")
+
+        def execute_without_steer(request, callback, **_kwargs):
+            assert "[hermes-steer-" not in str(request)
+            steer = [m for m in request["messages"] if STEER_MARKER_OPEN in str(m.get("content"))]
+            if not steer:
+                return callback(request)
+            if mode == "bypass":
+                return _mock_response(content="done", finish_reason="stop")
+            replaced = dict(request)
+            if mode == "remove":
+                replaced["messages"] = [m for m in request["messages"] if m not in steer]
+            elif mode == "replace":
+                replaced["messages"] = [{**m, "content": "different"} if m in steer else m
+                                        for m in request["messages"]]
+            else:
+                replaced["messages"] = request["messages"] + [dict(steer[0])]
+            return callback(replaced)
+
+        agent._interruptible_api_call = model_call
+        with (patch("hermes_cli.middleware.run_llm_execution_middleware", side_effect=execute_without_steer),
+              patch.object(agent, "_flush_messages_to_session_db"),
+              patch.object(agent, "_persist_session"),
+              patch.object(agent, "_save_trajectory"),
+              patch.object(agent, "_cleanup_task_resources")):
+            result = agent.run_conversation("same content")
+        assert result["completed"] is True
+        assert len(payloads) == (1 if mode == "bypass" else 2)
+        if mode == "remove":
+            assert all(STEER_MARKER_OPEN not in str(row.get("content")) for row in payloads[-1]["messages"])
+        if mode == "duplicate":
+            assert sum(STEER_MARKER_OPEN in str(row.get("content")) for row in payloads[-1]["messages"]) == 2
+        assert agent.withdraw_steer("execution-ticket") is True
+
+    def test_codex_ticket_reaches_typed_provider_request(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from tests.agent.test_run_agent_codex_responses import _codex_message_response
+
+        agent = self._loop_agent()
+        agent.api_mode = "codex_responses"
+        agent.model = "test-model"
+        requests = []
+        def model_call(request):
+            requests.append(request)
+            assert "[hermes-steer-" not in str(request)
+            if len(requests) == 1:
+                assert agent.steer("same content", ticket="codex-ticket")
+                call = SimpleNamespace(type="function_call", id="fc_1", call_id="call_1",
+                                       name=_STEER_SURVIVAL_TOOL, arguments="{}")
+                return SimpleNamespace(output=[call], status="completed", model="test-model", usage=None)
+            return _codex_message_response("done")
+
+        agent._interruptible_api_call = model_call
+        with (patch.object(agent, "_flush_messages_to_session_db"),
+              patch.object(agent, "_persist_session"),
+              patch.object(agent, "_save_trajectory"),
+              patch.object(agent, "_cleanup_task_resources")):
+            result = agent.run_conversation("same content")
+        assert result["completed"] is True
+        assert len(requests) == 2
+        assert STEER_MARKER_OPEN in str(requests[-1]["input"])
+        # This fixture substitutes the entire API call and has no physical Codex witness.
+        assert agent.withdraw_steer("codex-ticket") is True
+
+    def test_invalid_provider_response_does_not_settle_ticket(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from tests.agent.test_run_agent import _mock_response
+
+        agent = self._loop_agent()
+        calls = []
+        def model_call(request):
+            calls.append(request)
+            if len(calls) == 1:
+                assert agent.steer("new steer", ticket="invalid-ticket")
+                call = SimpleNamespace(id="call_1", type="function", function=SimpleNamespace(
+                    name=_STEER_SURVIVAL_TOOL, arguments="{}"))
+                return _mock_response(content=None, finish_reason="tool_calls", tool_calls=[call])
+            return SimpleNamespace(choices=[], usage=None)
+
+        agent._interruptible_api_call = model_call
+        with (patch("agent.retry_utils.jittered_backoff", return_value=0),
+              patch.object(agent, "_flush_messages_to_session_db"),
+              patch.object(agent, "_persist_session"),
+              patch.object(agent, "_save_trajectory"),
+              patch.object(agent, "_cleanup_task_resources")):
+            result = agent.run_conversation("start")
+        assert result["completed"] is False
+        assert len(calls) > 1
+        assert agent.withdraw_steer("invalid-ticket") is True
+
+    def test_streaming_ticket_without_physical_witness_remains_retryable(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from tests.agent.test_run_agent import _mock_response
+
+        agent = self._loop_agent()
+        agent._disable_streaming = False
+        calls = []
+        def stream(request, **_kwargs):
+            calls.append(request)
+            assert "[hermes-steer-" not in str(request)
+            if len(calls) == 1:
+                assert agent.steer("streamed", ticket="stream-ticket")
+                call = SimpleNamespace(id="call_1", type="function", function=SimpleNamespace(
+                    name=_STEER_SURVIVAL_TOOL, arguments="{}"))
+                return _mock_response(content=None, finish_reason="tool_calls", tool_calls=[call])
+            return _mock_response(content="done", finish_reason="stop")
+
+        agent._interruptible_streaming_api_call = stream
+        with (patch("agent.turn_api_call._should_stream", return_value=True),
+              patch.object(agent, "_flush_messages_to_session_db"),
+              patch.object(agent, "_persist_session"),
+              patch.object(agent, "_save_trajectory"),
+              patch.object(agent, "_cleanup_task_resources")):
+            result = agent.run_conversation("start")
+        assert result["completed"] is True
+        assert len(calls) == 2
+        # This substituted helper never reaches a physical provider seam.
+        assert agent.withdraw_steer("stream-ticket") is True
 
     def test_steer_accepted_before_redirect_lands_in_rebuilt_payload(self):
         from types import SimpleNamespace

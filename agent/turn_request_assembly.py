@@ -52,7 +52,9 @@ def _append_moa_context(agent: Any, api_messages: Any, moa_config: Any, original
                 # str()-ing parts, which would leak base64 image payloads.
                 else _flatten_mt(original_user_message)
             ),
-            api_messages=api_messages,
+            # Internal delivery identity must not reach MoA reference providers.
+            api_messages=[{k: v for k, v in msg.items() if k != "_steer_parts"}
+                          for msg in api_messages],
             reference_models=moa_config.get("reference_models") or [],
             aggregator=moa_config.get("aggregator") or {},
             temperature=_preset_temperature(moa_config, "reference_temperature"),
@@ -145,6 +147,25 @@ def assemble_api_request(
     api_messages = _apply_context_engine_selection(
         agent, api_messages, messages, _sel_incoming, logger=request_logger
     )
+
+    # Context engines see ordinary text, not request-correlation tags.
+    # A selected row must still match one live ticket-bearing row exactly.
+    from uuid import uuid4
+    for row in api_messages:
+        if not isinstance(row, dict):
+            continue
+        parts = row.pop("_steer_parts", ())
+        content = row.get("content")
+        if (not parts or agent.api_mode not in {"chat_completions", "codex_responses"}
+                or agent.provider == "moa" or not isinstance(content, str)):
+            continue
+        origins = [m for m in messages if isinstance(m, dict) and m.get("role") == "user"
+                   and m.get("_steer_parts") == parts and m.get("content") == content]
+        if len(origins) != 1:
+            continue
+        token = f"[hermes-steer-{uuid4().hex}]"
+        agent._steer_wire_claims[token] = (content, tuple(parts))
+        row["content"] = content + token
 
     # Context selection may replace the request with a fresh clone of canonical history.
     # Re-apply durable rejection suppression after that final replacement hook.
@@ -244,6 +265,18 @@ def assemble_api_request(
     # Charge stale thinking only when the active route replays it.
     from agent.turn_context import _agent_stale_thinking_on_wire
 
+    # Correlation tags are absent from the actual request and must not inflate
+    # pressure estimates or trigger an otherwise unnecessary compaction.
+    from copy import deepcopy
+    pressure_messages = deepcopy(api_messages) if agent._steer_wire_claims else api_messages
+    for msg in pressure_messages:
+        content = msg.get("content") if isinstance(msg, dict) else None
+        slots = [(msg, "content")] if isinstance(content, str) else [
+            (part, "text") for part in content if isinstance(part, dict) and isinstance(part.get("text"), str)
+        ] if isinstance(content, list) else []
+        for owner, key in slots:
+            for token in agent._steer_wire_claims:
+                owner[key] = owner[key].replace(token, "")
     if _agent_stale_thinking_on_wire(agent):
         if getattr(agent, "api_mode", "") == "anthropic_messages":
             from agent.anthropic_thinking_policy import native_anthropic_preserves_prior_thinking
@@ -251,13 +284,13 @@ def assemble_api_request(
             if native_anthropic_preserves_prior_thinking(
                 getattr(agent, "base_url", ""), getattr(agent, "model", "")
             ):
-                approx_tokens = estimate_native_anthropic_messages_tokens_rough(api_messages)
+                approx_tokens = estimate_native_anthropic_messages_tokens_rough(pressure_messages)
             else:
-                approx_tokens = estimate_messages_tokens_rough(api_messages)
+                approx_tokens = estimate_messages_tokens_rough(pressure_messages)
         else:
-            approx_tokens = estimate_messages_tokens_rough(api_messages)
+            approx_tokens = estimate_messages_tokens_rough(pressure_messages)
     else:
-        approx_tokens = estimate_messages_tokens_rough(api_messages, charge_stale_thinking=False)
+        approx_tokens = estimate_messages_tokens_rough(pressure_messages, charge_stale_thinking=False)
     # Route-aware: native Responses compaction prunes the wire payload, so the raw
     # history figure overstates it and fires needless local compression.
     # Route-aware pressure: when the upcoming request is eligible for native Responses compaction the
@@ -265,7 +298,7 @@ def assemble_api_request(
     # overstates the wire by orders of magnitude on a compacted session and fires a 600s local compression
     # the main request never needed (#96995, mirroring the turn-prologue preflight #96644/#96155).
     request_pressure_tokens = _midturn_request_pressure_tokens(
-        agent, api_messages, effective_system or "", approx_tokens
+        agent, pressure_messages, effective_system or "", approx_tokens
     )
     # Usage-anchored override: real prompt_tokens (incl. system + tool schemas) +
     # delta estimate replaces the whole-history heuristic when the anchor is fresh.

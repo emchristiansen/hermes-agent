@@ -1187,7 +1187,8 @@ class SessionAuthority:
             self.pending_stops.pop(ref.session_id, None)
             self.pending_stop_causes.pop(ref.session_id, None)
             self.pending_steers.pop(ref.session_id, None)
-            self.adopted.pop(ref.session_id, None)
+            # Keep the adopted worker's ticket fates until recovery settles its transfers.
+            # A missing fate is uncertain and is returned to the queue by withdraw_steer.
             # An automation turn nobody waits on settles here, at the exit that fenced it (GW-10),
             # so the followers already queued run in this drain; a person's turn still pauses.
             from gateway.session_unattended_unknown import settle_unattended_unknown
@@ -1262,6 +1263,9 @@ class SessionAuthority:
                 # that committed while the write yielded already retired this live entry.
                 if self.sessions.get(ref.session_id) is live:
                     self._publish_pending(ref)
+                from gateway.session_worker_consultation import consultation_delivery_pending, schedule_consultations
+                if await asyncio.to_thread(consultation_delivery_pending, self.db, ref.session_id):
+                    schedule_consultations(self, ref.session_id)
             except Exception:
                 import logging
                 logging.getLogger(__name__).exception(
@@ -1407,6 +1411,10 @@ async def initialize_session_authority(runner, *, profile_id, instance_id, db=No
     epoch = await asyncio.to_thread(begin_runtime_epoch, db, instance_id=instance_id)
     # Hot-serve builds a profile while the loop serves the others: both writes stay off it.
     await asyncio.to_thread(recover_session_inputs, db, epoch=epoch)
+    from agent.side_question import reconcile_terminal_consultations
+    await asyncio.to_thread(reconcile_terminal_consultations, db)
+    from gateway.session_worker_consultation import pending_consultation_callers, schedule_consultations
+    callers = await asyncio.to_thread(pending_consultation_callers, db)
     # A lost automation turn has nobody to resolve it: it settles interrupted before any FIFO runs.
     from gateway.session_unattended_unknown import settle_recovered_unattended
     await asyncio.to_thread(settle_recovered_unattended, db, epoch)
@@ -1431,4 +1439,6 @@ async def initialize_session_authority(runner, *, profile_id, instance_id, db=No
     epochs[db_key] = epoch
     from gateway.session_local_recovery import recover_local_sessions
     recover_local_sessions(authority)
+    for caller in callers:
+        schedule_consultations(authority, caller)
     return authority

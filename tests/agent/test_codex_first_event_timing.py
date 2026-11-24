@@ -32,6 +32,48 @@ def _completed_events():
     }
 
 
+@pytest.mark.parametrize("payload", [
+    {"tools": [{"type": "web_search"}]},
+    {"extra_body": {"tools": [{"type": "web_search"}]}},
+    {"extra_body": {"tool_choice": "required"}},
+])
+def test_consultation_wire_rejects_provider_tools_before_send(payload):
+    agent = _agent()
+    agent._terminal_consultation_only = True
+    calls = []
+    client = SimpleNamespace(responses=SimpleNamespace(create=lambda **kwargs: calls.append(kwargs)))
+    with pytest.raises(RuntimeError, match="provider tools at the wire boundary"):
+        run_codex_stream(agent, {"model": "timing-fixture", **payload}, client=client)
+    assert calls == []
+
+
+def test_consultation_stream_does_not_replay_after_ambiguous_failure():
+    agent = _agent()
+    agent._terminal_consultation_only = True
+    agent._buffer_diagnostic_status = lambda *_: None
+    calls = []
+    def create(**kwargs):
+        calls.append(kwargs)
+        raise httpx.ReadError("connection lost after request")
+    client = SimpleNamespace(responses=SimpleNamespace(create=create))
+    with pytest.raises(httpx.ReadError):
+        run_codex_stream(agent, {"model": "timing-fixture"}, client=client)
+    assert len(calls) == 1
+
+
+def test_consultation_requires_terminal_codex_completion():
+    agent = _agent()
+    agent._terminal_consultation_only = True
+    calls = []
+    def create(**kwargs):
+        calls.append(kwargs)
+        return iter([{'type': 'response.output_text.delta', 'delta': 'partial'}])
+    client = SimpleNamespace(responses=SimpleNamespace(create=create))
+    with pytest.raises(RuntimeError, match='did not complete'):
+        run_codex_stream(agent, {'model': 'timing-fixture'}, client=client)
+    assert len(calls) == 1
+
+
 def test_codex_stream_records_first_lifecycle_event_before_text(monkeypatch):
     agent = _agent()
     ticks = iter((100.0, 200.0, 300.0))

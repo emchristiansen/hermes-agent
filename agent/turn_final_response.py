@@ -215,6 +215,8 @@ def finish_text_response(
     else:
         _continuation_kind = None
     if _continuation_kind:
+        if getattr(agent, '_terminal_consultation_only', False):
+            raise RuntimeError('consultation response needs continuation; inference outcome is uncertain')
         if _continuation_kind == "stall":
             logger.info(
                 "Stall guard: turn ending on trailing continue-"
@@ -272,6 +274,8 @@ def finish_text_response(
         and len(final_response) >= STOP_PATH_MIN_CHARS
         and is_runaway_repetition(final_response)
     ):
+        if getattr(agent, '_terminal_consultation_only', False):
+            raise RuntimeError('consultation response was repetitive; inference outcome is uncertain')
         line, user_response, error = _REPETITION_STOPPED
         agent._vprint(f"{agent.log_prefix}{line}", force=True, diagnostic=True)
         agent._cleanup_task_resources(effective_task_id)

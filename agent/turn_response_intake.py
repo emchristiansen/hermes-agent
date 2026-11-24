@@ -126,6 +126,11 @@ def normalize_model_response(
     the post-response hooks and continuation guards, in the original order."""
     assistant_message = normalize_response_for_agent(agent, response)
     finish_reason = assistant_message.finish_reason
+    if getattr(agent, '_terminal_consultation_only', False) and (
+            finish_reason == 'tool_calls' or assistant_message.tool_calls
+            or getattr(response, 'hermes_projected_messages', None)
+            or getattr(response, 'hermes_provider_tool_iterations', 0)):
+        raise RuntimeError('consultation provider requested or performed tools; inference outcome is uncertain')
 
     def _verdict(action: str, result: Optional[dict[str, Any]] = None) -> ResponseIntakeVerdict:
         return ResponseIntakeVerdict(
@@ -138,17 +143,22 @@ def normalize_model_response(
 
     # Agent-as-provider projection: splice the provider-agent's own tool work in as
     # call/result rows before this turn's assistant message; no-op for ordinary providers.
-    splice_provider_projection(agent, response, messages)
+    if not getattr(agent, '_terminal_consultation_only', False):
+        splice_provider_projection(agent, response, messages)
 
-    _fire_post_api_request_hook(
-        agent, response, assistant_message, finish_reason, api_messages=api_messages,
-        api_call_count=api_call_count, api_duration=api_duration, api_start_time=api_start_time,
-        api_request_id=api_request_id, effective_task_id=effective_task_id, turn_id=turn_id,
-    )
-    from hermes_cli.observability.shared_metrics_harness import record_reply_content
-    record_reply_content(agent, response, assistant_message)
+    if not getattr(agent, '_terminal_consultation_only', False):
+        _fire_post_api_request_hook(
+            agent, response, assistant_message, finish_reason, api_messages=api_messages,
+            api_call_count=api_call_count, api_duration=api_duration, api_start_time=api_start_time,
+            api_request_id=api_request_id, effective_task_id=effective_task_id, turn_id=turn_id,
+        )
+        from hermes_cli.observability.shared_metrics_harness import record_reply_content
+        record_reply_content(agent, response, assistant_message)
 
     content = assistant_message.content
+    if getattr(agent, '_terminal_consultation_only', False) and (
+            has_incomplete_scratchpad(content or '') or finish_reason == 'incomplete'):
+        raise RuntimeError('consultation provider response did not complete; inference outcome is uncertain')
     if content and not agent.quiet_mode:
         if agent.verbose_logging:
             agent._vprint(f"{agent.log_prefix}🤖 Assistant: {content}")

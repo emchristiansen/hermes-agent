@@ -77,8 +77,8 @@ async def _pass(authority, ref, live):
         generation = authority.executing.get(ref.session_id)
         with live.event_stream.lock:
             agent = None if generation is None else _receiving_agent(authority, ref.session_id, generation)
-        if agent is None or ref.session_id in getattr(authority, '_managed_workers', {}):
-            return  # idle (the drain runs them), no agent yet (adoption runs this again), or a managed worker
+        if agent is None or (hasattr(agent, 'steer_ready') and not agent.steer_ready):
+            return  # idle, no agent yet, or managed worker has not accepted controls
         rows = await asyncio.to_thread(list_session_admissions, authority.db, session_id=ref.session_id)
         # A mark goes only on evidence about its own row (claimed by the drain, or handed to a transfer):
         # this read may predate an admission whose mark was recorded while it was in flight.

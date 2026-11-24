@@ -453,8 +453,9 @@ def _finalize_routing(agent, api_mode, credential_pool):
             agent._credential_pool = None
 
     # Warm the transport cache so import errors surface at init (non-fatal: some modes lack one).
-    with suppress(Exception):
-        agent._get_transport()
+    if not getattr(agent, '_terminal_consultation_only', False):
+        with suppress(Exception):
+            agent._get_transport()
 
     # The Nous agent key lives ~1 h. Without the proactive refresher every agent in the process
     # discovers expiry reactively, on its own next request, all in the same minute: with 200
@@ -462,7 +463,7 @@ def _finalize_routing(agent, api_mode, credential_pool):
     # pool benched the provider for all of them. The gateway and web server start this thread
     # at boot; the CLI process (and everything spawned inside it) never did. Idempotent,
     # process-wide, daemon.
-    if agent.provider == "nous":
+    if agent.provider == "nous" and not getattr(agent, '_terminal_consultation_only', False):
         with suppress(Exception):
             from hermes_cli.nous_auth_keepalive import start_nous_auth_keepalive
             start_nous_auth_keepalive()
@@ -858,11 +859,23 @@ def _routed_client_kwargs(agent, fallback_model, _provider_timeout) -> Optional[
     _routed_client, _ = resolve_provider_client(
         agent.provider or "auto", model=agent.model, raw_codex=True)
     if _routed_client is not None:
-        from hermes_cli.providers import is_actual_route, normalize_provider
-        effective_provider = getattr(_routed_client, "_hermes_aux_effective_provider", "")
-        if is_actual_route(effective_provider):
-            agent.provider = normalize_provider(effective_provider)
-        return _client_kwargs_from_routed(_routed_client, _provider_timeout)
+        try:
+            from hermes_cli.providers import is_actual_route, normalize_provider
+            effective_provider = getattr(_routed_client, "_hermes_aux_effective_provider", "")
+            if is_actual_route(effective_provider):
+                agent.provider = normalize_provider(effective_provider)
+            client_kwargs = _client_kwargs_from_routed(_routed_client, _provider_timeout)
+        except BaseException:
+            if getattr(agent, "_terminal_consultation_only", False):
+                try:
+                    _routed_client.close()
+                except BaseException:
+                    logger.exception("Failed to close consultation resolver client")
+            raise
+        else:
+            if getattr(agent, "_terminal_consultation_only", False):
+                _routed_client.close()
+            return client_kwargs
     # No credentials: try the fallback chain BEFORE failing (an exhausted single-entry pool
     # must not die with a misleading "No LLM provider configured"); only explicitly named
     # providers keep the missing-key diagnostic.
@@ -1186,11 +1199,13 @@ def _init_session_state(agent, session_id, session_db, parent_session_id, reason
     checkpoints_enabled, checkpoint_max_snapshots, checkpoint_max_total_size_mb, checkpoint_max_file_size_mb):
     agent.session_start = datetime.now()
     agent.session_id = session_id or new_session_id(agent.session_start)
-    _publish_session_id(agent.session_id)
+    if not getattr(agent, '_terminal_consultation_only', False):
+        _publish_session_id(agent.session_id)
 
-    # ~/.hermes/sessions/ — kept unconditionally for request_dump_*.json debug breadcrumbs.
+    # Consultation does not write request breadcrumbs or create their directory.
     agent.logs_dir = get_hermes_home() / "sessions"
-    agent.logs_dir.mkdir(parents=True, exist_ok=True)
+    if not getattr(agent, '_terminal_consultation_only', False):
+        agent.logs_dir.mkdir(parents=True, exist_ok=True)
     _set_defaults(agent, _SESSION_STATE)
 
     # Filesystem checkpoint manager (transparent — not a tool)
@@ -1889,15 +1904,18 @@ def _resolve_context_length(agent, _agent_cfg, base_url):
         from agent.context_pin import warn_once_on_pin_disagreement
         warn_once_on_pin_disagreement(agent.model, agent.base_url or "", _config_context_length)
 
-    _lmstudio_runtime_context_length = agent._ensure_lmstudio_runtime_loaded(_config_context_length)
-    if agent._lmstudio_load_was_unverified(_lmstudio_runtime_context_length):
-        _ra().logger.warning(
-            "LM Studio model activation was rejected or completed without a "
-            "verifiable active context length; falling back to configured context"
+    if getattr(agent, '_terminal_consultation_only', False):
+        _effective_context_length = _config_context_length
+    else:
+        _lmstudio_runtime_context_length = agent._ensure_lmstudio_runtime_loaded(_config_context_length)
+        if agent._lmstudio_load_was_unverified(_lmstudio_runtime_context_length):
+            _ra().logger.warning(
+                "LM Studio model activation was rejected or completed without a "
+                "verifiable active context length; falling back to configured context"
+            )
+        _effective_context_length = agent._effective_lmstudio_context_length(
+            _config_context_length, _lmstudio_runtime_context_length,
         )
-    _effective_context_length = agent._effective_lmstudio_context_length(
-        _config_context_length, _lmstudio_runtime_context_length,
-    )
     return _config_context_length, _custom_providers, _effective_context_length, _model_cfg
 
 
@@ -1972,7 +1990,7 @@ def _compressor_max_tokens(agent):
 
 
 def _build_context_engine(agent, _agent_cfg, cs, _custom_providers, _effective_context_length, session_db):
-    _selected_engine = _select_context_engine(_agent_cfg)
+    _selected_engine = None if getattr(agent, '_terminal_consultation_only', False) else _select_context_engine(_agent_cfg)
     if _selected_engine is not None:
         agent.context_compressor = _selected_engine
         # External engines own compaction policy — the host threshold (and its Codex
@@ -2013,6 +2031,15 @@ def _build_context_engine(agent, _agent_cfg, cs, _custom_providers, _effective_c
             min_tail_user_messages=cs.min_tail_users, tail_mode=cs.tail_mode,
             custom_providers=_custom_providers,
         )
+        if getattr(agent, '_terminal_consultation_only', False):
+            # Resolution in ContextCompressor may probe a provider or mutate its cache.
+            # Use only local metadata; the floor is a working cap, not a provider claim.
+            from agent.context_pin import advertised_context_length
+            agent.context_compressor._resolved_context_length = (
+                _effective_context_length
+                or advertised_context_length(agent.model, agent.base_url or '')
+                or MINIMUM_CONTEXT_LENGTH
+            )
     _bind_session_state = getattr(agent.context_compressor, "bind_session_state", None)
     if callable(_bind_session_state):
         with suppress(Exception):
@@ -2246,6 +2273,28 @@ _USAGE_STATE: dict[str, Any] = {
 }
 
 
+def _consultation_init_custody(init):
+    """Release a constructed primary if consultation initialization does not return."""
+    from functools import wraps
+
+    @wraps(init)
+    def guarded(agent, *args, **kwargs):
+        try:
+            return init(agent, *args, **kwargs)
+        except BaseException:
+            if kwargs.get("terminal_consultation_only", False):
+                client = getattr(agent, "client", None)
+                if client is not None:
+                    agent.client = None
+                    try:
+                        client.close()
+                    except Exception:
+                        logger.exception("Failed to close consultation client after initialization failure")
+            raise
+    return guarded
+
+
+@_consultation_init_custody
 def init_agent(
     agent, base_url: str | None = None, api_key: str | None = None, provider: str | None = None, api_mode: str | None = None,
     acp_command: str | None = None, acp_args: list[str] | None = None, command: str | None = None,
@@ -2284,16 +2333,27 @@ def init_agent(
     checkpoint_max_file_size_mb: int = 10, pass_session_id: bool = False,
     requested_provider: str | None = None, capabilities: Optional[dict[str, bool]] = None, cwd: Optional[str] = None,
     side_agent: bool = False, memory_manager=None,
+    terminal_consultation_only: bool = False,
     tool_result_metadata_callback: Optional[Callable[..., dict]] = None,
 ):
     from agent.safe_worker_policy import safe_worker_enabled
 
+    if terminal_consultation_only:
+        if api_mode is not None and api_mode not in ('chat_completions', 'codex_responses'):
+            raise RuntimeError('consultation effect fence does not cover this API mode')
+        skip_context_files = skip_memory = skip_background_review = True
+        load_soul_identity = False
+        enabled_toolsets = []
+        prefill_messages = []
+        fallback_model = {}
+        checkpoints_enabled = False
     if safe_worker_enabled():
         skip_context_files = skip_memory = skip_background_review = True
         load_soul_identity = False
         prefill_messages = []
         fallback_model = {}
-    _install_safe_stdio()
+    if not terminal_consultation_only:
+        _install_safe_stdio()
 
     _params = locals()
     for _name in _PASSTHROUGH_PARAMS:
@@ -2331,7 +2391,10 @@ def init_agent(
     agent._credential_pool = credential_pool
     agent.acp_command = acp_command or command
     agent.acp_args = list(acp_args or args or [])
+    agent._terminal_consultation_only = terminal_consultation_only
     _resolve_api_mode(agent, api_mode, provider_name, base_url)
+    if terminal_consultation_only and agent.api_mode not in ('chat_completions', 'codex_responses'):
+        raise RuntimeError('consultation effect fence does not cover this API mode')
     _finalize_routing(agent, api_mode, credential_pool)
 
     # Platform callbacks are stored under their parameter names verbatim.
@@ -2355,15 +2418,26 @@ def init_agent(
 
     _init_prompt_cache_config(agent)
     _init_turn_state(agent, run_budget_seconds)
-    _setup_logging(agent)
+    if not terminal_consultation_only:
+        _setup_logging(agent)
     _set_defaults(agent, _STREAM_STATE)
     _build_client(agent, api_key, base_url, fallback_model)
     _init_fallback_chain(agent, fallback_model)
-    _load_tools(agent, enabled_toolsets, disabled_toolsets)
+    if terminal_consultation_only:
+        agent.tools = []
+        agent.valid_tool_names = set()
+        agent.disabled_toolsets = disabled_toolsets
+        agent._tool_snapshot_generation = 0
+        agent._kanban_worker_guidance = ''
+    else:
+        _load_tools(agent, enabled_toolsets, disabled_toolsets)
     _init_session_state(
         agent, session_id, session_db, parent_session_id, reasoning_config, max_tokens,
         checkpoints_enabled, checkpoint_max_snapshots, checkpoint_max_total_size_mb, checkpoint_max_file_size_mb,
     )
+    if terminal_consultation_only:
+        agent._persist_disabled = True
+        agent._end_session_on_close = False
 
     # Load config once for memory, skills, and compression sections
     try:
@@ -2380,6 +2454,8 @@ def init_agent(
         agent, _agent_cfg, base_url
     )
     _build_context_engine(agent, _agent_cfg, cs, _custom_providers, _effective_context_length, session_db)
+    if terminal_consultation_only:
+        agent.compression_enabled = False
     _configure_ollama_num_ctx(agent, _model_cfg, _config_context_length)
     _enforce_minimum_context(agent)
     _warn_nonagentic_hermes_model(agent)

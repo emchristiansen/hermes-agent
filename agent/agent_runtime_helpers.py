@@ -685,6 +685,17 @@ def _merge_consecutive_users(messages: list[dict]) -> tuple[list[dict], int]:
             # Only merge plain-text content; leave multimodal (list or undecodable sentinel) content alone.
             and _plain_text(prev.get("content", "")) and _plain_text(msg.get("content", ""))
         ):
+            from copy import deepcopy
+            prior_metadata = prev.get("display_metadata")
+            incoming_metadata = msg.get("display_metadata")
+            merged_metadata = None
+            if isinstance(incoming_metadata, dict) and "consult_notes" in incoming_metadata:
+                incoming = incoming_metadata["consult_notes"]
+                existing = prior_metadata.get("consult_notes") if isinstance(prior_metadata, dict) else None
+                if not isinstance(incoming, list) or (existing is not None and not isinstance(existing, list)):
+                    raise ValueError("Cannot merge incompatible consultation note metadata")
+                merged_metadata = deepcopy(prior_metadata) if isinstance(prior_metadata, dict) else {}
+                merged_metadata["consult_notes"] = deepcopy(existing or []) + deepcopy(incoming)
             prev_content, new_content = prev.get("content", ""), msg.get("content", "")
             merged_content = (
                 (prev_content + "\n\n" + new_content) if prev_content and new_content else (prev_content or new_content)
@@ -697,6 +708,15 @@ def _merge_consecutive_users(messages: list[dict]) -> tuple[list[dict], int]:
             else:
                 prev.pop(MERGED_DURABLE_ROWS, None)
             prev["content"] = merged_content
+            # The incoming steer can be merged into an ordinary user row.
+            # Preserve its in-process ticket identity along with the merged text.
+            incoming_parts = msg.get("_steer_parts", ())
+            if incoming_parts:
+                prev["_steer_parts"] = tuple(prev.get("_steer_parts", ())) + tuple(incoming_parts)
+            # A fresh copy avoids changing metadata shared by an earlier snapshot.
+            if merged_metadata is not None:
+                prev["display_metadata"] = merged_metadata
+                prev.pop(_DB_PERSISTED_MARKER, None)
             # The clean-text persist override must replace only the absorbed turn, never the
             # unanswered text before it; kept across replay passes (an empty turn absorbs too).
             if prev_content:
@@ -2026,11 +2046,19 @@ def create_openai_client(agent, client_kwargs: dict, *, reason: str, shared: boo
     # provider possible). None (the default) falls through, so existing providers are unaffected.
     provider_client = _provider_supplied_client(agent, client_kwargs)
     if provider_client is not None:
-        _ra().logger.info(
-            "%s client created from provider profile (%s, shared=%s) %s",
-            agent.provider, reason, shared, agent._client_log_context(),
-        )
-        return provider_client
+        try:
+            _ra().logger.info(
+                "%s client created from provider profile (%s, shared=%s) %s",
+                agent.provider, reason, shared, agent._client_log_context(),
+            )
+            return provider_client
+        except BaseException:
+            if getattr(agent, "_terminal_consultation_only", False):
+                try:
+                    provider_client.close()
+                except BaseException:
+                    logger.exception("Failed to close consultation profile client after creation failure")
+            raise
     from agent.auxiliary_client import _GEMINI_NATIVE_PROVIDER_NAMES
     if agent.provider in _GEMINI_NATIVE_PROVIDER_NAMES:
         client = _gemini_native_client(agent, client_kwargs, httpx_verify, reason=reason, shared=shared)
@@ -2060,10 +2088,12 @@ def create_openai_client(agent, client_kwargs: dict, *, reason: str, shared: boo
         configure_bedrock_openai_client_kwargs(
             client_kwargs, timeout=timeout if isinstance(timeout, (int, float)) else None,
         )
+    owned_keepalive = None
     if "http_client" not in client_kwargs:
         keepalive_http = agent._build_keepalive_http_client(client_kwargs.get("base_url", ""), verify=httpx_verify)
         if keepalive_http is not None:
             client_kwargs["http_client"] = keepalive_http
+            owned_keepalive = keepalive_http
     # Retries belong to the outer conversation loop (honors Retry-After); SDK retries would
     # double-retry inside it. auxiliary_client keeps SDK retries as it isn't wrapped.
     # Delegate all rate-limit / 5xx retry to hermes's outer conversation loop, which honors Retry-After and
@@ -2072,23 +2102,38 @@ def create_openai_client(agent, client_kwargs: dict, *, reason: str, shared: boo
     # hit (#26293). This is the single chokepoint every primary OpenAI/aggregator client passes through
     # (init, switch_model, recovery, restore, request-scoped); auxiliary_client builds its own clients and
     # keeps SDK retries because it is NOT wrapped by the conversation loop.
-    client_kwargs.setdefault("max_retries", 0)
-    _ensure_copilot_headers(client_kwargs)
-    # All primary construction and recovery paths must identify Hermes to the official Codex
-    # endpoint, including snapshots with custom header overrides.
-    from agent.codex_headers import apply_required_codex_headers
-    apply_required_codex_headers(
-        client_kwargs, access_token=client_kwargs.get("api_key", ""),
-        base_url=str(client_kwargs.get("base_url", "")),
-    )
-    # ``process_bootstrap.OpenAI`` is a lazy SDK proxy; resolved at call time so tests can patch it.
-    from agent import process_bootstrap
-    client = process_bootstrap.OpenAI(**client_kwargs)
-    # Routing proxies name the deployment they served in a response header (#54864).
-    from agent.served_model import install_served_model_capture
-    install_served_model_capture(agent, client)
-    _ra().logger.info("OpenAI client created (%s, shared=%s) %s", reason, shared, agent._client_log_context())
-    return client
+    try:
+        client_kwargs.setdefault("max_retries", 0)
+        _ensure_copilot_headers(client_kwargs)
+        # All primary paths must identify Hermes to the official Codex endpoint.
+        from agent.codex_headers import apply_required_codex_headers
+        apply_required_codex_headers(
+            client_kwargs, access_token=client_kwargs.get("api_key", ""),
+            base_url=str(client_kwargs.get("base_url", "")),
+        )
+        # The SDK proxy resolves at call time so tests can patch it.
+        from agent import process_bootstrap
+        client = process_bootstrap.OpenAI(**client_kwargs)
+    except BaseException:
+        if owned_keepalive is not None and getattr(agent, "_terminal_consultation_only", False):
+            try:
+                owned_keepalive.close()
+            except Exception:
+                logger.exception("Failed to close consultation transport after creation failure")
+        raise
+    try:
+        # Routing proxies name the deployment they served in a response header (#54864).
+        from agent.served_model import install_served_model_capture
+        install_served_model_capture(agent, client)
+        _ra().logger.info("OpenAI client created (%s, shared=%s) %s", reason, shared, agent._client_log_context())
+        return client
+    except BaseException:
+        if getattr(agent, "_terminal_consultation_only", False):
+            try:
+                client.close()
+            except Exception:
+                logger.exception("Failed to close consultation client after creation failure")
+        raise
 
 
 def _apply_switched_provider_request_overrides(agent, new_provider):

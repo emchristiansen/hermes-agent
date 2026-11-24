@@ -612,6 +612,34 @@ def heartbeat_current_worker_from_env() -> bool:
 _COMMENT_POLL_MIN_INTERVAL_SECONDS = 6.0
 _comment_poll_last_attempt: float = 0.0
 _comment_watermark: dict[str, int] = {}
+# Accepted later notes remain tracked while an earlier note is retried.
+_comment_accepted_after_gap: dict[str, set[int]] = {}
+
+
+def _comment_in_durable_history(agent: Any, *, board_db: str, tid: str, comment: Any) -> bool:
+    """Only a matching body and identity in this agent's session is a durable receipt."""
+    db = getattr(agent, "_session_db", None)
+    sid = getattr(agent, "session_id", None)
+    if db is None or not sid:
+        return False
+    expected = ("New note on your kanban task from the operator (delivered mid-run). "
+                "Take it into account for the work you're doing right now:\n"
+                f"- {comment.author or 'operator'}: {comment.body.strip()}")
+    try:
+        rows = db.get_messages_as_conversation(sid, repair_alternation=False)
+        for row in rows:
+            content = row.get("content")
+            metadata = row.get("display_metadata") or {}
+            if not isinstance(content, str) or not isinstance(metadata, dict):
+                continue
+            for note in metadata.get("consult_notes", []):
+                if (isinstance(note, dict) and note.get("id") == comment.id
+                        and note.get("board_db") == board_db and note.get("task_id") == tid
+                        and note.get("text") == expected and expected in content):
+                    return True
+    except Exception:
+        logger.debug("comment-inject: durable history lookup failed", exc_info=True)
+    return False
 
 
 def inject_new_comments_from_env(agent: Any) -> bool:
@@ -630,6 +658,7 @@ def inject_new_comments_from_env(agent: Any) -> bool:
     try:
         with _board(None, quiet_close=True) as (kb, conn):
             rows = kb.list_comments_after(conn, tid, after_id=seen or 0)
+            board_db = conn.execute("PRAGMA database_list").fetchone()[2]
     except Exception:
         logger.debug("comment-inject: bridge failed", exc_info=True)
         return False
@@ -637,24 +666,46 @@ def inject_new_comments_from_env(agent: Any) -> bool:
         _comment_watermark[tid] = max((c.id for c in rows), default=0)
     if seen is None or not rows:
         return False
-    # Advance past everything read (including our own notes) so nothing is re-injected.
-    _comment_watermark[tid] = max(c.id for c in rows)
-    # Same resolution the write side used, so a worker skips its OWN comments even
-    # when the dispatcher did not pin HERMES_PROFILE (echoed notes would otherwise
-    # re-enter the live turn as fake operator steering).
+    # A failed note must remain eligible without holding back later notes.
     own = _persisted_identity()
-    fresh = [c for c in rows if (c.author or "").strip() != own and (c.body or "").strip()]
-    if not fresh:
-        return False
-    lines = [f"- {c.author or 'operator'}: {c.body.strip()}" for c in fresh]
-    note = ("New note" + ("s" if len(fresh) > 1 else "")
-            + " on your kanban task from the operator (delivered mid-run). "
-            + "Take it into account for the work you're doing right now:\n" + "\n".join(lines))
-    try:
-        return bool(agent.steer(note))
-    except Exception:
-        logger.debug("comment-inject: steer failed", exc_info=True)
-        return False
+    accepted = _comment_accepted_after_gap.setdefault(tid, set())
+    injected = False
+    committed = set()
+    for c in rows:
+        if (c.author or "").strip() == own or not (c.body or "").strip():
+            committed.add(c.id)
+            continue
+        if _comment_in_durable_history(agent, board_db=board_db, tid=tid, comment=c):
+            committed.add(c.id)
+            continue
+        if c.id in accepted:
+            pending = getattr(agent, "has_pending_consult_note", None)
+            if callable(pending) and pending(board_db=board_db, task_id=tid, comment_id=c.id):
+                continue
+            # Leaving the queue is not a durable history commit; retry after a failed flush.
+            accepted.discard(c.id)
+        note = ("New note on your kanban task from the operator (delivered mid-run). "
+                "Take it into account for the work you're doing right now:\n"
+                f"- {c.author or 'operator'}: {c.body.strip()}")
+        from agent.interrupt_control import ConsultNoteText
+        note = ConsultNoteText(note)
+        note.note = {"id": c.id, "board_db": board_db, "task_id": tid,
+                     "text": str(note), "author_label": c.author or "operator"}
+        try:
+            if agent.steer(note):
+                accepted.add(c.id)
+                injected = True
+        except Exception:
+            logger.debug("comment-inject: steer failed", exc_info=True)
+    # Queue acceptance is not a durable receipt.
+    for c in rows:
+        if c.id not in committed:
+            break
+        _comment_watermark[tid] = c.id
+        accepted.discard(c.id)
+    if not accepted:
+        _comment_accepted_after_gap.pop(tid, None)
+    return injected
 
 
 # --- Handlers ---
@@ -978,6 +1029,32 @@ def _handle_comment(args: dict, **kw) -> str:
     with _board(args.get("board")) as (kb, conn):
         cid = kb.add_comment(conn, tid, author=author, body=str(body))
         return _ok(task_id=tid, comment_id=cid)
+
+
+@_kanban_handler("kanban_consult")
+def _handle_consult(args: dict, **kw) -> str:
+    """Retain an explicitly addressed consultation, not a task instruction."""
+    _reject_delegated_child_mutation("kanban_consult")
+    session_id = kw.get("session_id")
+    _check(isinstance(session_id, str) and bool(session_id.strip()),
+           "a runtime-bound caller session is required")
+    from tools.async_delegation_worker import worker_ledger
+    ledger = worker_ledger()
+    if ledger is not None:
+        _check(ledger.store.scope['session_id'] == session_id, "worker session mismatch")
+        from agent.runtime_session_store import call_off_event_loop
+        result = call_off_event_loop(ledger.store._apply, 'consultation.admit', args)
+        return _ok(**result)
+    from agent.side_question import TerminalConsultationStore
+    from hermes_state_registry import acquire, release_or_close
+
+    db = acquire()
+    try:
+        _check(db.get_session(session_id) is not None, "caller session not found")
+        TerminalConsultationStore(db).put_bound_request(args, session_id=session_id)
+    finally:
+        release_or_close(db)
+    return _ok(request_id=args["request_id"], status="retained_not_dispatched")
 
 
 def _store_attachment(board, tid, filename, data, content_type) -> str:
@@ -1309,6 +1386,13 @@ _TOOLS = (
     ("kanban_request_changes", KANBAN_REQUEST_CHANGES_SCHEMA, _handle_request_changes, "↩"),
     ("kanban_heartbeat", KANBAN_HEARTBEAT_SCHEMA, _handle_heartbeat, "💓"),
     ("kanban_comment", KANBAN_COMMENT_SCHEMA, _handle_comment, "💬"),
+    ("kanban_consult", {"name": "kanban_consult", "description":
+        "Retain an explicit consultation request; retention does not mean it was dispatched or answered.",
+        "parameters": {"type": "object", "properties": {
+            "request_id": {"type": "string"}, "subject_session_id": {"type": "string"},
+            "question": {"type": "string"}},
+            "required": ["request_id", "subject_session_id", "question"],
+            "additionalProperties": False}}, _handle_consult, "💬"),
     ("kanban_attach", KANBAN_ATTACH_SCHEMA, _handle_attach, "📎"),
     ("kanban_attach_url", KANBAN_ATTACH_URL_SCHEMA, _handle_attach_url, "📎"),
     ("kanban_attachments", KANBAN_ATTACHMENTS_SCHEMA, _handle_attachments, "📎"),

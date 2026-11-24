@@ -476,9 +476,10 @@ def recover_session_inputs(db, *, epoch: int) -> int:
         from hermes_state_runtime_workers import retire_stale_children
         retire_stale_children(conn, epoch)
         conn.execute("UPDATE worker_executions SET status='unknown' WHERE status IN ('registered','running') AND owner_epoch!=?", (epoch,))
-        # A steer handed to a lost claim may or may not have reached its agent: never replayed.
-        conn.execute("UPDATE session_admissions SET outcome='interrupted' WHERE status='terminal' AND outcome=? "
-                     "AND owner_epoch!=?", (STEERING, epoch))
+        # A previous owner's transfer has uncertain consumption; duplicate delivery is
+        # permitted, while treating a lost acknowledgment as delivery loses the message.
+        conn.execute("UPDATE session_admissions SET status='queued',outcome=NULL,generation=NULL "
+                     "WHERE status='terminal' AND outcome=? AND owner_epoch!=?", (STEERING, epoch))
         # A card attempt a previous owner left running was lost to that owner's end: its cause
         # commits with this fence (``OWNER_RESTART``).
         conn.execute(OWE_OWNER_RESTART + " AND status='started' AND owner_epoch!=?", (epoch,))
@@ -753,6 +754,54 @@ def _secret_digest(secret):
     return hashlib.sha256(secret.encode('utf-8')).hexdigest()
 
 
+def acquire_consultation_fence(db, *, epoch: int, session_id: str, request_id: str) -> str:
+    """Reserve an idle conversation lineage without claiming an implementation input.
+
+    The returned token is private to the owner.
+    Restart leaves the reservation unknown until the old execution is reconciled.
+    """
+    import secrets
+    from hermes_state_runtime_workers import runtime_lineage, worker_states
+    _text(session_id)
+    _text(request_id)
+    token = secrets.token_urlsafe(32)
+    execution_id = 'consultation:' + uuid.uuid4().hex
+
+    def write(conn):
+        _epoch(conn, epoch)
+        session = _session(conn, session_id)
+        lineage = sorted(runtime_lineage(conn, session_id))
+        active = conn.execute("SELECT 1 FROM session_admissions WHERE target_session_id IN "
+            "(SELECT value FROM json_each(?)) AND status IN ('started','unknown') LIMIT 1",
+            (json.dumps(lineage),)).fetchone()
+        if active or worker_states(conn, session_id):
+            raise RuntimeStoreError('unknown_execution')
+        conn.execute("INSERT INTO worker_executions(execution_id,session_id,kind,owner_epoch,generation,status,adoption_digest) "
+                     "VALUES(?,?,'compute',?,?,'registered',?)",
+                     (execution_id, session_id, epoch, session['runtime_generation'], _secret_digest(token)))
+    db._execute_write(write)
+    return execution_id + ':' + token
+
+
+def release_consultation_fence(db, *, epoch: int, session_id: str, token: str) -> None:
+    """Release only this owner's live reservation, never an uncertain restarted execution."""
+    import hmac
+    _text(token)
+    execution_id, sep, secret = token.rpartition(':')
+    if not sep or not execution_id.startswith('consultation:'):
+        raise RuntimeStoreError('invalid_params')
+    digest = _secret_digest(secret)
+
+    def write(conn):
+        _epoch(conn, epoch)
+        row = conn.execute('SELECT * FROM worker_executions WHERE execution_id=?', (execution_id,)).fetchone()
+        if (row is None or row['session_id'] != session_id or row['owner_epoch'] != epoch
+                or row['status'] != 'registered' or not hmac.compare_digest(row['adoption_digest'], digest)):
+            raise RuntimeStoreError('stale_generation')
+        conn.execute("UPDATE worker_executions SET status='terminal' WHERE execution_id=?", (execution_id,))
+    db._execute_write(write)
+
+
 def register_worker_execution(db, *, epoch: int, execution_id: str, session_id: str,
                               generation: int, kind: str, adoption_secret: str, require_idle: bool = False) -> dict:
     for value in (execution_id, session_id):
@@ -991,7 +1040,7 @@ def apply_worker_receipt(db, *, epoch, execution_id, session_id, generation, seq
                                   payload={'operation': operation, 'payload': json.loads(encoded)})
     def write(conn):
         _epoch(conn, epoch)
-        row = worker_receipt_assignment(conn, execution_id, session_id, generation, sequence, digest)
+        row = worker_receipt_assignment(conn, execution_id, session_id, generation, sequence, digest, operation)
         if row['owner_epoch'] != epoch:
             raise RuntimeStoreError('stale_epoch')
         old = conn.execute('SELECT * FROM worker_receipts WHERE execution_id=? AND sequence=?',

@@ -92,6 +92,9 @@ async def worker_request(connection, ref, params, *, operation):
     if operation == "persist" and params.get("operation") == "child.reserve":
         from gateway.session_worker_child import worker_child_request
         return await worker_child_request(connection, ref, params)
+    if operation == "persist" and params.get("operation") == "consultation.admit":
+        from gateway.session_worker_consultation import worker_consultation_request
+        return await worker_consultation_request(connection, ref, params)
     extra = {'register': {'kind'}, 'adopt': set(), 'persist': {'epoch', 'sequence', 'operation', 'payload'}}[operation]
     if set(params) != _SCOPE | extra:
         raise RuntimeStoreError('invalid_params')

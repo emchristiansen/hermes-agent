@@ -1091,7 +1091,7 @@ class _CodexResponseAssembler:
 
 def _consume_codex_event_stream(
     event_iter: Any, *, model: str, on_text_delta=None, on_reasoning_delta=None, on_commentary_message=None,
-    on_first_delta=None, on_event=None, interrupt_check=None,
+    on_first_delta=None, on_event=None, interrupt_check=None, require_terminal=False,
 ) -> SimpleNamespace:
     """Consume a Codex Responses SSE stream into a Response-shaped ``SimpleNamespace`` (see
     :class:`_CodexResponseAssembler`; ``status`` is ``completed`` when the stream ended with content but no
@@ -1115,7 +1115,11 @@ def _consume_codex_event_stream(
                 logger.debug("Codex stream on_event hook raised", exc_info=True)
         if (interrupt_check is not None and interrupt_check()) or assembler.feed(event):
             break
-    return assembler.result()
+    if require_terminal and not assembler.saw_response_completed:
+        raise RuntimeError('consultation Codex stream did not complete; inference outcome is uncertain')
+    result = assembler.result()
+    result._steer_terminal_completed = assembler.saw_response_completed
+    return result
 
 
 def _sanitize_consumer_codex_request(agent: Any, request: dict[str, Any]) -> dict[str, Any]:
@@ -1149,7 +1153,10 @@ def run_codex_stream(agent, api_kwargs: dict, client: Any = None, on_first_delta
     from agent import relay_llm
     transport_errors = (_httpx.RemoteProtocolError, _httpx.ReadTimeout, _httpx.ReadError, _httpx.ConnectError, ConnectionError)
     active_client = client or agent._ensure_primary_openai_client(reason="codex_stream_direct")
-    max_stream_retries, model = 1, api_kwargs.get("model")
+    # A failed consultation stream may already have reached the provider; its
+    # durable claim must remain uncertain instead of replaying inference.
+    max_stream_retries = 0 if getattr(agent, "_terminal_consultation_only", False) else 1
+    model = api_kwargs.get("model")
     # Accumulate streamed text so callers / compat shims can read it.
     agent._codex_streamed_text_parts: list = []
     # Retirement token for THIS request (installed by ``interruptible_api_call``). A watchdog that kills the
@@ -1226,8 +1233,11 @@ def run_codex_stream(agent, api_kwargs: dict, client: Any = None, on_first_delta
             raise TimeoutError("Codex Responses stream request retired before terminal response")
         return bool(agent._interrupt_requested)
 
+    physical_matches = []
     def _open_codex_stream(next_api_kwargs: dict[str, Any]):
         from hermes_cli.providers import is_actual_route
+        prepared = getattr(agent, '_steer_prepared_request', None)
+        physical_matches.append(prepared[1] if prepared is not None and next_api_kwargs == prepared[0] else ())
 
         if is_actual_route(
             getattr(agent, "provider", ""),
@@ -1237,6 +1247,9 @@ def run_codex_stream(agent, api_kwargs: dict, client: Any = None, on_first_delta
                 "Actual requests require Chat Completions; refusing to call /responses."
             )
         stream_kwargs = _sanitize_consumer_codex_request(agent, next_api_kwargs)
+        if getattr(agent, "_terminal_consultation_only", False):
+            from agent.turn_api_request import validate_consultation_provider_request
+            validate_consultation_provider_request(stream_kwargs)
         stream_kwargs["stream"] = True
         return active_client.responses.create(**bypass_sdk_request_transform(stream_kwargs))
 
@@ -1360,23 +1373,28 @@ def run_codex_stream(agent, api_kwargs: dict, client: Any = None, on_first_delta
         writer_token["superseded_logged"] = False
         try:
             try:
-                event_stream = relay_llm.stream(
-                    dict(api_kwargs), _open_codex_stream,
-                    session_id=str(getattr(agent, "session_id", "") or ""),
-                    name=str(getattr(agent, "provider", "") or "codex"), model_name=str(model or ""),
-                    finalizer=lambda: _consume_codex_event_stream(list(intercepted_events), model=model),
-                    on_stream_created=_codex_stream_created, on_chunk=intercepted_events.append,
-                    chunk_adapter=lambda chunk: chunk,
-                    completed_response_predicate=lambda r: bool(hasattr(r, "output") and not hasattr(r, "__iter__")),
-                    metadata={"api_mode": "codex_responses", "call_role": call_role, "retry_count": attempt,
-                              "api_request_id": getattr(agent, "_current_api_request_id", None)},
-                    defer_logical_completion=True,
-                )
+                if getattr(agent, '_terminal_consultation_only', False):
+                    event_stream = _open_codex_stream(dict(api_kwargs))
+                    _codex_stream_created(event_stream)
+                else:
+                    event_stream = relay_llm.stream(
+                        dict(api_kwargs), _open_codex_stream,
+                        session_id=str(getattr(agent, "session_id", "") or ""),
+                        name=str(getattr(agent, "provider", "") or "codex"), model_name=str(model or ""),
+                        finalizer=lambda: _consume_codex_event_stream(list(intercepted_events), model=model),
+                        on_stream_created=_codex_stream_created, on_chunk=intercepted_events.append,
+                        chunk_adapter=lambda chunk: chunk,
+                        completed_response_predicate=lambda r: bool(hasattr(r, "output") and not hasattr(r, "__iter__")),
+                        metadata={"api_mode": "codex_responses", "call_role": call_role, "retry_count": attempt,
+                                  "api_request_id": getattr(agent, "_current_api_request_id", None)},
+                        defer_logical_completion=True,
+                    )
                 final = _consume_codex_event_stream(
                     event_stream, model=model, on_text_delta=_fenced(_on_text_delta),
                     on_reasoning_delta=_live(agent._fire_reasoning_delta), on_commentary_message=on_commentary_message,
                     on_first_delta=_live(on_first_delta) if on_first_delta is not None else None,
                     on_event=_fenced(_on_event), interrupt_check=_interrupt_or_superseded,
+                    require_terminal=getattr(agent, '_terminal_consultation_only', False),
                 )
             except transport_errors as exc:
                 if attempt >= max_stream_retries:
@@ -1392,7 +1410,8 @@ def run_codex_stream(agent, api_kwargs: dict, client: Any = None, on_first_delta
                 continue
             except RuntimeError:
                 # "No terminal response"; Relay may still hold a finalizer-assembled response.
-                if event_stream is not None and event_stream.final_response is not None:
+                if (not getattr(agent, '_terminal_consultation_only', False)
+                        and event_stream is not None and event_stream.final_response is not None):
                     return event_stream.final_response
                 raise
             except _APIConnectionError as exc:
@@ -1409,13 +1428,15 @@ def run_codex_stream(agent, api_kwargs: dict, client: Any = None, on_first_delta
                     continue
                 _log_failure(exc)
                 raise
-            if not agent._interrupt_requested:
+            if not agent._interrupt_requested and not getattr(agent, '_terminal_consultation_only', False):
                 _drain_for_finalizer(event_stream)
             if final.status in {"incomplete", "failed"}:
                 logger.warning("Codex Responses stream terminal status=%s "
                                "(incomplete_details=%s, error=%s, streamed_chars=%d). %s",
                                final.status, final.incomplete_details, final.error,
                                sum(len(p) for p in agent._codex_streamed_text_parts), agent._client_log_context())
+            if final._steer_terminal_completed and len(physical_matches) == 1:
+                agent._steer_stream_witness = (final, physical_matches[0])
             return final
         finally:
             # relay_llm.stream is ManagedLlmStream, whose close() always owns the provider stream; only

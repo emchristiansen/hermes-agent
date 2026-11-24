@@ -612,8 +612,17 @@ def steer_user_row(steer_text: str) -> dict[str, Any]:
     result). Its own row — never smeared onto the already-persisted tool row, which append-only
     persistence would leave divergent from the live request — and typed so the alternation repair
     never merges the next real prompt into it and history renderers can label it."""
-    return {"role": "user", "content": format_steer_marker(steer_text).lstrip(),
-            "display_kind": STEER_DISPLAY_KIND}
+    row = {"role": "user", "content": format_steer_marker(steer_text).lstrip(),
+           "display_kind": STEER_DISPLAY_KIND}
+    notes = getattr(steer_text, "consult_notes", None)
+    if notes:
+        row["display_metadata"] = {"consult_notes": [dict(note) for note in notes]}
+    # Keep submission identity on the live row, never infer it from repeated text.
+    # This is not a consumption receipt: the final provider request must prove it.
+    parts = getattr(steer_text, "parts", ())
+    if any(ticket is not None for ticket, _ in parts):
+        row["_steer_parts"] = tuple(parts)
+    return row
 
 
 STEER_CHANNEL_NOTE = (

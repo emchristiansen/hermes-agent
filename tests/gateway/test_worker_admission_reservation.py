@@ -68,11 +68,19 @@ async def test_reserved_process_uses_existing_authenticated_adoption_and_persist
         admitted = admit_session_input(db, epoch=epoch, principal_id='human', session_id='owned', request_id='input', payload={})
         claim_session_input(db, epoch=epoch, session_id='owned')
         scope = reserve_admission_worker(authority, admission_id=admitted['admission_id'], process=process, principal_id='human', hello=hello(process))
-        actor = SimpleNamespace(subject='human', profile_id=str(tmp_path), capabilities={'worker:adopt'})
+        if os.name == 'nt':
+            from gateway.runtime_bootstrap_windows import _process_sid
+            peer_subject = 'sid:' + _process_sid(os.getpid())
+        else:
+            peer_subject = f'uid:{os.getuid()}'
+        actor = SimpleNamespace(subject=peer_subject, profile_id=str(tmp_path), capabilities={'worker:adopt'})
         connection = SimpleNamespace(authority=authority, actor=actor)
         identity = {k: v for k, v in scope.items() if k != 'epoch'}
         with pytest.raises(Exception, match='permission_denied'):
             await worker_request(connection, None, identity | {'secret': 'wrong-secret-for-reservation'}, operation='adopt')
+        foreign = SimpleNamespace(authority=authority, actor=SimpleNamespace(subject='foreign', profile_id=str(tmp_path), capabilities={'worker:adopt'}))
+        with pytest.raises(Exception, match='permission_denied'):
+            await worker_request(foreign, None, identity, operation='adopt')
         receipt = await worker_request(connection, None, identity, operation='adopt')
         assert receipt['execution_id'] == scope['execution_id']
         params = scope | {'sequence': 1, 'operation': 'execution.finish', 'payload': {}}

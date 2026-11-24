@@ -32,6 +32,23 @@ class TurnFacadeMixin:
         prelude: Optional[Generator]=None,
     ) -> dict[str, Any]:
         """Forwarder — see ``agent.conversation_loop.run_conversation``."""
+        if getattr(self, '_terminal_consultation_only', False):
+            # The caller owns the terminal-session fence; no live-session instrumentation,
+            # task callbacks, or durable turn lease may run for this detached read-only turn.
+            from agent.auxiliary_client import scoped_runtime_main
+            from agent.conversation_loop import run_conversation
+            from agent.interrupt_scope import track_in_interrupt_scope
+            from agent.relay_runtime import managed_callback_guard
+            with scoped_runtime_main({}), track_in_interrupt_scope(self), managed_callback_guard():
+                return run_conversation(
+                    self, user_message, system_message, conversation_history, task_id or str(uuid.uuid4()),
+                    stream_callback, persist_user_message,
+                    persist_user_timestamp=persist_user_timestamp,
+                    persist_user_display_kind=persist_user_display_kind,
+                    persist_user_display_metadata=persist_user_display_metadata,
+                    persist_user_platform_id=persist_user_platform_id, moa_config=moa_config,
+                    turn_author=turn_author, title_user_message=title_user_message, prelude=prelude,
+                )
         # A review shares this session_id for cache parity: fence review startup or interrupt
         # an admitted request and await its exit before opening live-turn instrumentation.
         # Foreground priority is retained if the review does not acknowledge within the bounded deadline

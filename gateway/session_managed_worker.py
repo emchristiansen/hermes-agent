@@ -98,7 +98,15 @@ async def _fence_lost_worker(authority, row, scope):
     from gateway.session_runtime_workers import tracked_write
     from gateway.session_unattended_unknown import owner_ending
     from gateway.session_worker_reservation import lose_admission_worker
-    await tracked_write(authority, partial(lose_admission_worker, authority, row, scope, owner_ending(authority)))
+    from gateway.session_queued_controls import steer_transfers
+    live = authority.sessions[row['target_session_id']]
+    with live.event_stream.lock:
+        adopted = authority.adopted.get(row['target_session_id'])
+        if adopted is not None and adopted[0] == row['generation']:
+            adopted[1].steer_ready = False
+        transfers = steer_transfers(authority, row['target_session_id'], row['generation'])
+    await tracked_write(authority, partial(lose_admission_worker, authority, row, scope,
+                                           owner_ending(authority), transfers))
 
 
 class ManagedExecutionUnknown(RuntimeError):
@@ -242,6 +250,8 @@ class ManagedWorker:
         self._frames = deque()
         self._arrived = None
         self.stderr_drain = None
+        self.steer_fates = {}
+        self.steer_ready = False
         # Exact secrets this worker was handed; the stderr sink scrubs them besides the patterns.
         self.secrets = []
 
@@ -361,6 +371,22 @@ class ManagedWorker:
                 raise
             import logging
             logging.getLogger(__name__).debug('Managed Stop not queued (%s)', exc.reason)
+
+    def steer(self, text, *, ticket=None, delivered_by=None):
+        """Queue one identity-bearing control; settlement uses worker fates, not this enqueue."""
+        if not self.steer_ready or not isinstance(ticket, str) or not ticket:
+            return False
+        try:
+            self.control({'type': 'steer', 'ticket': ticket, 'text': text, 'delivered_by': delivered_by})
+            return True
+        except RuntimeStoreError as exc:
+            if exc.reason in {'managed_worker_lost', 'worker_control_backpressure'}:
+                return False
+            raise
+
+    def withdraw_steer(self, ticket):
+        """A missing fate is uncertain and must be eligible for delivery again."""
+        return self.steer_fates.get(ticket) is not True
 
     def respond(self, kind, prompt_id, value):
         self.control({'type': kind, 'prompt_id': prompt_id, 'value': value})
@@ -732,6 +758,16 @@ async def execute_managed(authority, ref, row, policy):
                 raise RuntimeStoreError('managed_worker_failed')
             kind = frame.get('type')
             if kind == 'ready' and set(frame) == {'type', 'pid'} and frame['pid'] == scope['pid']:
+                worker.steer_ready = True
+                from gateway.session_busy_ingress import adopted
+                adopted(authority, ref.session_id)
+                continue
+            if kind == 'steer_fates' and set(frame) == {'type', 'fates'} and isinstance(frame['fates'], dict):
+                if any(not isinstance(ticket, str) or type(consumed) is not bool
+                       for ticket, consumed in frame['fates'].items()):
+                    raise RuntimeStoreError('invalid_worker_frame')
+                worker.steer_ready = False
+                worker.steer_fates = frame['fates']
                 continue
             if kind == 'delta' and set(frame) == {'type', 'text'} and isinstance(frame['text'], str):
                 authority.publish_execution(ref.session_id, row['generation'], 'message.delta', {'text': frame['text']})

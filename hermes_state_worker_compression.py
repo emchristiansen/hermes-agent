@@ -355,14 +355,15 @@ def worker_publish(db, conn, sid, payload):
             'annotations': row_annotations(payload['messages'])}
 
 
-def worker_receipt_assignment(conn, execution_id, session_id, generation, sequence, digest):
+def worker_receipt_assignment(conn, execution_id, session_id, generation, sequence, digest, operation=None):
     """Only an identical already-committed publication can retry its old assignment."""
     from hermes_state_runtime import _worker_assignment
     receipt = conn.execute('SELECT payload_digest,result_json FROM worker_receipts WHERE execution_id=? AND sequence=?',
                            (execution_id, sequence)).fetchone()
     if receipt and receipt['payload_digest'] == digest:
         assignment = json.loads(receipt['result_json']).get('worker_assignment')
-        if assignment and assignment['parent'] == session_id:
+        if ((assignment and assignment['parent'] == session_id)
+                or operation == 'consultation.admit'):
             current = conn.execute('SELECT session_id FROM worker_executions WHERE execution_id=?', (execution_id,)).fetchone()
             return _worker_assignment(conn, execution_id, current['session_id'], generation)
     return _worker_assignment(conn, execution_id, session_id, generation)
@@ -380,13 +381,13 @@ def worker_claim_origin(db, params):
 def worker_retry_target(db, params):
     """Transport verification accepts old targets only for exact publication replay."""
     from hermes_state_keys import admission_fingerprint
-    if params.get('operation') != 'compression.publish':
+    if params.get('operation') not in ('compression.publish', 'consultation.admit'):
         return params['session_id']
     digest = admission_fingerprint(canonical_target=params['session_id'],
         payload={'operation': params['operation'], 'payload': params['payload']})
     with db._read_ctx() as conn:
         row = worker_receipt_assignment(conn, params['execution_id'], params['session_id'],
-                                        params['generation'], params['sequence'], digest)
+                                        params['generation'], params['sequence'], digest, params['operation'])
     return row['session_id']
 
 

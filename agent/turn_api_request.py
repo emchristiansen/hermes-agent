@@ -33,6 +33,20 @@ class ApiRequestBuild:
     _llm_middleware_trace: Any
 
 
+def validate_consultation_provider_request(request: dict) -> None:
+    """Refuse tool definitions and late overrides of the bound consultation request."""
+    extra = request.get('extra_body', {})
+    if (not isinstance(extra, dict)
+            or request.get('tools') or request.get('functions')
+            or request.get('tool_choice') not in (None, 'none')
+            or request.get('function_call') not in (None, 'none')
+            or extra.get('tools') or extra.get('functions')
+            or extra.get('tool_choice') not in (None, 'none')
+            or extra.get('function_call') not in (None, 'none')
+            or any(key in extra for key in ('messages', 'input', 'instructions', 'model', 'stream'))):
+        raise RuntimeError('consultation request contains provider tools or overrides protected fields')
+
+
 def _set_extra_header(api_kwargs: Any, key: str, value: str) -> None:
     """Copy-on-write header set (the dict may be shared with the transport's defaults)."""
     _xh = dict(api_kwargs.get("extra_headers") or {})
@@ -139,31 +153,39 @@ def build_api_request(
     if getattr(agent, "_is_user_initiated_turn", False) and agent._is_copilot_url():
         _set_extra_header(api_kwargs, "x-initiator", "user")
         agent._is_user_initiated_turn = False
-    try:
-        from hermes_cli.middleware import apply_llm_request_middleware
-
-        _llm_request_mw = apply_llm_request_middleware(
-            api_kwargs, task_id=effective_task_id, turn_id=turn_id, api_request_id=api_request_id,
-            session_id=agent.session_id or "", platform=agent.platform or "", model=agent.model,
-            provider=agent.provider, base_url=agent.base_url, api_mode=agent.api_mode,
-            api_call_count=api_call_count,
-        )
-        api_kwargs = _llm_request_mw.payload
-        _original_api_kwargs = _llm_request_mw.original_payload
-        _llm_middleware_trace = _llm_request_mw.trace
-    except Exception:
+    from agent.turn_api_call import prepare_steer_request
+    api_kwargs = prepare_steer_request(agent, api_kwargs)
+    consultation_only = getattr(agent, '_terminal_consultation_only', False)
+    if consultation_only:
         _original_api_kwargs = dict(api_kwargs)
         _llm_middleware_trace = []
+    else:
+        try:
+            from hermes_cli.middleware import apply_llm_request_middleware
+            _llm_request_mw = apply_llm_request_middleware(
+                api_kwargs, task_id=effective_task_id, turn_id=turn_id, api_request_id=api_request_id,
+                session_id=agent.session_id or "", platform=agent.platform or "", model=agent.model,
+                provider=agent.provider, base_url=agent.base_url, api_mode=agent.api_mode,
+                api_call_count=api_call_count,
+            )
+            api_kwargs = _llm_request_mw.payload
+            _original_api_kwargs = _llm_request_mw.original_payload
+            _llm_middleware_trace = _llm_request_mw.trace
+        except Exception:
+            _original_api_kwargs = dict(api_kwargs)
+            _llm_middleware_trace = []
+        _fire_pre_api_request_hook(
+            agent, api_kwargs, api_messages, _llm_middleware_trace, messages=messages,
+            original_user_message=original_user_message, approx_tokens=approx_tokens,
+            total_chars=total_chars, retry_count=retry_count, api_call_count=api_call_count,
+            api_request_id=api_request_id, api_start_time=api_start_time,
+            effective_task_id=effective_task_id, turn_id=turn_id,
+        )
 
-    _fire_pre_api_request_hook(
-        agent, api_kwargs, api_messages, _llm_middleware_trace, messages=messages,
-        original_user_message=original_user_message, approx_tokens=approx_tokens,
-        total_chars=total_chars, retry_count=retry_count, api_call_count=api_call_count,
-        api_request_id=api_request_id, api_start_time=api_start_time,
-        effective_task_id=effective_task_id, turn_id=turn_id,
-    )
+    if consultation_only:
+        validate_consultation_provider_request(api_kwargs)
 
-    if env_var_enabled("HERMES_DUMP_REQUESTS"):
+    if not consultation_only and env_var_enabled("HERMES_DUMP_REQUESTS"):
         agent._dump_api_request_debug(api_kwargs, reason="preflight")
 
     # Private to the in-process MoA facade; added after middleware/hooks/debug dumps so

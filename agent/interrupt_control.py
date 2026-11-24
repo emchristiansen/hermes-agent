@@ -118,6 +118,12 @@ class DeliveredText(str):
     sender: dict = {}
 
 
+class ConsultNoteText(str):
+    """A comment's text and its producer identity, kept together while queued."""
+
+    note: dict
+
+
 def _steer_senders(agent) -> dict:
     """``{ticket: sender}`` for ticketed steers another principal delivered (a Bot Chat delivery, a
     producer notice); ``sender`` is that author (``{}`` for Hermes automation). Kept until settlement."""
@@ -131,29 +137,33 @@ def _drained_text(agent, parts: list):
     def sender(ticket, part_text):
         return senders.get(ticket) if ticket is not None else getattr(part_text, "sender", None)
     segments = tuple((sender(ticket, part_text), part_text) for ticket, part_text in parts)
-    if text is None or all(who is None for who, _ in segments):
+    notes = [part_text.note for _, part_text in parts if hasattr(part_text, "note")]
+    if text is None:
+        return None
+    if not notes and all(who is None for who, _ in segments) and not any(ticket is not None for ticket, _ in parts):
         return text
     drained = DrainedSteer(text)
-    drained.segments = segments
+    drained.parts = tuple(parts)
+    if any(who is not None for who, _ in segments):
+        drained.segments = segments
+    drained.consult_notes = notes
     return drained
 
 
 def _steer_fates(agent) -> dict:
-    """``{ticket: consumed}`` for ticketed steers that left the buffer: True when a drain handed the text
-    to the turn, False when it was dropped unread. ``withdraw_steer`` reads each one once."""
+    """Ticket fates; a drain alone is not model-request consumption."""
     return vars(agent).setdefault("_steer_ticket_fates", {})
 
 
 def requeue_drained_steer(agent, steer_text: str) -> None:
-    """Put drained steer text back (nothing took it). When it is the last drain's text, its parts go back
-    with their tickets, so a transfer in it reads unconsumed again."""
+    """Requeue the exact drained parts without matching on potentially identical text."""
     with _ic_lock(agent, "_pending_steer_lock"):
-        drained, parts = vars(agent).pop("_steer_last_drain", (None, None))
-        if drained != steer_text or not parts:
+        parts = list(getattr(steer_text, "parts", ()))
+        if not parts:
             parts = [(None, steer_text)]
         for ticket, _ in parts:
             _steer_fates(agent).pop(ticket, None)
-        _set_steer_parts(agent, _steer_parts(agent) + parts)
+        _set_steer_parts(agent, parts + _steer_parts(agent))
 
 
 def _ic_codex_method(agent, name: str):
@@ -195,6 +205,17 @@ def _ic_signal_tool_workers(agent, active: bool, **kw) -> None:
 
 class InterruptControlMixin:
     """interrupt()/hard_interrupt()/clear_interrupt()/steer()/redirect() (see module docstring)."""
+
+    def has_pending_consult_note(self, *, board_db, task_id, comment_id):
+        """Report queue presence, not durable delivery, for one scoped note."""
+        with _ic_lock(self, "_pending_steer_lock"):
+            return any(
+                isinstance(getattr(text, "note", None), dict)
+                and text.note.get("board_db") == board_db
+                and text.note.get("task_id") == task_id
+                and text.note.get("id") == comment_id
+                for _, text in _steer_parts(self)
+            )
 
     def interrupt(
         self, message: Optional[str] = None, *, hard_cancel: bool = False,
@@ -352,9 +373,15 @@ class InterruptControlMixin:
         if not text or not text.strip():
             return False
         cleaned = text.strip()
+        if isinstance(text, ConsultNoteText):
+            cleaned = ConsultNoteText(cleaned)
+            cleaned.note = dict(text.note)
         if delivered_by is not None and ticket is None:
-            cleaned = DeliveredText(cleaned)
-            cleaned.sender = dict(delivered_by)
+            delivered = DeliveredText(cleaned)
+            delivered.sender = dict(delivered_by)
+            if isinstance(cleaned, ConsultNoteText):
+                delivered.note = cleaned.note
+            cleaned = delivered
         with _ic_lock(self, "_pending_steer_lock"):
             if delivered_by is not None and ticket is not None:
                 _steer_senders(self)[ticket] = dict(delivered_by)
@@ -447,8 +474,9 @@ class InterruptControlMixin:
             _set_steer_parts(self, [])
             for ticket, _ in parts:
                 if ticket is not None:
-                    _steer_fates(self)[ticket] = True
-            self._steer_last_drain = (text, parts)  # requeue_drained_steer restores its tickets
+                    # Until the request boundary proves this ticket was included,
+                    # settlement must permit retry even if the drain succeeded.
+                    _steer_fates(self)[ticket] = False
         return text
 
     def _drain_leftover_steer(self) -> Optional[str]:
@@ -466,8 +494,8 @@ class InterruptControlMixin:
 
     def withdraw_steer(self, ticket) -> bool:
         """Settle one ``steer(text, ticket=...)`` by identity (the gateway's transfer of a queued prompt):
-        True when no drain handed it to the turn, either still buffered (taken out now; every other steer
-        stays, whatever its text) or dropped unread; False once a drain consumed it, or for an unknown one."""
+        True when not proven consumed, whether buffered, drained or dropped unread;
+        False only after proven consumption or for an unknown ticket."""
         if ticket is None:
             return False
         with _ic_lock(self, "_pending_steer_lock"):

@@ -568,6 +568,8 @@ def _refresh_mcp_tools_between_turns(agent: Any) -> None:
     """Late-connecting MCP servers land in THIS turn's snapshot, before the first API
     call assembles ``tools=``. ``preserve_prefix`` keeps the tool array append-only so a
     flapping ``check_fn`` can't fork the cache."""
+    if getattr(agent, "_terminal_consultation_only", False):
+        return
     try:
         # An authorization that committed after its connection card closed: same import-cost gate,
         # the module is loaded only in a process that ran a connection operation.
@@ -806,6 +808,8 @@ def _ensure_session_row(agent: Any, pending_cli_message: Any) -> None:
     """Create the DB row now (system prompt populated => non-NULL) and BEFORE preflight
     compression: compaction/rotation INSERTs reference this row under PRAGMA
     foreign_keys=ON. Idempotent; the user-turn crash persist runs later."""
+    if getattr(agent, "_terminal_consultation_only", False):
+        return
     _persist_under_lock(
         agent, agent._ensure_db_session,
         "Turn-start session row creation failed for session=%s", pending_cli_message,
@@ -819,7 +823,7 @@ def _collect_pre_llm_call_context(
     """Run ``pre_llm_call`` plugins; their context is injected into the user message
     (never the system prompt). Oversized per-hook context is spilled to disk so a
     runaway plugin can't inflate every subsequent turn's prompt."""
-    if getattr(agent, "_persist_disabled", False):
+    if getattr(agent, "_persist_disabled", False) or getattr(agent, "_terminal_consultation_only", False):
         return ""
     try:
         from hermes_cli.lifecycle import invoke_hook as _invoke_hook
@@ -1039,6 +1043,8 @@ def _persist_turn_start(
     """Crash-resilience: persist the inbound user turn once, with final api_content,
     before the first LLM call. Same critical section as CLI close persistence; retries
     the row create if the pre-compression attempt failed transiently."""
+    if getattr(agent, "_terminal_consultation_only", False):
+        return
     def _ensure_and_persist() -> None:
         agent._ensure_db_session()
         agent._persist_session(messages, conversation_history)
@@ -1069,7 +1075,8 @@ def build_turn_context(
     from agent.turn_context_compaction import run_turn_start_compaction
 
     # Guard stdio against OSError from broken pipes (systemd/headless/daemon).
-    install_safe_stdio()
+    if not getattr(agent, "_terminal_consultation_only", False):
+        install_safe_stdio()
 
     # Reset first: a cached gateway agent must never carry the previous turn's bot author into a human turn.
     turn_author = parse_turn_author(turn_author)
@@ -1077,9 +1084,10 @@ def build_turn_context(
 
     # Recover a rotated session before binding log/turn ids or copying client history so
     # everything in this turn belongs to the canonical child.
-    recovered_history = recover_rotated_compression_session(agent)
-    if recovered_history is not None:
-        conversation_history = recovered_history
+    if not getattr(agent, "_terminal_consultation_only", False):
+        recovered_history = recover_rotated_compression_session(agent)
+        if recovered_history is not None:
+            conversation_history = recovered_history
 
     # Tag log records on this thread with the session ID for ``hermes logs``; bind the
     # skill write-origin ContextVar; restore the primary runtime after a fallback turn.
@@ -1088,13 +1096,14 @@ def build_turn_context(
     # is populated — inserts a row with system_prompt=NULL on a fresh API/gateway agent that carries
     # client-managed history, which then trips the "stored system prompt is null; rebuilding from scratch"
     # warning and a needless first-turn prefix cache miss. (Issue #45499.)
-    set_session_context(agent.session_id)
-    set_current_write_origin(getattr(agent, "_memory_write_origin", "assistant_tool"))
-    from tools.skill_provenance import set_review_attended
-    set_review_attended(getattr(agent, "_review_attended", False))
-    agent._restore_primary_runtime()
-    _publish_runtime_main(agent)
-    _refresh_mcp_tools_between_turns(agent)
+    if not getattr(agent, "_terminal_consultation_only", False):
+        set_session_context(agent.session_id)
+        set_current_write_origin(getattr(agent, "_memory_write_origin", "assistant_tool"))
+        from tools.skill_provenance import set_review_attended
+        set_review_attended(getattr(agent, "_review_attended", False))
+        agent._restore_primary_runtime()
+        _publish_runtime_main(agent)
+        _refresh_mcp_tools_between_turns(agent)
 
     if isinstance(user_message, str):
         user_message = sanitize_surrogates(user_message)
@@ -1130,7 +1139,8 @@ def build_turn_context(
         agent, user_message, persist_user_message, persist_user_timestamp,
         persist_user_platform_id, persist_user_display_kind, persist_user_display_metadata,
     )
-    _hydrate_from_history(agent, conversation_history)
+    if not getattr(agent, "_terminal_consultation_only", False):
+        _hydrate_from_history(agent, conversation_history)
     # Every estimator this turn prices images at the cost learned from this model's real usage.
     bind_image_token_cost(agent)
     # Append the user message now that close persistence is safe.
@@ -1147,8 +1157,10 @@ def build_turn_context(
 
     # Preserve the original user message (no nudge injection).
     original_user_message = persist_user_message if persist_user_message is not None else user_message
-    should_review_memory = _tick_memory_nudge(agent)
-    _emit_reaction(agent, original_user_message, persist_user_display_kind)
+    should_review_memory = False
+    if not getattr(agent, "_terminal_consultation_only", False):
+        should_review_memory = _tick_memory_nudge(agent)
+        _emit_reaction(agent, original_user_message, persist_user_display_kind)
 
     if not agent.quiet_mode:
         agent._safe_print(
@@ -1156,19 +1168,24 @@ def build_turn_context(
             f"{'...' if len(_preview_text) > 60 else ''}'"
         )
 
-    # System prompt is cached per session for prefix caching.
-    if agent._cached_system_prompt is None:
+    # A consultation must use exactly the retained prompt, without rebuilding a new one.
+    if getattr(agent, '_terminal_consultation_only', False):
+        if not isinstance(system_message, str) or not system_message:
+            raise ValueError('consultation requires the retained system prompt')
+        agent._cached_system_prompt = system_message
+    elif agent._cached_system_prompt is None:
         restore_or_build_system_prompt(agent, system_message, conversation_history)
     active_system_prompt = agent._cached_system_prompt
 
     # Bot Mode DM tool — injected ONLY into a bot's canonical "Bot Chat" session (same
     # gate as the protocol section); gate is session-stable, so cache-safe.
-    try:
-        from tools.bot_mode_dm import ensure_message_agent_tool
+    if not getattr(agent, "_terminal_consultation_only", False):
+        try:
+            from tools.bot_mode_dm import ensure_message_agent_tool
 
-        ensure_message_agent_tool(agent)
-    except Exception:
-        logger.debug("message_agent injection skipped", exc_info=True)
+            ensure_message_agent_tool(agent)
+        except Exception:
+            logger.debug("message_agent injection skipped", exc_info=True)
 
     _ensure_session_row(agent, pending_cli_message)
 
@@ -1201,10 +1218,11 @@ def build_turn_context(
     )
     # Every turn, not only on a prompt restore: a long-lived agent (CLI, TUI, Desktop) keeps its
     # prompt in memory for the whole conversation and would never re-check its skills index.
-    stage_skills_index_note(agent, active_system_prompt, messages)
-    plugin_user_context = _merge_gateway_notes(
-        agent, messages, current_turn_user_idx, plugin_user_context
-    )
+    if not getattr(agent, "_terminal_consultation_only", False):
+        stage_skills_index_note(agent, active_system_prompt, messages)
+        plugin_user_context = _merge_gateway_notes(
+            agent, messages, current_turn_user_idx, plugin_user_context
+        )
 
     _bind_interrupt_scope(agent, ra)
     ext_prefetch_cache = _memory_turn_start_and_prefetch(agent, original_user_message, turn_author)
@@ -1293,6 +1311,8 @@ def build_api_messages(
     canonical_messages = canonicalize_replay_history(messages[:split], now=turn_now) + messages[split:]
 
     api_messages = []
+    # Per-request ephemeral correlation; never persist tokens or send them to a provider.
+    agent._steer_wire_claims = {}
     for idx, msg in enumerate(canonical_messages):
         # Structural clone, NOT msg.copy(): in-place transforms below must not reach
         # persisted history via nested containers; see _clone_message_for_send.
@@ -1303,6 +1323,8 @@ def build_api_messages(
         # and only chat-completions strips underscore keys. The token estimator drops
         # the same set, so it never prices bytes the provider never receives.
         _api_content = api_msg.pop("api_content", None)
+        # Retain correlation only until request context selection finishes.
+        # It is removed before provider sanitization and never persisted on this copy.
         for key in PERSISTENCE_ONLY_MESSAGE_FIELDS:
             api_msg.pop(key, None)
 

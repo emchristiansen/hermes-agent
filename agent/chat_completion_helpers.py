@@ -3059,7 +3059,10 @@ class _StreamingCall(StreamingWaitMonitor):
 
         llamacpp = _streams_llamacpp(self.agent)
 
+        physical_matches = []
         def _open_stream(next_api_kwargs: dict[str, Any]):
+            prepared = getattr(self.agent, '_steer_prepared_request', None)
+            physical_matches.append(prepared[1] if prepared is not None and next_api_kwargs == prepared[0] else ())
             timeout = _httpx.Timeout(connect=conn_cap, read=read_timeout, write=base_timeout, pool=conn_cap)
             if llamacpp:
                 next_api_kwargs = with_prompt_progress(next_api_kwargs)
@@ -3219,6 +3222,8 @@ class _StreamingCall(StreamingWaitMonitor):
         if runaway:
             # Cut, not finished: the length path ends the turn on this mark instead of continuing.
             response._runaway_repetition = True
+        if finish_reason in ('stop', 'tool_calls') and not runaway and len(physical_matches) == 1:
+            self.agent._steer_stream_witness = (response, physical_matches[0])
         return response
 
     def _log_runaway_cut(self, channel: str) -> None:

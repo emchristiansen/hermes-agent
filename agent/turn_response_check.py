@@ -130,6 +130,8 @@ def check_api_response(
 
     response_invalid, error_details = validate_response_shape(agent, response)
     if response_invalid:
+        if getattr(agent, '_terminal_consultation_only', False):
+            raise RuntimeError('consultation provider response is invalid; inference outcome is uncertain')
         _iv = retry_invalid_response(
             agent, response=response, error_details=error_details, _retry=_retry,
             thinking_spinner=thinking_spinner, messages=messages, api_messages=api_messages,
@@ -147,10 +149,17 @@ def check_api_response(
         if _iv.action != "fallthrough":
             return _verdict(_iv.action, _iv.result)
 
+    if getattr(agent, '_terminal_consultation_only', False) and agent.api_mode == 'codex_responses':
+        status = getattr(response, 'status', None)
+        if status != 'completed':
+            raise RuntimeError('consultation provider response did not complete; inference outcome is uncertain')
     agent._turn_received_provider_response = True
     finish_reason = _derive_finish_reason(agent, response, messages)
-    from hermes_cli.observability.shared_metrics_harness import record_reply_finish
-    record_reply_finish(agent, response, finish_reason)
+    if getattr(agent, '_terminal_consultation_only', False) and finish_reason in {'content_filter', 'length', 'incomplete'}:
+        raise RuntimeError('consultation provider response did not complete; inference outcome is uncertain')
+    if not getattr(agent, '_terminal_consultation_only', False):
+        from hermes_cli.observability.shared_metrics_harness import record_reply_finish
+        record_reply_finish(agent, response, finish_reason)
 
     # HTTP-200 refusals are deterministic: one fallback try, else return the refusal.
     if finish_reason == "content_filter":
@@ -190,21 +199,26 @@ def check_api_response(
         if _tv.action in ("return", "break", "continue"):
             return _verdict(_tv.action, _tv.result)
 
+    if finish_reason not in {"content_filter", "length", "incomplete"}:
+        from agent.turn_api_call import settle_validated_steers
+        settle_validated_steers(agent, response)
+
     # Fold provider usage into compressor / anchors / session counters / state.db
     # (agent/turn_usage.py). A rearmed budget also clears the preflight-block latch.
-    _usage_outcome = record_response_usage(
-        agent, response, messages=messages, api_call_count=api_call_count,
-        api_duration=api_duration, compression_attempts=compression_attempts,
-        max_compression_attempts=max_compression_attempts,
-    )
-    compression_attempts = _usage_outcome.compression_attempts
-    if _usage_outcome.rearmed:
-        _preflight_compression_blocked = False
-        _last_preflight_pressure = None
+    if not getattr(agent, '_terminal_consultation_only', False):
+        _usage_outcome = record_response_usage(
+            agent, response, messages=messages, api_call_count=api_call_count,
+            api_duration=api_duration, compression_attempts=compression_attempts,
+            max_compression_attempts=max_compression_attempts,
+        )
+        compression_attempts = _usage_outcome.compression_attempts
+        if _usage_outcome.rearmed:
+            _preflight_compression_blocked = False
+            _last_preflight_pressure = None
 
     _retry.has_retried_429 = False
     # Clearing Nous rate-limit state proves the limit reset so other sessions may resume.
-    if agent.provider == "nous":
+    if agent.provider == "nous" and not getattr(agent, '_terminal_consultation_only', False):
         try:
             from agent.nous_rate_guard import clear_nous_rate_limit
             from hermes_cli.anon_auth import is_anonymous_agent

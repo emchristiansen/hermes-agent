@@ -5,6 +5,7 @@ clone lookup) and sync markers after commit."""
 from __future__ import annotations
 
 import hashlib
+import json
 import sqlite3
 from typing import Any, Callable, Dict, List, Mapping
 
@@ -153,6 +154,16 @@ def resolve_and_repair_transcript_batch(
             # IMMEDIATE, so the row cannot change between compare and UPDATE. Mismatch: another writer changed
             # the payload after our flush; adopt its durable version.
             adopt = transcript_row_snapshot(target_row) != expected
+            if adopt:
+                live_metadata = msg.get("display_metadata")
+                live_notes = live_metadata.get("consult_notes") if isinstance(live_metadata, dict) else None
+                if live_notes:
+                    durable_metadata = decode_row_fn(target_row).get("display_metadata") or {}
+                    durable_notes = durable_metadata.get("consult_notes", [])
+                    if not isinstance(live_notes, list) or not isinstance(durable_notes, list) or any(
+                        note not in durable_notes for note in live_notes
+                    ):
+                        raise ValueError("Cannot adopt row before consultation notes are durable")
             if not adopt:
                 serialized = serialize_message_fn(msg, float(target_row["timestamp"]))
                 if serialized["token_count"] is None:
@@ -162,6 +173,24 @@ def resolve_and_repair_transcript_batch(
                 if any(target_row[column] != serialized[column] for column in _OWNED_COLUMNS):
                     _rewrite_row(conn, session_id, target_row, serialized)
                     wrote = True
+                live_metadata = msg.get("display_metadata")
+                if isinstance(live_metadata, dict) and "consult_notes" in live_metadata:
+                    durable_metadata = decode_row_fn(target_row).get("display_metadata") or {}
+                    live_notes = live_metadata["consult_notes"]
+                    durable_notes = durable_metadata.get("consult_notes", [])
+                    if not isinstance(live_notes, list) or not isinstance(durable_notes, list):
+                        raise ValueError("Cannot merge incompatible consultation note metadata")
+                    if live_notes[:len(durable_notes)] == durable_notes:
+                        notes = live_notes
+                    elif durable_notes[:len(live_notes)] == live_notes:
+                        notes = durable_notes
+                    else:
+                        raise ValueError("Conflicting consultation note metadata")
+                    if notes != durable_notes:
+                        durable_metadata = {**durable_metadata, "consult_notes": notes}
+                        conn.execute("UPDATE messages SET display_metadata = ? WHERE id = ? AND session_id = ?",
+                                     (json.dumps(durable_metadata), target_id, session_id))
+                        wrote = True
                 missing = {c: target_row[c] for c in _LIVE_MISSING_METADATA if msg.get(c) is None}
                 if any(value is not None for value in missing.values()):
                     decoded = decode_row_fn(target_row)

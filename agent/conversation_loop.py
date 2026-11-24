@@ -1368,6 +1368,8 @@ def _apply_context_engine_selection(
 ) -> list[dict[str, Any]]:
     """Run the optional per-turn ``ContextEngine.select_context()`` hook, fail-open: any
     exception or invalid return yields ``api_messages`` unchanged; history is never mutated."""
+    if getattr(agent, "_terminal_consultation_only", False):
+        return api_messages
     engine = getattr(agent, "context_compressor", None)
     if not _engine_overrides_hook(engine, "select_context"):
         return api_messages
@@ -1417,6 +1419,8 @@ def _notify_context_engine_turn_complete(
 ) -> None:
     """Notify the active context engine that a user turn has finished (fail-open; the engine
     gets a copy so it cannot mutate the persisted transcript)."""
+    if getattr(agent, "_terminal_consultation_only", False):
+        return
     engine = getattr(agent, "context_compressor", None)
     if not _engine_overrides_hook(engine, "on_turn_complete"):
         return
@@ -1603,9 +1607,13 @@ def _run_api_retry_loop(agent, s: _LoopState) -> Optional[dict[str, Any]]:
             if _rc.action == "break":
                 return None
         except InterruptedError:
+            if getattr(agent, "_terminal_consultation_only", False):
+                raise
             if _run_phase(handle_api_interrupt, agent, s).action == "break":
                 return None
         except Exception as api_error:
+            if getattr(agent, "_terminal_consultation_only", False):
+                raise
             _ae = _run_phase(handle_api_error, agent, s, api_error=api_error)
             if _ae.action == "return":
                 return _ae.result
@@ -1617,6 +1625,8 @@ def _run_api_retry_loop(agent, s: _LoopState) -> Optional[dict[str, Any]]:
 def _codex_app_server_turn(agent: Any, s: Any) -> Optional[dict[str, Any]]:
     """The codex app-server's result for this turn, or None when its failure activated a fallback and the
     generic loop retries the same user turn."""
+    if getattr(agent, "_terminal_consultation_only", False):
+        raise RuntimeError("Codex app-server execution is disabled during terminal consultation")
     codex_result = agent._run_codex_app_server_turn(
         user_message=s.user_message, original_user_message=s.original_user_message,
         messages=s.messages, effective_task_id=s.effective_task_id,
@@ -1779,6 +1789,8 @@ def _run_conversation_turn(
             if _v.action == "continue":
                 continue
         except Exception as e:
+            if getattr(agent, '_terminal_consultation_only', False):
+                raise
             if _run_phase(handle_outer_loop_error, agent, s, e=e).action == "break":
                 break
 

@@ -46,6 +46,8 @@ class ApiCallVerdict:
 def _should_stream(agent: Any) -> bool:
     """Prefer streaming for liveness even without display consumers. Process providers
     must opt in; ACP transports and explicit session/provider disables stay non-streaming."""
+    if getattr(agent, "_terminal_consultation_only", False):
+        return False
     if getattr(agent, "_disable_streaming", False):
         return False
     _base = str(agent.base_url or "").lower()
@@ -69,6 +71,78 @@ def _should_stream(agent: Any) -> bool:
     return True
 
 
+def prepare_steer_request(agent: Any, request: Any) -> Any:
+    """Strip request-local tags before middleware and remember the exact clean request.
+
+    If any tagged text is changed or duplicated it remains retryable.
+    The physical request must still equal this clean snapshot before settlement.
+    """
+    from copy import deepcopy
+
+    claims = getattr(agent, "_steer_wire_claims", {})
+    agent._steer_prepared_request = None
+    if not claims:
+        return request
+    clean = deepcopy(request)
+    sent = clean.get("messages") if isinstance(clean, dict) else None
+    if not isinstance(sent, list) and isinstance(clean, dict):
+        sent = clean.get("input")
+    if not isinstance(sent, list):
+        raise RuntimeError("Cannot safely remove steer correlation tags from provider request")
+    # Responses uses input_text parts; chat-completions generally uses strings.
+    slots = []
+    for row in sent:
+        if not isinstance(row, dict):
+            continue
+        if isinstance(row.get("content"), str):
+            slots.append((row, "content", row.get("role") == "user"))
+        elif isinstance(row.get("content"), list):
+            for part in row["content"]:
+                if isinstance(part, dict) and isinstance(part.get("text"), str):
+                    slots.append((part, "text", row.get("role") == "user" and
+                                  part.get("type") in {"input_text", "text"}))
+    matched = []
+    for token, (content, parts) in claims.items():
+        locations = [(owner, key) for owner, key, user in slots if user and token in owner[key]]
+        if len(locations) == 1 and locations[0][0][locations[0][1]].count(token) == 1:
+            owner, key = locations[0]
+            if content + token in owner[key]:
+                matched.extend(ticket for ticket, _ in parts if ticket is not None)
+        for owner, key, _ in slots:
+            owner[key] = owner[key].replace(token, "")
+        if token in str(clean):
+            raise RuntimeError("Cannot safely remove steer correlation tag from provider request")
+    extra = clean.get("extra_body") if isinstance(clean, dict) else None
+    if isinstance(extra, dict) and any(key in extra for key in ("messages", "input")):
+        # The SDK merges extra_body after conversion and may replace the payload.
+        matched = []
+    agent._steer_prepared_request = (deepcopy(clean), tuple(matched))
+    return clean
+
+
+def _claim_physical_chat_request(agent: Any, request: Any, callback: Any) -> Any:
+    """Settle only after the physical callback succeeds with the identical clean request."""
+    prepared = getattr(agent, "_steer_prepared_request", None)
+    matched = prepared[1] if prepared is not None and request == prepared[0] else ()
+    result = callback(request)
+    agent._steer_physical_result = (result, matched)
+    return result
+
+
+def settle_validated_steers(agent: Any, response: Any) -> None:
+    """Settle only the exact physical result accepted by response validation."""
+    from agent.interrupt_control import _ic_lock, _steer_fates
+
+    physical = getattr(agent, "_steer_physical_result", None)
+    agent._steer_physical_result = None
+    if physical is None or physical[0] is not response:
+        return
+    with _ic_lock(agent, "_pending_steer_lock"):
+        for ticket in physical[1]:
+            if _steer_fates(agent).get(ticket) is False:
+                _steer_fates(agent)[ticket] = True
+
+
 def perform_api_call(
     agent: Any, *, api_kwargs: Any, _original_api_kwargs: Any, _llm_middleware_trace: Any,
     _moa_prepared_request: Any, _retry: Any, thinking_spinner: Any, retry_count: Any,
@@ -77,6 +151,7 @@ def perform_api_call(
 ) -> ApiCallVerdict:
     """Issue the request (see ``_should_stream`` for the streaming decision)."""
     response = None
+    agent._steer_physical_result = None
 
     def _verdict(action: str) -> ApiCallVerdict:
         return ApiCallVerdict(
@@ -97,14 +172,31 @@ def perform_api_call(
                 sanitize_harmony_tokens=agent._is_codex_backend(),
             )
         if _use_streaming:
-            return agent._interruptible_streaming_api_call(
-                next_api_kwargs, on_first_delta=_stop_spinner
-            )
+            agent._steer_stream_witness = None
+            result = agent._interruptible_streaming_api_call(next_api_kwargs, on_first_delta=_stop_spinner)
+            witness = getattr(agent, '_steer_stream_witness', None)
+            if witness is not None and witness[0] is result:
+                agent._steer_physical_result = witness
+            return result
+        if getattr(agent, '_terminal_consultation_only', False):
+            return _claim_physical_chat_request(agent, next_api_kwargs, agent._interruptible_api_call)
         from agent import relay_llm
+
+        def physical_call(request):
+            if agent.api_mode != "codex_responses":
+                return _claim_physical_chat_request(agent, request, agent._interruptible_api_call)
+            # Codex's non-streaming facade still streams through an inner Relay.
+            # Only that physical boundary can witness the delivered request and terminal.
+            agent._steer_stream_witness = None
+            result = agent._interruptible_api_call(request)
+            witness = getattr(agent, "_steer_stream_witness", None)
+            if witness is not None and witness[0] is result:
+                agent._steer_physical_result = witness
+            return result
 
         return relay_llm.execute(
             next_api_kwargs,
-            agent._interruptible_api_call,
+            physical_call,
             session_id=str(agent.session_id or ""),
             name=str(agent.provider or "provider"),
             model_name=str(agent.model or ""),
@@ -134,13 +226,16 @@ def perform_api_call(
         if _model_request_active is not None:
             _model_request_active.set()
     try:
-        response = run_llm_execution_middleware(
-            api_kwargs, _perform_api_call, original_request=_original_api_kwargs,
-            task_id=effective_task_id, turn_id=turn_id, api_request_id=api_request_id,
-            session_id=agent.session_id or "", platform=agent.platform or "", model=agent.model,
-            provider=agent.provider, base_url=agent.base_url, api_mode=agent.api_mode,
-            api_call_count=api_call_count, middleware_trace=list(_llm_middleware_trace),
-        )
+        if getattr(agent, '_terminal_consultation_only', False):
+            response = _perform_api_call(api_kwargs)
+        else:
+            response = run_llm_execution_middleware(
+                api_kwargs, _perform_api_call, original_request=_original_api_kwargs,
+                task_id=effective_task_id, turn_id=turn_id, api_request_id=api_request_id,
+                session_id=agent.session_id or "", platform=agent.platform or "", model=agent.model,
+                provider=agent.provider, base_url=agent.base_url, api_mode=agent.api_mode,
+                api_call_count=api_call_count, middleware_trace=list(_llm_middleware_trace),
+            )
     finally:
         with _bracket:
             if _model_request_active is not None:

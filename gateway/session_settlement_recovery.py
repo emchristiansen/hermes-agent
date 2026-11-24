@@ -21,7 +21,8 @@ def _mark_unknown(authority, row):
         if current['status'] != 'started':
             raise RuntimeStoreError('stale_generation')
         conn.execute("UPDATE session_admissions SET status='unknown' WHERE admission_id=?", (row['admission_id'],))
-        # A steer it carried is never replayed: interrupted if delivered, else queued again.
+        # A missing or lost managed-worker fate is unknown, not proof of consumption.
+        # Keep it retryable; an observed consumed fate may be settled by the existing rules.
         settle_steer_transfers(conn, epoch=authority.epoch, generation=row['generation'],
                                transfers=transfers, outcome='unknown')
         conn.execute('UPDATE sessions SET runtime_revision=runtime_revision+1 WHERE id=?', (row['target_session_id'],))

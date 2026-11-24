@@ -55,7 +55,8 @@ def persist_work_count(authority, _task=None):
 
 
 def mutation_tasks(authority):
-    tasks = {*getattr(authority, '_mutation_tasks', ()), *getattr(authority, '_bot_mailbox_operations', ())}
+    tasks = {*getattr(authority, '_mutation_tasks', ()), *getattr(authority, '_bot_mailbox_operations', ()),
+             *(entry['task'] for entry in getattr(authority, '_consultation_deliveries', {}).values())}
     return [task for task in tasks if not task.done()]
 
 
@@ -157,6 +158,8 @@ def stop_authority_work(authority):
             request_hard_interrupt(holder[0], 'Profile runtime is stopping')
     for cancel in getattr(authority, '_cron_cancellations', {}).values():
         cancel.set()
+    for delivery in getattr(authority, '_consultation_deliveries', {}).values():
+        delivery['wake'].set()
 
 
 async def join_authority_work(authority, timeout):
@@ -164,7 +167,8 @@ async def join_authority_work(authority, timeout):
     while True:
         stop_authority_work(authority)
         if (not list(physical_workers(authority)) and not list(executing_sessions(authority))
-                and not mutation_tasks(authority) and not side_agents(authority)):
+                and not mutation_tasks(authority) and not side_agents(authority)
+                and not getattr(authority, '_consultation_scans', {})):
             return
         if asyncio.get_running_loop().time() >= deadline:
             raise TimeoutError('Profile workers did not stop; ownership retained')
