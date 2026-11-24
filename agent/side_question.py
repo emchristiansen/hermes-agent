@@ -9,7 +9,40 @@ the agent): a rendered transcript through :func:`agent.oneshot.run_oneshot`.
 """
 
 import logging
+from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional
+
+
+@dataclass(frozen=True)
+class TerminalConsultationSnapshot:
+    session_id: str
+    model: str
+    system_prompt: str
+    history: list[dict[str, Any]]
+    revision: tuple
+
+
+def load_terminal_consultation_snapshot(db: Any, session_id: str) -> TerminalConsultationSnapshot:
+    """Read a stable terminal model context without starting or changing the session.
+
+    The revision fence covers transcript rewrites as well as appends.
+    Metadata is checked separately because model and prompt updates do not change it.
+    """
+    def context():
+        session = db.get_session(session_id)
+        if not session or not session.get('ended_at'):
+            raise ValueError('consultation requires an existing terminal session')
+        model, prompt = session.get('model'), session.get('system_prompt')
+        if not model or not prompt:
+            raise ValueError('terminal session is missing its model or system prompt')
+        return model, prompt, session.get('ended_at'), session.get('end_reason')
+
+    before = context()
+    revision = db.conversation_revision(session_id, include_ancestors=True)
+    history = db.get_messages_as_conversation(session_id, include_ancestors=True, repair_alternation=True)
+    if db.conversation_revision(session_id, include_ancestors=True) != revision or context() != before:
+        raise RuntimeError('terminal session changed while reading consultation context')
+    return TerminalConsultationSnapshot(session_id, before[0], before[1], history, revision)
 
 from agent.background_review import _msg_text
 
