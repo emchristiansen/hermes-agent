@@ -54,7 +54,7 @@ _READY_TIMEOUT_S = 30.0
 
 
 class PauseRefused(RuntimeError):
-    """The pause could not be completed; consult its retained recovery record."""
+    """The pause could not be completed; a post-request refusal may leave recovery debt."""
 
 
 def _empty_token() -> dict:
@@ -450,6 +450,7 @@ def _stop_gateways_preserving(token: dict, entries: list[dict]):
     keep it until the protected work is finished, then close it.
     """
     from gateway.control_socket import pause_gateway_preserving_active
+    from gateway.status import get_process_start_time
     from hermes_cli import update_pause_record as pause_record
 
     if len(entries) != 1 or entries[0].get("kind"):
@@ -465,7 +466,8 @@ def _stop_gateways_preserving(token: dict, entries: list[dict]):
             or pid not in (token.get("identities") or {})):
         raise PauseRefused("gateway recovery record is incomplete")
     recovery_identity = pause_record.identity(entry["pid"]).get("ct")
-    if recovery_identity is None or token["identities"][pid] != recovery_identity:
+    if (recovery_identity is None or token["identities"][pid] != recovery_identity
+            or get_process_start_time(entry["pid"]) != entry["ct"]):
         raise PauseRefused("gateway recovery identity is unknown or changed")
     pending = copy.deepcopy(token)
     pending["stop_sent"] = sorted({*map(str, pending.get("stop_sent") or []), pid})
@@ -683,6 +685,7 @@ def _pause(token: dict) -> str | None:
 
 def resume_paused_set(token: dict) -> None:
     """Start every paused runtime again; each leaves *token* only on its own verified start."""
+    from hermes_cli.update_pause_record import identity_is_live
     failures: list[str] = []
     restarted: list[str] = []
     kept_units = []
@@ -707,7 +710,10 @@ def resume_paused_set(token: dict) -> None:
         if not entry.get("argv"):
             continue
         try:
-            if _alive(entry["pid"], entry.get("ct")):
+            pid = str(entry["pid"])
+            identities = token.get("identities") or {}
+            if (_alive(entry["pid"], entry.get("ct"))
+                    or (pid in identities and identity_is_live({"pid": entry["pid"], "ct": identities[pid]}))):
                 raise RuntimeError(f"gateway PID {entry['pid']} is still running; restart remains owed")
             new_pid = _relaunch_bare(entry)
             _RESTARTED["pids"].add(new_pid)

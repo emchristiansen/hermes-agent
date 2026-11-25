@@ -5,6 +5,12 @@ from pathlib import Path
 import pytest
 
 
+@pytest.fixture(autouse=True)
+def _native_start(monkeypatch):
+    from gateway import status
+    monkeypatch.setattr(status, "get_process_start_time", lambda pid: 1)
+
+
 def test_bound_request_cannot_fall_back_to_older_unbound_verb(monkeypatch, tmp_path):
     from gateway import control_socket
 
@@ -46,6 +52,23 @@ def test_mismatched_recovery_identity_cannot_be_asked_to_stop(monkeypatch, tmp_p
     monkeypatch.setattr(record, "write", lambda *args, **kwargs: pytest.fail("mismatched record persisted"))
     monkeypatch.setattr(control_socket, "pause_gateway_preserving_active",
                         lambda *args, **kwargs: pytest.fail("wrong identity stopped"))
+    with pytest.raises(pause.PauseRefused, match="identity"):
+        pause._stop_gateways_preserving(token, [entry])
+
+
+def test_stale_native_identity_refuses_before_checkpoint(monkeypatch, tmp_path):
+    from gateway import control_socket, status
+    from hermes_cli import update_cmd_posix_pause as pause
+    from hermes_cli import update_pause_record as record
+
+    entry = {"pid": 123, "ct": 1, "home": str(tmp_path), "argv": ["gateway"]}
+    token = {"pause_id": "test", "resume_needed": True, "stop_requested": ["123"],
+             "unmapped": [entry], "identities": {"123": "ct:current"}}
+    monkeypatch.setattr(record, "identity", lambda *args: {"pid": 123, "ct": "ct:current"})
+    monkeypatch.setattr(status, "get_process_start_time", lambda pid: 2)
+    monkeypatch.setattr(record, "write", lambda *args, **kwargs: pytest.fail("stale identity checkpointed"))
+    monkeypatch.setattr(control_socket, "pause_gateway_preserving_active",
+                        lambda *args, **kwargs: pytest.fail("stale identity requested"))
     with pytest.raises(pause.PauseRefused, match="identity"):
         pause._stop_gateways_preserving(token, [entry])
 
@@ -131,6 +154,21 @@ def test_resume_does_not_replay_a_live_original(monkeypatch, tmp_path):
     assert launched == []
     assert token["unmapped"] == [entry]
     assert token["resume_needed"] is True
+
+
+def test_resume_holds_live_canonical_identity_even_when_native_is_stale(monkeypatch, tmp_path):
+    from hermes_cli import update_cmd_posix_pause as pause
+    from hermes_cli import update_pause_record as record
+
+    entry = {"pid": 123, "ct": 1, "home": str(tmp_path), "argv": ["gateway"]}
+    token = {"platform": "posix", "resume_needed": True, "unmapped": [entry],
+             "posix_units": [], "identities": {"123": "ct:current"}}
+    monkeypatch.setattr(pause, "_alive", lambda pid, ct: False)
+    monkeypatch.setattr(record, "identity_is_live", lambda ident: ident == {"pid": 123, "ct": "ct:current"})
+    monkeypatch.setattr(pause, "_relaunch_bare", lambda entry: pytest.fail("live canonical owner replayed"))
+    with pytest.raises(RuntimeError, match="still running"):
+        pause.resume_paused_set(token)
+    assert token["unmapped"] == [entry] and token["resume_needed"] is True
 
 
 def test_replacement_winning_home_lock_makes_preserving_pause_refuse(monkeypatch, tmp_path):
