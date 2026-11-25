@@ -67,11 +67,12 @@ def _record(run_id, status_json, owner_pid, owner_started, updated_at, admitted=
 class _PendingStatus:
     """One run's newest unwritten status snapshot and everyone waiting for it to be durable."""
 
-    __slots__ = ("encoded", "waiters")
+    __slots__ = ("encoded", "retry_on_failure", "waiters")
 
-    def __init__(self, encoded: str, waiters: list):
+    def __init__(self, encoded: str, waiters: list, retry_on_failure: bool = False):
         self.encoded = encoded
         self.waiters = waiters
+        self.retry_on_failure = retry_on_failure
 
 
 def _outcome(row, fingerprint):
@@ -208,17 +209,22 @@ class RunIdempotencyStore:
 
     # -- write-behind status --------------------------------------------------------------
 
-    def enqueue_status(self, run_id: str, status: dict[str, Any]) -> None:
+    def enqueue_status(self, run_id: str, status: dict[str, Any], *, retry_on_failure: bool = False) -> None:
         """Persist *status* as the run's newest durable status without waiting for the commit.
 
         The snapshot is encoded now, on the caller's thread, so later in-memory mutation cannot
         leak into it. Raises (``RuntimeError`` once closed, an encoding error) like a synchronous
-        write would; a failed commit is logged on the worker thread. ``durable_after`` waits."""
+        write would; a failed commit is logged on the worker thread. ``durable_after`` waits.
+        With ``retry_on_failure``, a failed snapshot remains owed until a later store operation
+        retries it; a newer snapshot supersedes it without losing that obligation."""
         encoded = _encode_status(status)
         with self._pending_lock:
             previous = self._pending_status.get(run_id)
+            writing = self._writing_status.get(run_id)
             entry = self._pending_status[run_id] = _PendingStatus(
-                encoded, previous.waiters if previous is not None else [])
+                encoded, previous.waiters if previous is not None else [],
+                retry_on_failure or bool(previous and previous.retry_on_failure)
+                or bool(writing and writing.retry_on_failure))
         try:
             self.submit(self._flush_status, run_id)
         except BaseException:
@@ -237,12 +243,29 @@ class RunIdempotencyStore:
         the successful commit first, then the publication. Callbacks run on the store's worker
         under an internal lock: they must only hand work to another thread (``call_soon_threadsafe``)."""
         with self._pending_lock:
-            entry = self._pending_status.get(run_id) or self._writing_status.get(run_id)
+            pending = self._pending_status.get(run_id)
+            entry = pending or self._writing_status.get(run_id)
             if entry is None:
                 return None
             waiter: concurrent.futures.Future = concurrent.futures.Future()
             entry.waiters.append(waiter)
-            return waiter
+            retry = pending is entry and entry.retry_on_failure
+        if retry:
+            try:
+                self.submit(self._flush_status, run_id)
+            except RuntimeError as exc:
+                with self._pending_lock:
+                    if waiter in entry.waiters:
+                        entry.waiters.remove(waiter)
+                        waiter.set_exception(exc)
+        return waiter
+
+    def outstanding_recovery_count(self) -> int:
+        """Count outstanding admission confirmations and retryable status snapshots."""
+        with self._pending_lock:
+            return (len(self._owed_confirmations)
+                    + len({run_id for entries in (self._pending_status, self._writing_status)
+                           for run_id, entry in entries.items() if entry.retry_on_failure}))
 
     def enqueue_confirmation(self, scope: str, key: str, run_id: str) -> None:
         """Owe the confirmation of *run_id*'s admitted reservation (write-behind, like
@@ -325,6 +348,12 @@ class RunIdempotencyStore:
                     else:
                         waiter.set_exception(failure)
                 entry.waiters = []
+                if failure is not None and entry.retry_on_failure:
+                    newer = self._pending_status.get(pending_run_id)
+                    if newer is None:
+                        self._pending_status[pending_run_id] = entry
+                    else:
+                        newer.retry_on_failure = True
 
     def reserve(self, scope: str, key: str, fingerprint: str, run_id: str, status: dict[str, Any], *,
                 owner_pid: int = 0, owner_started: int = 0, retention_until: float = 0,
@@ -438,7 +467,8 @@ class RunIdempotencyStore:
             with self._pending_lock:
                 previous = self._pending_status.get(run_id)
                 self._pending_status[run_id] = _PendingStatus(
-                    encoded, [*(previous.waiters if previous is not None else ()), waiter])
+                    encoded, [*(previous.waiters if previous is not None else ()), waiter],
+                    bool(previous and previous.retry_on_failure))
             self._flush_pending_locked()
         waiter.result()
 

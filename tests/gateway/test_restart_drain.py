@@ -1,5 +1,6 @@
 import asyncio
 import subprocess
+import threading
 import time
 from datetime import datetime
 from unittest.mock import AsyncMock, MagicMock
@@ -14,6 +15,29 @@ from gateway.restart import (
 )
 from gateway.session import SessionEntry, build_session_key
 from tests.gateway.restart_test_helpers import make_restart_runner, make_restart_source
+
+
+@pytest.mark.asyncio
+async def test_restart_abort_releases_drain_even_when_api_marker_rollback_fails(monkeypatch):
+    runner, _adapter = make_restart_runner()
+    runner._running = True
+    runner._restart_after_turn_timeout = 0
+    runner._running_agents["agent:main:telegram:dm:1"] = MagicMock()
+    runner.stop = AsyncMock()
+    original = runner._api_server_hook
+
+    def fail_rollback(name, *args):
+        if name == "clear_shutdown_requested":
+            raise RuntimeError("rollback failed")
+        return original(name, *args)
+
+    monkeypatch.setattr(runner, "_api_server_hook", fail_rollback)
+    assert runner.request_restart(preserve_active=True)
+    with pytest.raises(RuntimeError, match="rollback failed"):
+        await runner._restart_task
+    assert runner._preserving_restart["state"] == "rollback_failed"
+    runner.stop.assert_not_awaited()
+    assert runner._running and not runner._draining and not runner._restart_requested
 
 
 @pytest.mark.asyncio
@@ -186,6 +210,299 @@ async def test_request_restart_defers_stop_until_active_turn_finishes():
     runner._launch_detached_restart_command.assert_not_awaited()
 
 
+def test_restart_wait_distinguishes_safe_external_work_from_wedged_work():
+    async def exercise():
+        runner, _adapter = make_restart_runner()
+        runner._active_work_count = MagicMock(return_value=1)
+        runner._awaitable_work_count = MagicMock(return_value=0)
+        runner._restart_safe_cron_count = MagicMock(return_value=1)
+        assert await runner._await_active_work_before_restart() is True
+        runner._restart_safe_cron_count.return_value = 0
+        runner._wedged_agent_count = MagicMock(return_value=1)
+        assert await runner._await_active_work_before_restart() is False
+
+    asyncio.run(exercise())
+
+
+def test_aborted_restart_preserves_external_drain_until_released(monkeypatch):
+    async def exercise():
+        runner, _adapter = make_restart_runner()
+        runner._running = True
+        runner._external_drain_active = True
+        runner._update_runtime_status = MagicMock()
+        runner._await_active_work_before_restart = AsyncMock(return_value=False)
+        monkeypatch.setattr("gateway.drain_control.drain_requested", lambda: True)
+        assert runner.request_restart(preserve_active=True)
+        await runner._restart_task
+        assert runner._external_drain_active
+        assert not runner._draining
+        runner._exit_external_drain()
+        assert not runner._external_drain_active
+        runner._update_runtime_status.assert_called_with(runner._serving_state())
+
+    asyncio.run(exercise())
+
+
+def test_restart_expired_drain_preserves_live_work_and_reopens_admission():
+    async def exercise():
+        runner, _adapter = make_restart_runner()
+        runner.stop = AsyncMock()
+        runner._launch_detached_restart_command = AsyncMock()
+        runner._scale_to_zero_status = MagicMock()
+        runner._restart_after_turn_timeout = 0.01
+        runner._running_agents["agent:main:telegram:dm:1"] = _live_agent()
+
+        assert runner.request_restart(detached=False, via_service=True, preserve_active=True)
+        await runner._restart_task
+
+        runner.stop.assert_not_awaited()
+        runner._launch_detached_restart_command.assert_not_awaited()
+        assert not runner._draining
+        assert not runner._restart_requested
+        assert not runner._restart_task_started
+        assert runner._running_agents
+        assert runner._scale_to_zero_status.call_args.args[0] == runner._serving_state()
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.asyncio
+async def test_preserving_restart_with_zero_wait_does_not_stop_active_work():
+    runner, _adapter = make_restart_runner()
+    runner.stop = AsyncMock()
+    runner._restart_after_turn_timeout = 0
+    runner._running_agents["agent:main:telegram:dm:1"] = MagicMock()
+    assert runner.request_restart(via_service=True, preserve_active=True)
+    await runner._restart_task
+    runner.stop.assert_not_awaited()
+    assert runner._running and not runner._draining
+
+
+@pytest.mark.asyncio
+async def test_preserving_restart_refuses_unreadable_api_work_count():
+    from gateway.config import Platform
+    runner, _adapter = make_restart_runner()
+    broken = MagicMock()
+    broken.active_agent_work_count.side_effect = RuntimeError("unavailable")
+    broken.active_agent_work_count_strict.side_effect = RuntimeError("unavailable")
+    runner.adapters[Platform.API_SERVER] = broken
+    runner.stop = AsyncMock()
+    assert runner.request_restart(preserve_active=True)
+    await runner._restart_task
+    runner.stop.assert_not_awaited()
+    assert runner._running and not runner._draining
+
+
+@pytest.mark.asyncio
+async def test_preserving_restart_rechecks_work_after_yield_before_stop(monkeypatch):
+    from gateway.config import Platform
+    runner, _adapter = make_restart_runner()
+    api = MagicMock()
+    api.active_agent_work_count.return_value = 0
+    api.active_agent_work_count_strict.return_value = 0
+    runner.adapters[Platform.API_SERVER] = api
+    runner.stop = AsyncMock()
+    yielded, resume = asyncio.Event(), asyncio.Event()
+    real_sleep = asyncio.sleep
+
+    async def hold_stop_delay(delay):
+        if delay == 0.05:
+            yielded.set()
+            await resume.wait()
+        else:
+            await real_sleep(delay)
+
+    monkeypatch.setattr(asyncio, "sleep", hold_stop_delay)
+    assert runner.request_restart(preserve_active=True)
+    await asyncio.wait_for(yielded.wait(), 10)
+    api.active_agent_work_count_strict.return_value = 1
+    resume.set()
+    await asyncio.wait_for(runner._restart_task, 10)
+    runner.stop.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_preserving_detached_restart_does_not_arm_forceful_watcher():
+    runner, _adapter = make_restart_runner()
+    runner.stop = AsyncMock()
+    runner._launch_detached_restart_command = AsyncMock()
+    assert not runner.request_restart(detached=True, preserve_active=True)
+    assert not runner._restart_requested and not runner._draining
+    runner._launch_detached_restart_command.assert_not_awaited()
+    runner.stop.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_preserving_restart_refuses_unreadable_cron_work_count(monkeypatch):
+    runner, _adapter = make_restart_runner()
+    runner.stop = AsyncMock()
+    monkeypatch.setattr(runner, "_running_cron_job_count", MagicMock(side_effect=RuntimeError("unavailable")))
+    assert runner.request_restart(preserve_active=True)
+    await runner._restart_task
+    runner.stop.assert_not_awaited()
+    assert runner._running and not runner._draining
+
+
+@pytest.mark.asyncio
+async def test_preserving_restart_detects_profile_scoped_cron_after_wait(monkeypatch):
+    from cron import scheduler
+    runner, _adapter = make_restart_runner()
+    runner.stop = AsyncMock()
+    monkeypatch.setattr(runner, "_await_active_work_before_restart", AsyncMock(return_value=True))
+    monkeypatch.setattr(runner, "_running_cron_job_count", lambda: 1)
+    monkeypatch.setattr(runner, "_restart_safe_cron_count", lambda: 1)
+    monkeypatch.setattr(scheduler, "get_restart_wait_cron_counts",
+                        lambda: {"awaitable": 1, "wedged": 0, "restart_safe": 1})
+    assert runner.request_restart(preserve_active=True)
+    await runner._restart_task
+    runner.stop.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_preserving_restart_attempts_have_distinct_outcomes():
+    runner, _adapter = make_restart_runner()
+    runner._restart_after_turn_timeout = 0
+    runner._running_agents["agent:main:telegram:dm:1"] = MagicMock()
+    runner.stop = AsyncMock()
+    assert runner.request_restart(preserve_active=True)
+    first_id = runner._preserving_restart["attempt_id"]
+    assert not runner.request_restart(preserve_active=True)
+    assert runner._preserving_restart["attempt_id"] == first_id
+    await runner._restart_task
+    assert runner._preserving_restart == {"attempt_id": first_id, "state": "aborted"}
+    assert runner.request_restart(preserve_active=True)
+    second_id = runner._preserving_restart["attempt_id"]
+    assert second_id != first_id
+    await runner._restart_task
+    assert runner._preserving_restart == {"attempt_id": second_id, "state": "aborted"}
+    runner.stop.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_preserving_restart_refuses_an_admitted_dispatch_in_progress():
+    from hermes_cli.backend_retirement import retirement
+    runner, _adapter = make_restart_runner()
+    runner.stop = AsyncMock()
+    with retirement.work() as admitted:
+        assert admitted
+        assert runner.request_restart(preserve_active=True)
+        await runner._restart_task
+        runner.stop.assert_not_awaited()
+    assert not runner._draining
+
+
+@pytest.mark.asyncio
+async def test_preserving_restart_refuses_an_inflight_cron_tick(monkeypatch):
+    from cron import scheduler_tick
+    runner, _adapter = make_restart_runner()
+    runner.stop = AsyncMock()
+    entered, release = threading.Event(), threading.Event()
+
+    def held_tick(*args, **kwargs):
+        entered.set()
+        assert release.wait(10)
+        return 0
+
+    monkeypatch.setattr(scheduler_tick, "_tick_admitted", held_tick)
+    tick = asyncio.create_task(asyncio.to_thread(scheduler_tick.tick))
+    try:
+        assert await asyncio.to_thread(entered.wait, 10)
+        assert runner.request_restart(preserve_active=True)
+        await runner._restart_task
+        runner.stop.assert_not_awaited()
+    finally:
+        release.set()
+        await tick
+
+
+@pytest.mark.asyncio
+async def test_preserving_stop_fences_new_retirement_admissions():
+    from hermes_cli.backend_retirement import retirement
+    runner, _adapter = make_restart_runner()
+    seen = []
+
+    async def stop(**kwargs):
+        admitted = retirement.acquire()
+        seen.append(admitted)
+        if admitted:
+            retirement.release()
+
+    runner.stop = AsyncMock(side_effect=stop)
+    assert runner.request_restart(preserve_active=True)
+    await runner._restart_task
+    assert seen == [False]
+    assert retirement.acquire()
+    retirement.release()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error", [RuntimeError("unreadable wait"), asyncio.CancelledError()])
+async def test_preserving_wait_exception_aborts_and_releases_drain(error):
+    runner, _adapter = make_restart_runner()
+    runner._await_active_work_before_restart = AsyncMock(side_effect=error)
+    runner.stop = AsyncMock()
+    assert runner.request_restart(preserve_active=True)
+    with pytest.raises(type(error)):
+        await runner._restart_task
+    assert runner._preserving_restart["state"] == "aborted"
+    assert not runner._draining
+    assert not runner._restart_task_started
+    runner.stop.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_preserving_stop_failure_reports_failure_and_releases_fence():
+    from hermes_cli.backend_retirement import retirement
+    runner, _adapter = make_restart_runner()
+    runner.stop = AsyncMock(side_effect=OSError("stop failed"))
+    assert runner.request_restart(preserve_active=True)
+    with pytest.raises(OSError, match="stop failed"):
+        await runner._restart_task
+    assert runner._preserving_restart["state"] == "stop_failed"
+    assert retirement.acquire()
+    retirement.release()
+
+
+@pytest.mark.asyncio
+async def test_preserving_marker_failure_aborts_and_attempts_cleanup():
+    runner, _adapter = make_restart_runner()
+    hooks = []
+
+    def hook(name, *args):
+        hooks.append(name)
+        if name == "mark_shutdown_requested":
+            raise OSError("cannot publish marker")
+        return 0
+
+    runner._api_server_hook = hook
+    runner.stop = AsyncMock()
+    assert runner.request_restart(preserve_active=True)
+    with pytest.raises(OSError, match="cannot publish marker"):
+        await runner._restart_task
+    assert hooks == ["mark_shutdown_requested", "clear_shutdown_requested"]
+    assert runner._preserving_restart["state"] == "aborted"
+    assert not runner._draining
+    runner.stop.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_preserving_open_wait_failure_aborts_and_restores_admission(monkeypatch):
+    from gateway import drain_control
+    runner, _adapter = make_restart_runner()
+
+    def fail_open(_runner):
+        raise OSError("cannot open restart wait")
+
+    monkeypatch.setattr(drain_control, "open_restart_wait", fail_open)
+    runner.stop = AsyncMock()
+    assert runner.request_restart(preserve_active=True)
+    with pytest.raises(OSError, match="cannot open restart wait"):
+        await runner._restart_task
+    assert runner._preserving_restart["state"] == "aborted"
+    assert not runner._draining
+    runner.stop.assert_not_awaited()
+
+
 @pytest.mark.asyncio
 async def test_request_restart_after_turn_timeout_zero_enters_stop_immediately():
     """restart_after_turn_timeout=0 preserves legacy immediate drain."""
@@ -264,6 +581,7 @@ async def test_run_restart_excluded_from_stop_cancel_loop():
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("disposable_checkout_manifest")
 async def test_restart_from_served_profile_chat_restarts_the_host_gateway(monkeypatch):
     """A /restart handled inside a served profile's runtime scope restarts the HOST gateway: the
     detached watcher relaunches `hermes gateway restart` under the launch home (under a named

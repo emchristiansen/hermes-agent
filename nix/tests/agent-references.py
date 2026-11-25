@@ -96,7 +96,7 @@ with tempfile.TemporaryDirectory() as temporary:
     # failure, not a completed task or a successful worker run.
     result = subprocess.run([str(worker)], cwd=old,
                             env={**env, "PYTHONPATH": str(old)}, input="",
-                            text=True, capture_output=True, timeout=60)
+                            text=True, capture_output=True, timeout=60, check=False)
     frames = [json.loads(line) for line in result.stdout.splitlines()]
     assert result.returncode != 0 and [frame["type"] for frame in frames] == ["hello", "error"], frames
     # Send a complete framed bootstrap after hello, using the worker's own

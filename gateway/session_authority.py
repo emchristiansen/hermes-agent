@@ -59,6 +59,7 @@ class LiveSession:
     # Set by ``_schedule`` while a drain is alive. The claim commits off-loop, so input admitted
     # after its transaction read the FIFO would otherwise be stranded by a drain that exits idle.
     rescan: bool = False
+    drain_paused: bool = False
     # The busy steering pass (``session_busy_ingress``): one at a time; a request during it rereads.
     steering: asyncio.Task | None = None
     steer_again: bool = False
@@ -233,11 +234,16 @@ class SessionAuthority:
             if not (queue_only and restart_wait_open(self.runner)):
                 raise RuntimeStoreError('runtime_draining')
 
+    def _require_turn_admission_open(self, *, queue_only=False):
+        if getattr(self.runner, '_external_drain_active', False):
+            raise RuntimeStoreError('runtime_draining')
+        self._require_admission_open(queue_only=queue_only)
+
     def _admission_gate(self, authorize=None, *, queue_only=False):
         """The admission gate re-checked inside an off-loop write transaction (with the caller's
         own guard), so a drain that began while the write waited on the writer still refuses it."""
         def guard(conn):
-            self._require_admission_open(queue_only=queue_only)
+            self._require_turn_admission_open(queue_only=queue_only)
             if authorize is not None:
                 authorize(conn)
         return guard
@@ -435,10 +441,26 @@ class SessionAuthority:
         live = self.sessions[ref.session_id]
         live.rescan = True
         if live.task is None or live.task.done():
+            live.drain_paused = False
             live.task = asyncio.create_task(self._drain(ref))
             live.task.add_done_callback(_log_drain_failure)
             from gateway.session_runtime_workers import persist_work_count
             live.task.add_done_callback(lambda task: persist_work_count(self, task))
+
+    def wake_drain_paused(self):
+        """Resume only drain-refused sessions, including a claim still unwinding at release."""
+        def wake(sid, live):
+            from gateway.session_authorities import serving_authorities
+            if (self in serving_authorities(self.runner) and self.runner._running
+                    and not self.runner._draining and not self.runner._external_drain_active
+                    and self.sessions.get(sid) is live and live.drain_paused):
+                self._schedule(SessionRef(self.profile_id, sid))
+        for sid, live in list(self.sessions.items()):
+            task = live.task
+            if task is not None and not task.done():
+                task.add_done_callback(lambda _task, sid=sid, live=live: wake(sid, live))
+            else:
+                wake(sid, live)
 
     async def wake_after_worker(self, session_id):
         """A worker execution on ``session_id`` (a logical owner or its compression continuation)
@@ -531,11 +553,11 @@ class SessionAuthority:
     async def _admit_native(self, event, fence=None):
         import json
         from gateway.session_envelope import prepare_native, restore_native_source
-        self._require_admission_open()
+        self._require_turn_admission_open()
         payload = await prepare_native(self.runner, event)
         if fingerprint := getattr(event, '_ingress_sha256', None):
             payload['native_text_v1']['ingress_sha256'] = fingerprint  # the delivery before a rewrite
-        self._require_admission_open()
+        self._require_turn_admission_open()
         source = restore_native_source(payload)  # no re-hash of the just-captured media on the loop
         from gateway.session_runtime_workers import tracked_write
         ref = self._publish_route(source, *await tracked_write(self, partial(self._reserve_route, source)))
@@ -673,7 +695,7 @@ class SessionAuthority:
 
     async def _submit(self, actor, request, *, _authorize_write=None, queue_only=False, _replay_guard=None,
                       _kanban_card=None):
-        self._require_admission_open(queue_only=queue_only)
+        self._require_turn_admission_open(queue_only=queue_only)
         if (request.intent != 'queue' or not {'text'} <= set(request.payload) <= {
                 'text', 'attachments', 'finite', 'unattended', 'surface', 'voice_context', 'interrupted',
                 'voice_turn', 'display_kind', 'title_preview', 'turn_author', 'api_text', 'model_override', 'clarify_batch'}
@@ -1089,7 +1111,7 @@ class SessionAuthority:
                 # a claim now would hand this row to its busy path and settle it unrun. The head
                 # waits queued, as main's pending slot did; /stop and /new still cancel it.
                 return 'classic_busy', first
-            self._require_admission_open()
+            self._require_turn_admission_open()
             from gateway.session_runtime_workers import tracked_write
             live.rescan = False  # a _schedule from here on may not be visible to this claim's read
             # The row these checks validated, never whichever is first when the write runs: a
@@ -1120,7 +1142,9 @@ class SessionAuthority:
     def _drain_stopping(self, ref, live):
         """A drain about to wait (storage retry, classic slot) exits instead when the runtime drains,
         the profile retires or the live entry was replaced; committed rows stay queued."""
-        if self.runner._draining or self.retiring or self.sessions.get(ref.session_id) is not live:
+        if (self.runner._draining or getattr(self.runner, '_external_drain_active', False)
+                or self.retiring or self.sessions.get(ref.session_id) is not live):
+            live.drain_paused = True
             self._pause(ref, 'runtime_draining')
             return True
         return False
@@ -1133,6 +1157,8 @@ class SessionAuthority:
             try:
                 row, first = await self._claim_next(ref, live)
             except RuntimeStoreError as exc:
+                if exc.reason == 'runtime_draining':
+                    live.drain_paused = True
                 if exc.reason == 'unknown_execution':
                     # An automation turn nobody is waiting on settles interrupted (GW-10); only a
                     # person's lost turn keeps the FIFO paused for them to resolve.

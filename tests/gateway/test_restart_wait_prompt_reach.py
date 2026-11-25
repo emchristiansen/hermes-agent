@@ -11,6 +11,8 @@ import pytest
 from hermes_state import SessionDB
 from hermes_state_runtime import RuntimeStoreError, begin_runtime_epoch, list_session_admissions
 
+pytestmark = pytest.mark.usefixtures("disposable_checkout_manifest")
+
 
 @pytest.mark.platforms("linux")
 def test_ensure_hands_out_the_restart_wait_owner_as_draining_with_its_endpoint(tmp_path):

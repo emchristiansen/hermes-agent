@@ -13,6 +13,27 @@ def _units_belong_to_this_update(monkeypatch):
     monkeypatch.setattr(fleet, "_systemd_unit_owned_by_update", lambda scope_cmd, svc_name: True)
 
 
+def test_gateway_update_does_not_force_restart_after_unsuccessful_drain(monkeypatch):
+    calls = []
+    name = "hermes-gateway-test"
+
+    def systemctl(cmd, *, timeout):
+        calls.append(cmd)
+        return subprocess.CompletedProcess(cmd, 0, "42" if "show" in cmd else "active", "")
+
+    monkeypatch.setattr(fleet, "_systemctl", systemctl)
+    monkeypatch.setattr(fleet, "_repair_unit_without_fatal_exit_park", lambda *args: None)
+    monkeypatch.setattr(fleet, "_drain_or_signal_gateway_for_update", lambda *args, **kwargs: False)
+    restarted, failed = [], []
+    fleet._restart_one_systemd_gateway_unit(
+        name, scope="user", scope_cmd=["systemctl", "--user"], drain_budget=1,
+        _manage_cmd_cache={"user": ["systemctl", "--user"]},
+        restarted_services=restarted, failed_or_stale_units=failed,
+    )
+    assert restarted == [] and failed == [name]
+    assert not any("restart" in cmd or "reset-failed" in cmd for cmd in calls)
+
+
 @pytest.mark.parametrize("graceful,retry", [(False, False), (False, True), (True, False)])
 def test_unit_transaction_budget_preserves_scope_and_health(monkeypatch, graceful, retry):
     scope = ["systemctl", "--no-ask-password"]

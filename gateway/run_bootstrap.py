@@ -303,6 +303,9 @@ async def _start_gateway_start_control_socket(runner):
                     payload['capabilities'] = []
             if payload.get('state') == 'draining' and descriptor.get('drain_reason'):
                 payload['drain_reason'] = descriptor['drain_reason']
+            preserving = getattr(runner, "_preserving_restart", None)
+            if preserving is not None:
+                payload["preserving_restart"] = dict(preserving)
             payload["supervisor"] = {"manual": "none", "desktop": "none"}.get(
                 payload.get("supervisor"), payload.get("supervisor", "none"))
             return payload
@@ -314,27 +317,38 @@ async def _start_gateway_start_control_socket(runner):
         # manager) relaunches after the code swap.
         _main_loop = asyncio.get_running_loop()
 
-        def _pause_for_update_handler() -> dict:
+        def _pause_for_update_handler(*, preserve_active: bool = False) -> dict:
             try:
                 from hermes_cli.gateway import _get_restart_drain_timeout
                 _drain = float(_get_restart_drain_timeout())
             except Exception:
                 _drain = 30.0
-            accepted_box: list[bool] = []
+            accepted_box: list[tuple[bool, dict | None]] = []
             _done = threading.Event()
 
             def _request() -> None:
                 try:
-                    accepted_box.append(runner.request_restart(detached=False, via_service=True))
+                    accepted = runner.request_restart(detached=False, via_service=True,
+                                                      preserve_active=preserve_active)
+                    state = dict(runner._preserving_restart) if accepted and preserve_active else None
+                    accepted_box.append((accepted, state))
                 finally:
                     _done.set()
 
             _main_loop.call_soon_threadsafe(_request)
-            _done.wait(timeout=5.0)
-            accepted = bool(accepted_box and accepted_box[0])
-            return {
+            completed = _done.wait(timeout=5.0)
+            if preserve_active and (not completed or not accepted_box):
+                # A timed-out request may still run; an exception may have followed partial effects.
+                # Neither situation establishes refusal or acceptance.
+                return {"pausing": False, "already_stopping": False, "pid": os.getpid(),
+                        "drain_timeout": _drain, "request_outcome": "unknown"}
+            accepted = bool(accepted_box and accepted_box[0][0])
+            reply = {
                 "pausing": accepted, "already_stopping": not accepted,
                 "pid": os.getpid(), "drain_timeout": _drain}
+            if accepted and preserve_active:
+                reply["attempt_id"] = accepted_box[0][1]["attempt_id"]
+            return reply
 
         def _rescan_profiles_handler() -> dict:
             """``hermes profile create/delete`` asks the multiplexer to reconcile ``profiles/`` now
@@ -352,7 +366,9 @@ async def _start_gateway_start_control_socket(runner):
             return {"multiplex": bool(getattr(runner.config, "multiplex_profiles", False)), **result}
 
         _control_server = GatewayControlServer(
-            verb_handlers={"pause-for-update": _pause_for_update_handler, "identify": _identify_runtime,
+            verb_handlers={"pause-for-update": _pause_for_update_handler,
+                           "pause-preserving-active": lambda: _pause_for_update_handler(preserve_active=True),
+                           "identify": _identify_runtime,
                            "rescan-profiles": _rescan_profiles_handler,
                            "migrate-profile-identity": migrate_profile_identity_verb(runner),
                            "unserve-profile": unserve_profile_verb(runner),

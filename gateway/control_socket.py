@@ -507,6 +507,15 @@ def pause_gateway_for_update(home: Path, *, timeout: float = _DEFAULT_CLIENT_TIM
     return query_gateway_control(home, "pause-for-update", timeout=timeout)
 
 
+def pause_gateway_preserving_active(home: Path, *, timeout: float = _DEFAULT_CLIENT_TIMEOUT) -> Optional[dict[str, Any]]:
+    """Request a continuity-preserving restart; an ACK is admission, not proof of exit.
+
+    A missing response or ``request_outcome=unknown`` is ambiguous: the request may still run.
+    Callers must not fall back to a forceful stop or repeat the request on that basis.
+    """
+    return query_gateway_control(home, "pause-preserving-active", timeout=timeout)
+
+
 def rescan_gateway_profiles(home: Path, *, timeout: float = 8.0) -> Optional[dict[str, Any]]:
     """Ask the multiplexer serving ``home`` to reconcile ``profiles/`` now (hot-serve a created profile,
     unroute a deleted one). Returns its ``{"served_profiles", "added", "removed", ...}`` answer, or None

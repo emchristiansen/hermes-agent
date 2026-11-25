@@ -48,3 +48,25 @@ def test_probe_failure_refuses_the_permit_without_wedging_admission(monkeypatch)
     assert fence.prepare() == {"ok": False, "idle": None}
     with fence.work() as admitted:
         assert admitted
+
+
+def test_quiesce_is_exclusive_and_preserves_other_retirement_ownership():
+    import pytest
+    from hermes_cli.backend_retirement import RetirementFence
+
+    fence = RetirementFence()
+    assert fence.acquire()
+    assert fence.try_quiesce() is None
+    fence.release()
+    owner = fence.try_quiesce()
+    assert owner is not None
+    assert fence.try_quiesce() is None
+    assert not fence.acquire()
+    with pytest.raises(ValueError):
+        fence.release_quiesce(object())
+    assert not fence.acquire()
+    fence.release_quiesce(owner)
+    with pytest.raises(ValueError):
+        fence.release_quiesce(owner)
+    assert fence.acquire()
+    fence.release()

@@ -24,6 +24,7 @@ class RetirementFence:
         self._preparing = False
         self._token = None
         self._committed = False
+        self._quiesce_owner = None
         self._expires_at = 0.0
         self._now = time.monotonic
 
@@ -46,6 +47,24 @@ class RetirementFence:
     def active_count(self):
         with self._lock:
             return self._active
+
+    def try_quiesce(self):
+        """Fence new work only if none is admitted; return the exclusive release handle."""
+        with self._lock:
+            self._expire()
+            if self._active or self._preparing or self._token is not None or self._committed:
+                return None
+            self._preparing = True
+            self._quiesce_owner = owner = object()
+            return owner
+
+    def release_quiesce(self, owner):
+        """Release exactly this quiescence, never another prepare's fence."""
+        with self._lock:
+            if owner is not self._quiesce_owner or owner is None:
+                raise ValueError("invalid quiescence owner")
+            self._quiesce_owner = None
+            self._preparing = False
 
     @contextmanager
     def work(self):

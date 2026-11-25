@@ -138,6 +138,7 @@ from gateway.config import Platform, PlatformConfig
 from gateway.display_config import resolve_display_setting
 from gateway.platforms import api_server_room_dispatch as _room_dispatch
 from gateway.platforms import api_server_room_grants as _room_grants
+from gateway.platforms import api_server_run_drain as _api_drain
 from gateway.platforms import api_server_runs as _api_runs
 from gateway.platforms.api_server_openai_routes import OpenAICompatRoutesMixin
 from gateway.platforms.api_server_memory_sessions import ApiServerMemorySessions
@@ -1193,15 +1194,8 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
         self._metrics_last_request_at: Optional[float] = None
         self._metrics_last_heartbeat_at: Optional[float] = None
 
-    def active_agent_work_count(self) -> int:
-        """All live agent work: pending admissions + in-flight turns + live /v1/runs tasks
-        (task-based, since ``_active_run_agents`` has a queued-before-agent gap)."""
-        try:
-            return (int(getattr(self, "_pending_agent_requests", 0))
-                    + int(self._inflight_agent_runs)
-                    + sum(not task.done() for task in self._active_run_tasks.values()))
-        except Exception:
-            return 0
+    active_agent_work_count = _api_drain.active_agent_work_count_legacy
+    active_agent_work_count_strict = _api_drain.active_agent_work_count_strict
 
     def interrupt_active_runs(self, reason: str) -> int:
         """Interrupt every adapter-owned agent during shutdown (they are not in
@@ -1223,9 +1217,9 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
                 logger.debug("[api_server] failed interrupting active agent: %s", exc)
         return interrupted
 
-    def mark_shutdown_requested(self) -> int:
-        """Persist the gateway drain start on every nonterminal API run."""
-        return _api_runs._mark_shutdown_requested(self)
+    mark_shutdown_requested = _api_runs._mark_shutdown_requested
+
+    clear_shutdown_requested = _api_runs._clear_shutdown_requested
 
     @staticmethod
     def _gateway_is_draining() -> bool:

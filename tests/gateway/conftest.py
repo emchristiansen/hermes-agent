@@ -41,6 +41,22 @@ import pytest
 
 
 @pytest.fixture
+def disposable_checkout_manifest(tmp_path, monkeypatch):
+    """Keep checkout payload discovery inside a disposable parent directory."""
+    from pm import environments
+
+    checkout = Path(__file__).resolve().parents[2]
+    fixture_checkout = tmp_path / "checkout"
+    fixture_checkout.mkdir()
+    original = environments._payload_manifest
+
+    def manifest(root):
+        return original(fixture_checkout if root == checkout else root)
+
+    monkeypatch.setattr(environments, "_payload_manifest", manifest)
+
+
+@pytest.fixture
 def private_db_probe_cleanup(tmp_path):
     """Release only this test's probe fds after its explicit SQLite-handle finalizers.
 

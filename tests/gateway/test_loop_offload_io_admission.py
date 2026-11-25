@@ -24,6 +24,8 @@ from tests.gateway.test_loop_offload_io import (
     _INSERT, _SCOPE, LoopBarrier, _agent, _probed_adapter, _runs_app, _settled,
 )
 
+pytestmark = pytest.mark.usefixtures("disposable_checkout_manifest")
+
 _REPO = pathlib.Path(__file__).resolve().parents[2]
 
 

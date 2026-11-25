@@ -9,6 +9,8 @@ from gateway import run_runtime
 from gateway.run_shutdown import GatewayShutdownMixin
 from gateway.session_authorities import SessionAuthorities
 
+pytestmark = pytest.mark.usefixtures("disposable_checkout_manifest")
+
 
 @pytest.mark.asyncio
 async def test_managed_claims_participate_in_zero_and_nonzero_drain(tmp_path):

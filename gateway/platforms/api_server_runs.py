@@ -333,19 +333,48 @@ def _mark_shutdown_interrupted_runs(self, run_ids) -> None:
 
 def _mark_shutdown_requested(self) -> int:
     """Persist when gateway shutdown began without changing the run state vocabulary."""
-    shutdown_requested_at = getattr(self, "_run_shutdown_requested_at", None)
-    if shutdown_requested_at is None:
-        shutdown_requested_at = time.time()
-        self._run_shutdown_requested_at = shutdown_requested_at
-    marked = 0
-    for run_id, current in list(self._run_statuses.items()):
-        if current.get("status") in TERMINAL_STATUSES or "shutdown_requested_at" in current:
-            continue
-        self._set_run_status(
-            run_id, str(current.get("status") or "running"),
-            shutdown_requested_at=shutdown_requested_at)
-        marked += 1
-    return marked
+    with _RUN_STATUS_LOCK:
+        shutdown_requested_at = getattr(self, "_run_shutdown_requested_at", None)
+        if shutdown_requested_at is None:
+            shutdown_requested_at = time.time()
+            self._run_shutdown_requested_at = shutdown_requested_at
+        marked = 0
+        for run_id, current in list(self._run_statuses.items()):
+            if current.get("status") in TERMINAL_STATUSES or "shutdown_requested_at" in current:
+                continue
+            _set_run_status_locked(self, run_id, str(current.get("status") or "running"),
+                                   shutdown_requested_at=shutdown_requested_at)
+            marked += 1
+        return marked
+
+
+def _clear_shutdown_requested(self) -> int:
+    """Withdraw an aborted shutdown marker, preserving concurrent run states."""
+    with _RUN_STATUS_LOCK:
+        self._run_shutdown_requested_at = None
+        cleared = 0
+        first_error = None
+        for run_id, current in list(self._run_statuses.items()):
+            had_marker = 'shutdown_requested_at' in current
+            # A prior write-behind commit can fail after enqueue returns, so a retry must
+            # republish keyed statuses even when the in-memory marker is already gone.
+            if not had_marker and run_id not in self._run_idempotency_ids:
+                continue
+            snapshot = dict(current)
+            snapshot.pop('shutdown_requested_at', None)
+            if run_id in self._run_idempotency_ids:
+                try:
+                    self._run_idempotency_store.enqueue_status(run_id, snapshot, retry_on_failure=True)
+                except Exception as exc:  # health: allow BLE001 -- clear other runs, then re-raise first error
+                    if first_error is None:
+                        first_error = exc
+                    continue
+            if had_marker:
+                current.pop('shutdown_requested_at')
+                cleared += 1
+        if first_error is not None:
+            raise first_error
+        return cleared
 
 
 def _make_run_event_callback(self, run_id: str, loop: asyncio.AbstractEventLoop, *, _api_server):

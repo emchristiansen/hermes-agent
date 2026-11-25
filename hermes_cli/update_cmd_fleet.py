@@ -1267,6 +1267,11 @@ def _restart_one_systemd_gateway_unit(
     _graceful_ok = _main_pid > 0 and _drain_or_signal_gateway_for_update(
         _main_pid, drain_budget, svc_name, self_restart_pending=self_restart_pending)
 
+    if _main_pid > 0 and not _graceful_ok:
+        failed_or_stale_units.append(svc_name)
+        print(f"  ⚠ {svc_name}: graceful restart did not complete; no forced restart attempted")
+        return
+
     if _graceful_ok:
         from hermes_cli.update_cmd_fleet_unit_budget import service_restart_sec, systemd_restart_timeout
         # ``Restart=always`` respawns only after RestartSec (60s in our unit; dead time for a
