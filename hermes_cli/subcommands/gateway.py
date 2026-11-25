@@ -154,6 +154,15 @@ def build_gateway_parser(
         "does) instead of in this terminal; used by apps that run the restart as a short-lived client"))
     _add_compat_platform_flag(gateway_restart)
 
+    from hermes_cli.gateway_preserving_request import request_preserving_pause
+    gateway_request_pause = gateway_subparsers.add_parser(
+        "request-preserving-pause",
+        help="Request a continuity-preserving pause of the current gateway; admission is not proof of exit",
+        description="Send one incarnation-bound preserving pause request. It may later abort; no forced fallback."
+                    " This does not itself confirm a restart or provide a replacement.",
+    )
+
+    gateway_request_pause.set_defaults(func=request_preserving_pause)
     gateway_status = gateway_subparsers.add_parser("status", help="Show gateway status")
     _flag(gateway_status, "--deep", help="Deep status check")
     _flag(gateway_status, "-l", "--full",

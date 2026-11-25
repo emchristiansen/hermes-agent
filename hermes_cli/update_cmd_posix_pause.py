@@ -54,7 +54,7 @@ _READY_TIMEOUT_S = 30.0
 
 
 class PauseRefused(RuntimeError):
-    """The pause could not be completed; everything it stopped was started again."""
+    """The pause could not be completed; consult its retained recovery record."""
 
 
 def _empty_token() -> dict:
@@ -439,6 +439,60 @@ def _drain_budget() -> float:
     return _gateway_drain_budget()
 
 
+def _stop_gateways_preserving(token: dict, entries: list[dict]):
+    """Request one bare gateway's preserving drain without forceful escalation.
+
+    Record a possible late request before sending it: an unknown response may
+    still arrive after the caller has given up.
+    This helper is not wired into the updater until its exit recovery can
+    preserve that obligation without replaying an owner that is still alive.
+    On success, the caller owns the returned one-home reservation and must
+    keep it until the protected work is finished, then close it.
+    """
+    from gateway.control_socket import pause_gateway_preserving_active
+    from hermes_cli import update_pause_record as pause_record
+
+    if len(entries) != 1 or entries[0].get("kind"):
+        raise PauseRefused("preserving update currently supports one bare gateway only")
+    entry = entries[0]
+    if (not entry.get("home") or type(entry.get("pid")) is not int or entry["pid"] <= 0
+            or type(entry.get("ct")) is not int):
+        raise PauseRefused("gateway identity is incomplete")
+    pid = str(entry["pid"])
+    if (not token.get("pause_id") or token.get("resume_needed") is not True
+            or not entry.get("argv") or entry not in (token.get("unmapped") or [])
+            or pid not in {str(p) for p in token.get("stop_requested") or []}
+            or pid not in (token.get("identities") or {})):
+        raise PauseRefused("gateway recovery record is incomplete")
+    recovery_identity = pause_record.identity(entry["pid"]).get("ct")
+    if recovery_identity is None or token["identities"][pid] != recovery_identity:
+        raise PauseRefused("gateway recovery identity is unknown or changed")
+    pending = copy.deepcopy(token)
+    pending["stop_sent"] = sorted({*map(str, pending.get("stop_sent") or []), pid})
+    pause_record.write(pending, owner=pause_record.identity())
+    token.clear()
+    token.update(pending)
+    try:
+        reply = pause_gateway_preserving_active(Path(entry["home"]), expected_pid=entry["pid"],
+                                                expected_start_time=entry["ct"])
+    except Exception as exc:
+        raise PauseRefused("preserving pause outcome is unknown") from exc
+    if (not reply or reply.get("pausing") is not True or reply.get("pid") != entry["pid"]
+            or not isinstance(reply.get("attempt_id"), str) or not reply["attempt_id"]):
+        raise PauseRefused("preserving pause was not confirmed; its outcome may be unknown")
+    born = {entry["pid"]: entry["ct"]}
+    if _wait_gone([entry["pid"]], _drain_budget(), born):
+        raise PauseRefused("preserving pause did not establish that the gateway exited")
+    from gateway.runtime_ownership import OwnershipConflict, ProfileOwnership
+    fence = ProfileOwnership()
+    try:
+        fence.reserve([Path(entry["home"])], purpose="preserving-update")
+    except (OSError, OwnershipConflict) as exc:
+        fence.close()
+        raise PauseRefused("gateway home could not be fenced after its owner exited") from exc
+    return fence
+
+
 def _stop_gateways(token: dict, entries: list[dict]) -> None:
     """Drain every gateway (bare ones SIGTERMed when they do not answer), then wait for all of them
     within one drain budget. A supervised gateway that exited through the drain is stopped through
@@ -653,6 +707,8 @@ def resume_paused_set(token: dict) -> None:
         if not entry.get("argv"):
             continue
         try:
+            if _alive(entry["pid"], entry.get("ct")):
+                raise RuntimeError(f"gateway PID {entry['pid']} is still running; restart remains owed")
             new_pid = _relaunch_bare(entry)
             _RESTARTED["pids"].add(new_pid)
             restarted.append(f"gateway PID {entry['pid']} → {new_pid}")

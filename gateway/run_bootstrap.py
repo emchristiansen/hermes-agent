@@ -317,6 +317,16 @@ async def _start_gateway_start_control_socket(runner):
         # manager) relaunches after the code swap.
         _main_loop = asyncio.get_running_loop()
 
+        def _pause_preserving_handler(params: dict) -> dict:
+            from gateway.status import get_process_start_time
+            expected_pid = params.get("expected_pid")
+            expected_start = params.get("expected_start_time")
+            actual_start = get_process_start_time(os.getpid())
+            if (type(expected_pid) is not int or type(expected_start) is not int
+                    or actual_start is None or expected_pid != os.getpid() or expected_start != actual_start):
+                return {"pausing": False, "request_outcome": "identity_mismatch", "pid": os.getpid()}
+            return _pause_for_update_handler(preserve_active=True)
+
         def _pause_for_update_handler(*, preserve_active: bool = False) -> dict:
             try:
                 from hermes_cli.gateway import _get_restart_drain_timeout
@@ -368,6 +378,7 @@ async def _start_gateway_start_control_socket(runner):
         _control_server = GatewayControlServer(
             verb_handlers={"pause-for-update": _pause_for_update_handler,
                            "pause-preserving-active": lambda: _pause_for_update_handler(preserve_active=True),
+                           "pause-preserving-active-if-incarnation": _pause_preserving_handler,
                            "identify": _identify_runtime,
                            "rescan-profiles": _rescan_profiles_handler,
                            "migrate-profile-identity": migrate_profile_identity_verb(runner),

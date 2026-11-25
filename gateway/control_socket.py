@@ -507,13 +507,22 @@ def pause_gateway_for_update(home: Path, *, timeout: float = _DEFAULT_CLIENT_TIM
     return query_gateway_control(home, "pause-for-update", timeout=timeout)
 
 
-def pause_gateway_preserving_active(home: Path, *, timeout: float = _DEFAULT_CLIENT_TIMEOUT) -> Optional[dict[str, Any]]:
+def pause_gateway_preserving_active(home: Path, *, timeout: float = _DEFAULT_CLIENT_TIMEOUT,
+                                    expected_pid: int | None = None,
+                                    expected_start_time: int | None = None) -> Optional[dict[str, Any]]:
     """Request a continuity-preserving restart; an ACK is admission, not proof of exit.
 
     A missing response or ``request_outcome=unknown`` is ambiguous: the request may still run.
     Callers must not fall back to a forceful stop or repeat the request on that basis.
+    Supplying both identity fields selects a distinct verb that older gateways
+    do not implement, so they cannot silently ignore the incarnation check.
     """
-    return query_gateway_control(home, "pause-preserving-active", timeout=timeout)
+    if (expected_pid is None) != (expected_start_time is None):
+        raise ValueError("expected PID and start time must be supplied together")
+    if expected_pid is None:
+        return query_gateway_control(home, "pause-preserving-active", timeout=timeout)
+    params = {"expected_pid": expected_pid, "expected_start_time": expected_start_time}
+    return query_gateway_control(home, "pause-preserving-active-if-incarnation", params=params, timeout=timeout)
 
 
 def rescan_gateway_profiles(home: Path, *, timeout: float = 8.0) -> Optional[dict[str, Any]]:
