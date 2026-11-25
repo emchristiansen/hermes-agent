@@ -149,6 +149,9 @@ async def initialize_gateway_runtime(runner):
         'state': 'starting', 'capabilities': [],
         'served_profiles': [],
     }
+    from gateway.installation_admission import startup_admission_identity, startup_runtime_identity
+    descriptor['installation_admission'] = startup_admission_identity()
+    descriptor['installation_runtime'] = startup_runtime_identity()
     runner.session_runtime_descriptor = descriptor
     registry = SessionAuthorities(homes[0][1], multiplexed=getattr(runner.config, 'multiplex_profiles', False))
     runner.session_authorities = registry

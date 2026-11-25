@@ -442,12 +442,14 @@ def _drain_budget() -> float:
 def _stop_gateways_preserving(token: dict, entries: list[dict]):
     """Request one bare gateway's preserving drain without forceful escalation.
 
-    Record a possible late request before sending it: an unknown response may
-    still arrive after the caller has given up.
-    This helper is not wired into the updater until its exit recovery can
-    preserve that obligation without replaying an owner that is still alive.
-    On success, the caller owns the returned one-home reservation and must
-    keep it until the protected work is finished, then close it.
+    Record a possible late request before sending it.
+    An unknown response may arrive after the caller has given up.
+    This is only a per-owner primitive, not installation-wide exclusion.
+    Protected checkout work must use ``preserving_installation_pause``.
+    The returned one-home reservation is not an installation fence.
+    The updater remains unwired until that composed path is qualified.
+    On success, the caller owns the returned one-home reservation.
+    Keep it through the composed protected work and close it afterward.
     """
     from gateway.control_socket import pause_gateway_preserving_active
     from gateway.status import get_process_start_time
@@ -469,16 +471,17 @@ def _stop_gateways_preserving(token: dict, entries: list[dict]):
     if (recovery_identity is None or token["identities"][pid] != recovery_identity
             or get_process_start_time(entry["pid"]) != entry["ct"]):
         raise PauseRefused("gateway recovery identity is unknown or changed")
-    pending = copy.deepcopy(token)
-    pending["stop_sent"] = sorted({*map(str, pending.get("stop_sent") or []), pid})
-    pause_record.write(pending, owner=pause_record.identity())
-    token.clear()
-    token.update(pending)
+    receipt = pause_record.checkpoint_preserving_request(token, entry["pid"])
     try:
         reply = pause_gateway_preserving_active(Path(entry["home"]), expected_pid=entry["pid"],
                                                 expected_start_time=entry["ct"])
     except Exception as exc:
         raise PauseRefused("preserving pause outcome is unknown") from exc
+    if (isinstance(reply, dict) and reply.get("pausing") is False
+            and reply.get("request_outcome") == "identity_mismatch"
+            and type(reply.get("pid")) is int and reply["pid"] > 0):
+        pause_record.reconcile_preserving_refusal(token, receipt)
+        raise PauseRefused("preserving pause refused the bound gateway identity")
     if (not reply or reply.get("pausing") is not True or reply.get("pid") != entry["pid"]
             or not isinstance(reply.get("attempt_id"), str) or not reply["attempt_id"]):
         raise PauseRefused("preserving pause was not confirmed; its outcome may be unknown")

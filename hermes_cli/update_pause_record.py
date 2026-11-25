@@ -37,6 +37,7 @@ left it guards nothing and is set aside as ``<record stem>.corrupt``.
 
 from __future__ import annotations
 
+import copy
 import glob
 import hashlib
 import json
@@ -48,6 +49,7 @@ import threading
 import time
 import uuid
 from contextlib import contextmanager, redirect_stdout, suppress
+from typing import NamedTuple
 from pathlib import Path
 
 RECORD_STEM = ".hermes-update-paused-gateways"
@@ -404,7 +406,11 @@ def tree_is_whole(token: dict, root: Path | None = None) -> tuple[bool, str]:
     return True, ""
 
 
-def _atomic_write(path: Path, body: dict) -> None:
+def _atomic_write(path: Path, body: dict) -> str | None:
+    if isinstance(body.get("token"), dict):
+        # Even an identical consumer checkpoint invalidates the reconciliation receipt.
+        # It may be independent evidence of acceptance.
+        body = {**body, "mutation_id": uuid.uuid4().hex}
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
     try:
@@ -413,12 +419,19 @@ def _atomic_write(path: Path, body: dict) -> None:
             fh.flush()
             os.fsync(fh.fileno())
         os.replace(tmp, path)
+        if os.name != "nt":
+            directory = os.open(path.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+            try:
+                os.fsync(directory)
+            finally:
+                os.close(directory)
     except BaseException:
         # A refused replace (a Windows reader without FILE_SHARE_DELETE) or a failed write must
         # not leave the half-published temp beside the record; the error itself still propagates.
         with suppress(OSError):
             tmp.unlink()
         raise
+    return body.get("mutation_id")
 
 
 def read(path: Path | None = None) -> dict | None:
@@ -443,6 +456,19 @@ def read(path: Path | None = None) -> dict | None:
 
 
 UNOWNED = {"pid": 0, "ct": None}
+# The in-memory revision guard survives preserving caller exit hooks and failure paths.
+# It is never serialized into recovery tokens.
+# Unknown/stale revisions can add debt, but cannot erase or retire durable debt.
+_PRESERVING_REVISION = "_preserving_revision"
+
+
+def _merge_preserving_debt(token: dict, carried: dict) -> None:
+    carried = copy.deepcopy(carried)
+    asked, unknown = _asked(carried)
+    if carried.get("stop_requested") is not None:
+        carried["stop_sent"] = sorted(asked | unknown)
+    merge_into(token, carried)
+    token["absorbed"] = [p for p in token.get("absorbed", []) if p != token.get("pause_id")]
 
 
 def write(token: dict, *, owner: dict | None = None, path: Path | None = None) -> None:
@@ -452,6 +478,9 @@ def write(token: dict, *, owner: dict | None = None, path: Path | None = None) -
     with _mutex():
         existing = read(path)
         same = existing is not None and existing["token"].get("pause_id") == token.get("pause_id")
+        guarded = _PRESERVING_REVISION in token
+        if guarded and same and token[_PRESERVING_REVISION] != existing.get("mutation_id"):
+            _merge_preserving_debt(token, existing["token"])
         if existing is not None and not same:
             if existing.get("install_root") != str(install_root()):
                 raise RecordConflict(f"{path} holds gateways paused for another checkout ({existing.get('install_root')})")
@@ -460,7 +489,103 @@ def write(token: dict, *, owner: dict | None = None, path: Path | None = None) -
             merge_into(token, drop_never_stopped(dict(existing["token"])))
         if owner is None:
             owner = existing["owner"] if same and existing is not None else identity()
-        _atomic_write(path, {"schema": 1, "owner": owner, "install_root": str(install_root()), "token": token})
+        saved = {key: value for key, value in token.items() if key != _PRESERVING_REVISION}
+        if guarded:
+            token[_PRESERVING_REVISION] = "unknown"
+        revision = _atomic_write(path, {"schema": 1, "owner": owner, "install_root": str(install_root()), "token": saved})
+        if guarded:
+            token[_PRESERVING_REVISION] = revision
+
+
+def _preserving_debt(token: dict, pid: str, *, persisted: bool = False) -> bool:
+    """Unknown and legacy evidence cannot be cancelled by a later refusal."""
+    if pid in {str(p) for p in token.get("stop_sent") or []}:
+        return True
+    if _request_on_disk(token, pid) is not False:
+        return True
+    entries = [*token.get("unmapped", []), *token.get("posix_units", [])]
+    carried = (pid in {str(p) for p in (token.get("profiles") or {}).values()}
+               or any(str(e.get("pid")) == pid for e in entries))
+    return carried and (token.get("stop_requested") is None or (persisted and pid not in _live_pids(token)))
+
+
+class PreservingRequest(NamedTuple):
+    pid: int
+    published: str
+    exclusive: bool
+
+
+def checkpoint_preserving_request(token: dict, pid: int) -> PreservingRequest:
+    """Publish conservative debt before sending; return its exact conditional undo receipt.
+
+    Merge and inspect the previous durable state under the same mutex as publication.
+    The undo receipt exists only in the requesting call.
+    A crash or uncertain publication leaves backward-compatible stop_sent debt.
+    Neither permits cancellation without a known definitive refusal.
+    """
+    key = str(pid)
+    token[_PRESERVING_REVISION] = "unknown"
+    pending = copy.deepcopy(token)
+    with _mutex():
+        previous = read()
+        exclusive = not _preserving_debt(pending, key) and not _claims(record_path())
+        if previous is not None:
+            exclusive = exclusive and not _preserving_debt(previous["token"], key, persisted=True)
+            if previous["token"].get("pause_id") == pending.get("pause_id"):
+                _merge_preserving_debt(pending, previous["token"])
+        pending["stop_sent"] = sorted({*map(str, pending.get("stop_sent") or []), key})
+        try:
+            write(pending, owner=identity())
+            published = read()
+        except OSError:
+            # A failed replace/fsync/readback may nevertheless have published.
+            # Preserve that state in memory before an exit hook can sync it back.
+            try:
+                durable = read()
+            except OSError:
+                durable = {"token": pending}
+            if durable is not None and durable["token"].get("pause_id") == token.get("pause_id"):
+                _merge_preserving_debt(token, durable["token"])
+            raise
+        # Only a completed publication/readback may authorize sending a request.
+        token.clear()
+        token.update(pending)
+        return PreservingRequest(pid, json.dumps(published, sort_keys=True), exclusive)
+
+
+def reconcile_preserving_refusal(token: dict, receipt: PreservingRequest) -> bool:
+    """Cancel only debt introduced by this call after a definitive bound refusal.
+
+    Any intervening write, claim, previous debt or unknown record keeps the obligation.
+    A failed conditional write leaves the caller's conservative token intact too.
+    """
+    published = json.loads(receipt.published)
+    local = {key: value for key, value in token.items() if key != _PRESERVING_REVISION}
+    local_unchanged = (published is not None and local == published["token"]
+                       and token.get(_PRESERVING_REVISION) == published.get("mutation_id"))
+    token[_PRESERVING_REVISION] = "unknown"
+    with _mutex():
+        current = read()
+        if (not local_unchanged or not receipt.exclusive or current != published
+                or _claims(record_path())):
+            if current is not None and current["token"].get("pause_id") == token.get("pause_id"):
+                _merge_preserving_debt(token, current["token"])
+            return False
+        body = copy.deepcopy(current)
+        kept = body["token"]
+        key = str(receipt.pid)
+        _without(kept, {key})
+        kept["unmapped_pids"] = [p for p in kept.get("unmapped_pids", []) if str(p) != key]
+        for field in ("stop_sent", "stop_requested"):
+            kept[field] = [p for p in kept.get(field, []) if str(p) != key]
+        for field in ("identities", "stop_markers"):
+            if field in kept:
+                kept[field].pop(key, None)
+        revision = _atomic_write(record_path(), body)
+        token.clear()
+        token.update(kept)
+        token[_PRESERVING_REVISION] = revision
+        return True
 
 
 def mark_stop_requested(token: dict, pids, markers: dict | None = None) -> None:
@@ -539,6 +664,11 @@ def discharge(token: dict, path: Path | None = None) -> None:
     with _mutex():
         existing = read(path)
         if existing is not None and existing["token"].get("pause_id") == token.get("pause_id"):
+            if (_PRESERVING_REVISION in token
+                    and token[_PRESERVING_REVISION] != existing.get("mutation_id")):
+                _merge_preserving_debt(token, existing["token"])
+                write(token, path=path)
+                return
             _retire(path, [(path, existing)])
 
 
@@ -551,6 +681,9 @@ def sync(token: dict) -> None:
             owed = {**token, "resume_needed": True}
             owed.pop("resume_deferred", None)
             write(owed)
+            if _PRESERVING_REVISION in token:
+                token.clear()
+                token.update(owed)
         else:
             discharge(token)
     except OSError as exc:
@@ -773,7 +906,7 @@ def record_pause(token: dict, adopted: dict | None, claims: list[Path]) -> dict:
 
 
 _CARRIED = ("pause_id", "baselines", "identities", "stop_requested", "stop_sent", "stopper_pid",
-            "stop_markers", "absorbed")
+            "stop_markers", "absorbed", _PRESERVING_REVISION)
 
 
 def finish_pause(token: dict, intended: dict, adopted: dict | None) -> dict:

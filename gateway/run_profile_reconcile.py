@@ -27,6 +27,7 @@ from functools import partial
 from pathlib import Path
 from typing import Any, Dict, Optional
 
+from gateway.installation_admission import admitted_operation
 from gateway.run_shutdown import _log_suppressed
 from utils import file_signature
 
@@ -160,6 +161,7 @@ class GatewayProfileReconcileMixin:
 
     # ── reconcile ─────────────────────────────────────────────────────────────────────────────────
 
+    @admitted_operation
     async def reconcile_served_profiles(self, *, reason: str = "request") -> dict[str, Any]:
         """Diff ``profiles/`` (what exists now) against the served set (the process reservation):
         reserve + build the runtime and start adapters for new profiles, tear down, unroute and
@@ -232,6 +234,7 @@ class GatewayProfileReconcileMixin:
             return await self._apply_profile_changes(
                 current, added, removed, changed, reason=reason, live=live, result=result)
 
+    @admitted_operation
     async def _apply_profile_changes(self, current, added, removed, changed, *, reason,
                                      live=None, result=None):
         """Apply a selected diff under the reconcile lock, shared by the watcher and the

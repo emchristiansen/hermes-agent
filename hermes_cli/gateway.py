@@ -33,6 +33,7 @@ if os.name == "posix":
 PROJECT_ROOT = Path(__file__).parent.parent.resolve()
 
 from gateway.config import coerce_systemd_watchdog_seconds, load_gateway_config
+from gateway.installation_admission import admitted_cli_startup
 from gateway.status import terminate_pid
 from gateway.restart import (
     DEFAULT_GATEWAY_RESTART_DRAIN_TIMEOUT,
@@ -4555,6 +4556,7 @@ def _respawn_storm_backoff() -> None:
         logger.debug("respawn-storm breaker check failed (non-fatal): %s", _be)
 
 
+@admitted_cli_startup
 def run_gateway(verbose: int = 0, quiet: bool = False, replace: bool = False, force: bool = False,
                 idle_exit: bool = False):
     """Run the gateway in foreground. verbose 1=INFO/2+=DEBUG on stderr; quiet: no stderr logs; replace:
@@ -5046,16 +5048,7 @@ def _print_runtime_health() -> None:
             print(f"  {line}")
 
 
-def _cmd_run(args):
-    if _maybe_redirect_run_to_s6_supervision(args):
-        return  # unreachable; execvp doesn't return
-    if getattr(args, "external_supervisor", False):
-        os.environ[EXTERNAL_GATEWAY_SUPERVISOR_ENV] = "1"
-    run_gateway(
-        getattr(args, "verbose", 0), quiet=getattr(args, "quiet", False),
-        replace=getattr(args, "replace", False), force=getattr(args, "force", False),
-        idle_exit=getattr(args, "idle_exit", False),
-    )
+from hermes_cli.gateway_admission import run_command
 
 
 def _cmd_setup(args):
@@ -5283,6 +5276,7 @@ def _print_unfolded_gateway_note(owner) -> None:
     print("  They were left running; fold them in with: hermes gateway migrate --multiplex")
 
 
+@admitted_cli_startup
 def _cmd_start(args):
     from hermes_cli.gateway_profile_lifecycle import host_scope_for_all_verb, profile_lifecycle
     if profile_lifecycle("start", args):
@@ -5451,6 +5445,7 @@ def _restart_all_as_host(owner, system: bool, detach: bool = False) -> None:
     run_gateway(verbose=0, replace=True)
 
 
+@admitted_cli_startup
 def _cmd_restart(args):
     _refuse_from_inside_gateway("restart", "restart loops")
     from hermes_cli.gateway_profile_lifecycle import profile_lifecycle
@@ -5665,7 +5660,7 @@ def _cmd_migrate(args):
 
 
 _GATEWAY_SUBCOMMANDS = {
-    None: _cmd_run, "run": _cmd_run, "setup": _cmd_setup, "install": _cmd_install,
+    None: run_command, "run": run_command, "setup": _cmd_setup, "install": _cmd_install,
     "uninstall": _cmd_uninstall, "start": _cmd_start, "stop": _cmd_stop, "restart": _cmd_restart,
     "status": _cmd_status, "list": _cmd_list, "migrate-legacy": _cmd_migrate_legacy, "migrate": _cmd_migrate,
 }
