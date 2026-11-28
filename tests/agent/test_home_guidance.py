@@ -629,6 +629,72 @@ def test_a_bot_chat_capability_rebuild_keeps_the_stored_edition(home):
         resumed.close()
 
 
+_SOUL_A = '<workstation_guidance source="s">\nSOUL edition A\n</workstation_guidance>'
+_SOUL_B = '<workstation_guidance source="s">\nSOUL edition B\n</workstation_guidance>'
+
+
+def _soul_session(home, session_id):
+    """A stored prompt carrying SOUL edition A, then SOUL.md moved on to edition B."""
+    soul = home.hermes / "SOUL.md"
+    soul.write_text(f"I am a role.\n\n{_SOUL_A}\n", encoding="utf-8")
+    _config(home.hermes)
+    first = _agent(session_id=session_id)
+    try:
+        stored = _prompt(first)
+    finally:
+        first.close()
+    soul.write_text(f"I am a role, revised.\n\n{_SOUL_B}\n", encoding="utf-8")
+    return stored
+
+
+@pytest.mark.parametrize("canonical", [True, False])
+def test_the_canonical_bot_chat_refresh_adopts_the_current_soul_edition(home, canonical):
+    """Only a canonical Bot Chat's between-turn refresh replaces a SOUL-origin edition; any other session's
+    rebuild keeps its stored edition."""
+    stored = _soul_session(home, "s5")
+    resumed = _agent(session_id="s5")
+    try:
+        with patch("agent.conversation_loop._bot_chat_prompt_stale", return_value=True), \
+                patch("agent.conversation_loop._refresh_bot_chat_tools"), \
+                patch("tools.bot_mode_probe.session_is_canonical_bot_chat", return_value=canonical):
+            _restore(resumed, stored)
+        rebuilt = resumed._cached_system_prompt
+        assert rebuilt.count("<workstation_guidance") == 1
+        assert (_SOUL_B in rebuilt, _SOUL_A in rebuilt) == (canonical, not canonical)
+        assert not hasattr(resumed, "_home_guidance_refreshing")
+        resumed._invalidate_system_prompt()  # the adopted edition is then frozen like any other
+        assert _prompt(resumed).count(_SOUL_B if canonical else _SOUL_A) == 1
+    finally:
+        resumed.close()
+
+
+@pytest.mark.parametrize("canonical", [True, False])
+def test_the_soul_edition_probe_flags_only_a_canonical_changed_edition(home, canonical):
+    stored = _soul_session(home, "s6")
+    resumed = _agent(session_id="s6")
+    try:
+        with patch("tools.bot_mode_probe.session_is_canonical_bot_chat", return_value=canonical):
+            assert hg.soul_edition_stale(resumed, stored) is canonical
+            assert hg.soul_edition_stale(resumed, resumed._build_system_prompt()) is False
+    finally:
+        resumed.close()
+
+
+def test_a_file_edition_is_never_replaced_by_the_refresh(home):
+    _config(home.hermes, agent__home_guidance_file=SOURCE)
+    first = _agent(session_id="s7")
+    try:
+        stored = _prompt(first)
+    finally:
+        first.close()
+    resumed = _agent(session_id="s7")
+    try:
+        with patch("tools.bot_mode_probe.session_is_canonical_bot_chat", return_value=True):
+            assert hg.soul_edition_stale(resumed, stored) is False
+    finally:
+        resumed.close()
+
+
 @pytest.mark.parametrize("case", ["missing", "whitespace only"])
 def test_an_unavailable_result_survives_a_resume(home, case):
     _value, reason = FAILURES[case](home)

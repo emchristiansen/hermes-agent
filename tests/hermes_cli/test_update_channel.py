@@ -390,3 +390,17 @@ def test_doctor_channel_records_are_read_only(tmp_path, monkeypatch, kind, expec
     assert [(key, reason) for key, _, reason in stale_channel_records(config)] == (
         [(key, expected)] if expected else [])
     assert config == before
+
+
+def test_a_nix_store_install_with_an_external_updater_reads_the_stable_channel(tmp_path):
+    """A checkout-less Nix store tree has no origin; its notifications follow stable, not main."""
+    root = tmp_path / "nix-store-tree"
+    root.mkdir()
+    (root / "install-stamp.json").write_text(json.dumps({
+        "schemaVersion": 2, "distribution": "nix", "updateMechanism": "external",
+    }))
+    assert default_channel(root) == CHANNEL_STABLE
+    assert resolve_update_channel({}, root) == CHANNEL_STABLE
+    other = tmp_path / "other-external"
+    _stamp(other, "external")
+    assert default_channel(other) == CHANNEL_MAIN
