@@ -16,8 +16,6 @@ from urllib.parse import unquote_plus
 # Shared with agent/file_safety's read-block list so the two defenses can't
 # drift: a blocked file_tools read that falls back to ``cat`` is still caught.
 from agent.file_safety import _BLOCKED_PROJECT_ENV_BASENAMES as _ENV_FILE_BASENAMES
-# E.164 phone numbers (the pattern lives there); signed quantities of the same shape are told apart there.
-from agent.redact_quantities import SIGNAL_PHONE_RE as _SIGNAL_PHONE_RE, non_phone_offsets
 from agent.redact_approval_display import sanitize_command_for_display  # re-exported: callers import it from agent.redact
 from agent.redact_command_segments import _command_segments
 from agent.redact_connstr import _KV_CONNSTR_GATE_RE, _redact_kv_connection_strings
@@ -31,7 +29,7 @@ from agent.redact_credential_stores import (
 from agent.redact_headers import (
     _COOKIE_HEADER_JSON_RE, _COOKIE_HEADER_JSON_UNTERMINATED_RE, _SECRET_HEADER_JSON_RE,
     _SECRET_HEADER_JSON_UNTERMINATED_RE, json_header_value_is_credential, redact_cookie_assignments,
-    redact_header_credentials, auth_header_sub,
+    redact_header_credentials,
 )
 from agent.redact_partial_keys import _redact_partial_private_keys
 from agent.redact_hermes_home import _is_under_hermes_home
@@ -755,6 +753,10 @@ _JWT_RE = re.compile(r"eyJ[A-Za-z0-9_-]{10,}(?:\.[A-Za-z0-9_=-]{4,}){0,2}")
 # URL-safe base64 (43 characters); the 20-character floor leaves placeholders and code (``${token}``).
 _WEBAPP_LINK_CREDENTIAL_RE = re.compile(
     r"((?<![A-Za-z0-9_-])hermes-session=|/webapp/launch#(?:[^\s#]*?&)?ticket=)[A-Za-z0-9_-]{20,}")
+
+# E.164 phone numbers, 7-15 digits; the lookahead rejects hex strings / identifiers. A ``+`` glued
+# to a word or dot is a version suffix, not a phone: ``python-3.14.7+20260901-linux-x64`` (#142574).
+_SIGNAL_PHONE_RE = re.compile(r"(?<![0-9A-Za-z_.])(\+[1-9]\d{6,14})(?![A-Za-z0-9])")  # ASCII: CJK-glued numbers still mask
 
 # CDP-URL path: web URLs with a query string / with ``user:password@`` userinfo
 # (DB protocols are covered by _DB_CONNSTR_RE).
@@ -1595,7 +1597,7 @@ def redact_credential_shapes(text: str, *, force: bool = False, code_file: bool 
         text = _BASIC_PAIR_ASSIGN_RE.sub(_basic_pair, text)
 
     if _AUTH_GATE_RE.search(text):  # cheapest gate over every casing
-        text = _AUTH_HEADER_RE.sub(lambda m: auth_header_sub(m, _mask_token), text)  # placeholders stay
+        text = _AUTH_HEADER_RE.sub(lambda m: m.group(1) + (m.group(2) or "") + _mask_token(m.group(3)), text)
 
     if ":" in text:
         text = redact_header_credentials(text)
@@ -1641,8 +1643,7 @@ def redact_credential_shapes(text: str, *, force: bool = False, code_file: bool 
         text = _redact_form_body(text)
 
     if "+" in text and not keep_phone_numbers:  # opt-out: agent.redact_phone_policy
-        kept = non_phone_offsets(text)
-        text = _SIGNAL_PHONE_RE.sub(lambda m: m.group(0) if m.start() in kept else _redact_phone(m), text)
+        text = _SIGNAL_PHONE_RE.sub(_redact_phone, text)
 
     return text
 
