@@ -46,7 +46,9 @@ _KNOWN_PROVIDERS = ("sqlite",)
 # The names a handle forwards to its bound store: the storage interface's attributes and the eager open.
 _FORWARDED = frozenset(inspect.get_annotations(PersistenceStore)) | {"ready"}
 
-_cache_lock = threading.Lock()
+# Reentrant: a handle the garbage collector reclaims while this thread holds the lock (inside
+# ``_bind_shared``, e.g. a finalizer agent/title_generator registers) releases through the same lock.
+_cache_lock = threading.RLock()
 # hermes_home_key -> [shared backend (None until a handle's first use), open handles]
 _shared: dict[str, list[Any]] = {}
 

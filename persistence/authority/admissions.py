@@ -323,8 +323,10 @@ class AdmissionRepository(Protocol):
         """Whether the admission's current claim (its owner epoch, generation and status) is owed a redelivery the next owner has not yet run."""
         ...
 
-    def resolve_unknown(self, *, epoch: int, admission_id: str, generation: int, notice: str | None = None, captured: CapturedResult | None = None) -> AdmissionRecord:
+    def resolve_unknown(self, *, epoch: int, admission_id: str, generation: int, notice: str | None = None, captured: CapturedResult | None = None, transfers: Mapping[str, bool] | None = None) -> AdmissionRecord:
         """The operator's resolution of an ``unknown`` admission.
+
+        ``transfers`` (fork): the steering transfers the claim still holds because its own settlement write failed; they settle in the same write as ``settle_transfers`` would, ``completed`` when ``captured`` commits, else ``unknown``.
 
         A row already terminal at ``generation`` (``interrupted``, or with a stored result) replays; a row not ``unknown`` at ``generation`` refuses ``stale_generation``. ``captured`` commits (outcome and stored result) when the row's ``owner_epoch`` is ``epoch``; then the discarded-turn closer runs, with ``notice`` unless ``captured`` committed; the workers retire, the row goes terminal and the revision bumps.
         """

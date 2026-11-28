@@ -480,14 +480,17 @@ def _canonical_chain(conn, session_id):
 
 
 def resolve_unknown_session_input(holder, *, epoch: int, admission_id: str, generation: int,
-                                  notice=None, _captured=None) -> dict:
+                                  notice=None, _captured=None, _transfers=None) -> dict:
     """Explicit operator acknowledgement; resolves uncertainty, never requeues it.
 
     The discarded turn's transcript boundary commits in this same write, so the FIFO can never advance past an
     unclosed lost turn; it carries ``notice`` unless the captured result commits.
     ``_captured=(outcome, stored_result)`` is the exact result this owner captured for the turn
     before its settlement write failed; it commits with the resolution (only for an ``unknown``
-    row stamped by this same owner epoch), so the finished answer is not thrown away."""
+    row stamped by this same owner epoch), so the finished answer is not thrown away.
+    ``_transfers`` are the steering transfers the claim still holds because its own settlement write failed: they
+    settle in this write (``settle_steer_transfers``), ``completed`` beside a committed answer, else ``unknown``:
+    one its agent confirmed never runs again, an unconfirmed one is queued again, never left in transfer."""
     from ._runtime import RESULT_PREFIX
     def write(conn):
         _epoch(conn, epoch)
@@ -508,8 +511,10 @@ def resolve_unknown_session_input(holder, *, epoch: int, admission_id: str, gene
                          (RESULT_PREFIX + admission_id, _json(encode_result(compact_result(
                              stored, user_message=json.loads(row['payload_json']).get('text'))))))
         # ``notice`` says the turn was interrupted: never beside a captured result this resolution commits.
-        close_discarded_turn(holder, conn, row, None if (
-            _captured is not None and row['owner_epoch'] == epoch) else notice)
+        answered = _captured is not None and row['owner_epoch'] == epoch
+        close_discarded_turn(holder, conn, row, None if answered else notice)
+        settle_steer_transfers(conn, epoch=epoch, generation=generation, transfers=_transfers,
+                               outcome='completed' if answered else 'unknown')
         _retire_admission_workers(conn, row, row['owner_epoch'])
         conn.execute("UPDATE session_admissions SET status='terminal',outcome=? WHERE admission_id=?",
                      (outcome, admission_id))

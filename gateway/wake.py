@@ -229,15 +229,18 @@ async def persist_delegation_delivery(adapter: Any, *, text: str, session_id: st
     # id). Adopt the live continuation tip first, the same canonical resolution
     # /api/sessions/{id}/messages reads use, so the delivery row lands where the next run and
     # the messages endpoint both resolve. Fails open to the original id.
+    # Both store calls run through owned_offload, on the shutdown gate's books (not the store's own pool), so a
+    # close waits for a cancelled caller's in-flight lookup and write.
+    runner = getattr(adapter, "gateway_runner", None)
     try:
-        resolved = await store.aio.lineage.resolve_resume_target(session_id)
+        resolved = await owned_offload(runner, store.lineage.resolve_resume_target, session_id)
         if resolved:
             session_id = str(resolved)
     except Exception:
         logger.debug("delegation delivery continuation resolve failed for %s", session_id, exc_info=True)
     from persistence.conversation.messages import DelegationDelivery
-    await store.aio.messages.append_delegation_delivery(
-        session_id, DelegationDelivery(text, _delegation_display_metadata(evt or {})))
+    await owned_offload(runner, store.messages.append_delegation_delivery,
+                        session_id, DelegationDelivery(text, _delegation_display_metadata(evt or {})))
     logger.info(
         "async delegation completion persisted as delivery row for api_server session %s (no wake turn)", session_id
     )

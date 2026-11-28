@@ -87,12 +87,13 @@ def receipt_budget_s():
     """How long a sent owner call waits for its reply before its outcome is unknown.
 
     The owner answers ``worker.persist`` only after its receipt transaction, which may itself wait
-    ``SessionDB._TRANSCRIPT_WRITE_PATIENCE_S`` for the write lock (``apply_worker_receipt``). A budget
+    ``StoreHolder._TRANSCRIPT_WRITE_PATIENCE_S`` for the write lock (``apply_worker_receipt``). A budget
     inside that window abandons receipts the owner goes on to commit: the lost ACK becomes a sticky
     ``worker_receipt_timeout`` and interrupts the turn even though every write landed.
     """
-    from hermes_state import SessionDB
-    return SessionDB._TRANSCRIPT_WRITE_PATIENCE_S + _OWNER_DISPATCH_MARGIN_S
+    # The patience moved with the legacy store's SessionDB to the SQLite holder (upstream v0.23.5).
+    from persistence.sqlite._holder import StoreHolder
+    return StoreHolder._TRANSCRIPT_WRITE_PATIENCE_S + _OWNER_DISPATCH_MARGIN_S
 
 
 # One dial's WebSocket upgrade deadline. A failed dial is retried within ``receipt_budget_s``.

@@ -851,7 +851,10 @@ def _restore_or_build_system_prompt(agent, system_message, conversation_history)
             store = agent_interface(agent)
             if store is not None:
                 record = store.sessions.get(agent.session_id)
+                # The whole row, so home guidance sees its id, origin_json and parent_session_id (an
+                # import's boundary); the three prompt fields in their legacy row shape on top.
                 session_row = None if record is None else {
+                    **record.as_session_row(),
                     "system_prompt": record.system_prompt,
                     "tool_names": None if record.tool_pin is None else json.dumps(record.tool_pin),
                     "model_config": record.model_config,

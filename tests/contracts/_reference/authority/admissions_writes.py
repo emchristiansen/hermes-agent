@@ -262,7 +262,8 @@ class AdmissionWritesMixin:
                     marked += 1
             return marked
 
-    def resolve_unknown(self, *, epoch: int, admission_id: str, generation: int, notice: str | None = None, captured: CapturedResult | None = None) -> AdmissionRecord:
+    def resolve_unknown(self, *, epoch: int, admission_id: str, generation: int, notice: str | None = None, captured: CapturedResult | None = None, transfers=None) -> AdmissionRecord:
+        # ``transfers`` (fork, steering-transfer settlement) is not modelled by the reference; no contract test uses it.
         state = self._state()
         with state.transaction() as staged:
             authority = staged.authority

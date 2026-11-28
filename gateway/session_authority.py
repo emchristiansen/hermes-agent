@@ -959,6 +959,10 @@ class SessionAuthority:
         # Only a resolution of THIS unknown generation commits a captured answer; any other generation
         # is refused by the store (``stale_generation``) and must not have prepared a result for it.
         resolvable = before is not None and before.status == 'unknown' and before.generation == generation
+        # Only a claim this resolution can settle gives up its transfers: a refused one (a claim still running,
+        # another generation) keeps its agent's buffered steering untouched.
+        from gateway.session_queued_controls import retained_transfers
+        transfers = retained_transfers(self, ref.session_id, generation) if resolvable else None
         prepared = None
         if captured is not None and resolvable:
             from gateway.session_results import prepare_result
@@ -974,7 +978,7 @@ class SessionAuthority:
             captured=None if prepared is None else CapturedResult(*prepared),
             # ``notice`` says the turn was interrupted: only when that is the outcome, never beside a
             # captured result this resolution commits as the turn's own answer.
-            notice=notice),
+            notice=notice, transfers=transfers),
             then=partial(self._resolved_unknown, ref, admission_id, prepared, captured))
 
     async def _resolved_unknown(self, ref, admission_id, prepared, captured, record):

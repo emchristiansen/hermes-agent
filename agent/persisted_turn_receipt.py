@@ -13,7 +13,8 @@ from typing import Any, Callable
 
 from agent.context_compressor import _DB_PERSISTED_MARKER
 from agent.conversation_compression_archive import MERGED_DURABLE_ROWS
-from agent.message_metadata import ABSORBED_MESSAGE_UIDS, MERGED_TURN_PREFIX, message_uid_or_none, uid_list
+from agent.message_metadata import ABSORBED_MESSAGE_UIDS, MERGED_TURN_PREFIX, message_uid_or_none
+from session_rules.turns import uid_list
 
 logger = logging.getLogger(__name__)
 
@@ -43,13 +44,29 @@ def row_identity_lookup(session_db: Any, session_id: Any) -> RowIdentity | None:
     """``row id -> (role, message_uid)`` of an ACTIVE stored row of ``session_id`` (None when absent);
     None when there is no store to ask. Anything but that pair reads as absent. A store error
     (``sqlite3.Error``) propagates to the one receipt boundary, ``verified_persisted_turn_receipt``."""
-    get = getattr(session_db, "get_message_identity", None)
-    if not callable(get) or not session_id:
+    if not session_id:
         return None
+    get = getattr(session_db, "get_message_identity", None)
+    if callable(get):
+        def lookup(row_id: int):
+            found = get(session_id, row_id)
+            return found if isinstance(found, tuple) and len(found) == 2 and isinstance(found[0], str) else None
+        return lookup
+    # A storage-interface store (upstream v0.23.5 removed the legacy SessionDB.get_message_identity): the active
+    # rows' identities from one transcript read, made on the first lookup.
+    messages = getattr(session_db, "messages", None)
+    if messages is None or not callable(getattr(messages, "read_transcript", None)):
+        return None
+    active: dict[int, tuple[str, str | None]] = {}
+    read = []
 
     def lookup(row_id: int):
-        found = get(session_id, row_id)
-        return found if isinstance(found, tuple) and len(found) == 2 and isinstance(found[0], str) else None
+        if not read:
+            for row in messages.read_transcript(session_id):
+                if isinstance(row.role, str):
+                    active[int(row.id)] = (row.role, getattr(row, "message_uid", None))
+            read.append(True)
+        return active.get(int(row_id))
     return lookup
 
 
