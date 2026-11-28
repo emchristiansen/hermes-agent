@@ -1969,6 +1969,11 @@ def _memory_pressure_level(sample: Optional[Mapping[str, Any]] = None) -> str:
     the dashboard banner and lifecycle-ledger OOM heuristics. ``unknown``
     (non-Linux, read failure) imposes no restriction — never brick dispatch
     where /proc is unavailable.
+
+    The raw MemAvailable decides "critical". Only an "elevated" reading is refined by
+    the sample's measured evictable ZFS ARC data (``zfs_arc_evictable_kib``): the kernel
+    counts the ARC as used, so a ZFS host with a large ARC would otherwise always read
+    elevated and get one new worker per tick.
     """
     if sample is None:
         sample = _system_memory_sample()
@@ -1976,7 +1981,14 @@ def _memory_pressure_level(sample: Optional[Mapping[str, Any]] = None) -> str:
         return "unknown"
     try:
         from gateway.memory_status import classify_pressure
-        return classify_pressure(sample.get("mem_available_kib"), sample.get("mem_total_kib"))
+        available, total = sample.get("mem_available_kib"), sample.get("mem_total_kib")
+        level = classify_pressure(available, total)
+        evictable = sample.get("zfs_arc_evictable_kib")
+        if (level == "elevated" and isinstance(available, int) and not isinstance(evictable, bool)
+                and isinstance(evictable, int) and evictable > 0):
+            if classify_pressure(available + evictable, total) == "ok":
+                return "ok"
+        return level
     except Exception:
         return "unknown"
 

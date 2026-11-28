@@ -1022,6 +1022,33 @@ async def _settle_lost(authority, row, scope, recording, *, owner_restart=None):
         await _fence_lost_worker(authority, row, scope, owner_restart)
 
 
+def _managed_worker_command():
+    """Read the launch owner's selection once per spawn, never a routed profile's settings."""
+    import hermes_yaml as yaml
+    from hermes_constants import get_routing_process_hermes_home
+
+    path = get_routing_process_hermes_home() / 'config.yaml'
+    try:
+        with path.open(encoding='utf-8') as config_file:
+            config = yaml.safe_load(config_file)
+    except FileNotFoundError:
+        return [sys.executable, '-m', 'agent.managed_worker']
+    except (OSError, yaml.YAMLError) as exc:
+        raise ValueError('cannot read managed_worker_launcher configuration') from exc
+    if config is None:
+        config = {}
+    if not isinstance(config, dict) or not isinstance(config.get('gateway', {}), dict):
+        raise ValueError('invalid managed_worker_launcher configuration')
+    gateway = config.get('gateway', {})
+    if 'managed_worker_launcher' not in gateway:
+        return [sys.executable, '-m', 'agent.managed_worker']
+    launcher = gateway['managed_worker_launcher']
+    if (not isinstance(launcher, str) or not Path(launcher).is_absolute()
+            or not Path(launcher).is_file() or not os.access(launcher, os.X_OK)):
+        raise ValueError('invalid managed_worker_launcher')
+    return [launcher]
+
+
 async def _spawn_registered_worker(authority, ref, row):
     """Spawn the turn's child and register it for Stops: ``(worker, process)``, or None when the spawn was cancelled (the
     interrupted result is already recorded). The generation stays marked spawning until registration."""
@@ -1033,7 +1060,8 @@ async def _spawn_registered_worker(authority, ref, row):
         from gateway.session_worker_spawn import acquire_process
         from gateway.session_managed_worker_log import worker_log_path
         log_path = worker_log_path(authority.profile_id)
-        process = await acquire_process(subprocess.Popen, [sys.executable, '-m', 'agent.managed_worker'],
+        command = await asyncio.to_thread(_managed_worker_command)
+        process = await acquire_process(subprocess.Popen, command,
             cwd=cwd, stdin=subprocess.PIPE, env=env, stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL if log_path is None else subprocess.PIPE, **WORKER_POPEN)
     except asyncio.CancelledError:

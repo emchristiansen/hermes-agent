@@ -63,6 +63,36 @@ def _proc_fields(path: str, wanted: dict[str, str]) -> dict[str, int]:
     return found
 
 
+_ZFS_ARCSTATS = "/proc/spl/kstat/zfs/arcstats"
+
+
+def _zfs_arc_evictable_kib(path: str = _ZFS_ARCSTATS) -> int:
+    """Estimated ZFS ARC data the kernel could get back on demand (KiB); 0 without ZFS or on a bad read.
+
+    The kernel's MemAvailable counts the ZFS ARC as used memory, but the ARC shrinks by itself
+    when memory is wanted. This is the ARC's own evictable data (mru_evictable_data +
+    mfu_evictable_data), bounded by how far the ARC sits above its floor (size - c_min), as
+    OpenZFS's arc_evictable_memory() does; metadata is never credited. Any missing or invalid
+    field gives 0. It is an estimate for the Kanban dispatcher's elevated tier only; the sample's
+    mem_available_kib stays the kernel's raw figure for every other consumer.
+    """
+    required = ("size", "c_min", "mru_evictable_data", "mfu_evictable_data")
+    try:
+        fields: dict[str, int] = {}
+        with open(path, encoding="ascii") as stats:
+            for line in stats:
+                parts = line.split()
+                if len(parts) == 3 and parts[0] in required:
+                    fields[parts[0]] = int(parts[2])
+        if any(name not in fields or fields[name] < 0 for name in required):
+            return 0
+        above_floor = max(0, fields["size"] - fields["c_min"])
+        evictable = fields["mru_evictable_data"] + fields["mfu_evictable_data"]
+        return min(above_floor, evictable) // 1024
+    except (OSError, ValueError):
+        return 0
+
+
 def sample_memory() -> dict[str, Any]:
     """Cheap /proc snapshot (KiB): own RSS + MemTotal/MemAvailable + swap used.  Linux-only
     (``{}`` elsewhere), never raises; the 30s heartbeat embeds it so OOM cycles are classifiable."""
@@ -71,6 +101,9 @@ def sample_memory() -> dict[str, Any]:
                                          "SwapTotal": "SwapTotal", "SwapFree": "SwapFree"})
     swap_total, swap_free = mem.pop("SwapTotal", None), mem.pop("SwapFree", None)
     sample.update(mem)
+    evictable = _zfs_arc_evictable_kib()
+    if evictable:
+        sample["zfs_arc_evictable_kib"] = evictable
     if swap_total is not None and swap_free is not None:
         sample["swap_used_kib"] = swap_total - swap_free
     return sample
