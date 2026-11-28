@@ -12,6 +12,8 @@ from types import SimpleNamespace
 import pytest
 
 from gateway.session_contract import SessionActor, SessionRef
+from tests.fixtures.storage_holder import admission_result_key, raw_holder
+from tests.fixtures.storage_seed import seed_session
 
 REQUEST = 'kanban:' + json.dumps(['theseus-active', 't_exitrec', 42], separators=(',', ':'))
 
@@ -53,16 +55,15 @@ sys.exit(subprocess.call([sys.executable, '-c', sys.argv[1], 'clean']))
 def _setup(tmp_path, monkeypatch, shape):
     from gateway import session_managed_worker as managed
     from gateway.session_authority import LiveSession, SessionAuthority
-    from hermes_state import SessionDB
-    from hermes_state_runtime import begin_runtime_epoch
+    from persistence_assembly import open_persistence, profile_scope
 
     monkeypatch.setenv('HERMES_HOME', str(tmp_path))
-    db = SessionDB(db_path=tmp_path / 'state.db')
-    db.create_session('s', source='test')
+    db = open_persistence(profile_scope(home=tmp_path))
+    seed_session(db, 's', 'test')
     runner = SimpleNamespace(_draining=False, _cached_agent_for=lambda route: None,
                              _adapter_for_source=lambda source: None)
-    authority = SessionAuthority(runner, profile_id='owned', instance_id='i', db=db,
-                                 epoch=begin_runtime_epoch(db, instance_id='i'))
+    authority = SessionAuthority(runner, profile_id='owned', instance_id='i', persistence=db,
+                                 epoch=db.runtime.begin_epoch(instance_id='i'))
     authority.sessions['s'] = LiveSession(SimpleNamespace(platform=None, user_id='human', chat_id='c'), 'route')
     monkeypatch.setattr(authority, '_schedule', lambda ref: None)
     spawned = []
@@ -79,15 +80,15 @@ def _setup(tmp_path, monkeypatch, shape):
 
 def _run(managed, db, authority, tmp_path, expect_unknown=False):
     from gateway.session_contract import Submission
+    from gateway.session_authority import admission_row
     from gateway.session_policy import build_policy
-    from hermes_state_runtime import claim_session_input
     actor = SessionActor('human', 'owned', frozenset({'session:submit', 'session:control'}), 'cli')
     ref = SessionRef('owned', 's')
     policy = build_policy({'cwd': str(tmp_path), 'model': 'm'}, {}, profile_terminal=False)
 
     async def scenario():
         await authority.submit(actor, Submission(REQUEST, ref, {'text': 'go'}, 'queue'))
-        row = claim_session_input(db, epoch=authority.epoch, session_id='s')
+        row = admission_row(db.admissions.claim(epoch=authority.epoch, session_id='s'))
         authority._stamp_claim(ref, authority.sessions['s'], row)
         async with asyncio.timeout(40):
             if expect_unknown:
@@ -116,12 +117,14 @@ def _settle_and_read(db, authority, row, response):
 ])
 def test_finished_worker_exit_is_recorded_durably_and_only_as_observed(tmp_path, monkeypatch, shape, expected):
     managed, db, authority, spawned = _setup(tmp_path, monkeypatch, shape)
-    with db:
+    try:
         row, response = _run(managed, db, authority, tmp_path)
         assert response == 'EXIT_RECORD_ANSWER'
         stored = _settle_and_read(db, authority, row, response)
-        status = db._read_one('SELECT status, outcome FROM session_admissions WHERE admission_id=?',
-                              (row['admission_id'],))
+        status = raw_holder(db)._read_one('SELECT status, outcome FROM session_admissions WHERE admission_id=?',
+                                          (row['admission_id'],))
+    finally:
+        db.close()
     assert tuple(status) == ('terminal', 'completed')
     record = stored['managed_exit']
     assert stored['result']['final_response'] == 'EXIT_RECORD_ANSWER'
@@ -152,11 +155,13 @@ def test_control_a_worker_killed_before_its_result_records_no_exit_and_stays_unk
     """Failure/kill path control: the loss path is unchanged. The admission is fenced ``unknown``, nothing
     settles, and no lifecycle record (least of all an exit 0) is produced for the lost worker."""
     managed, db, authority, spawned = _setup(tmp_path, monkeypatch, 'killed-before-result')
-    with db:
+    try:
         row, _ = _run(managed, db, authority, tmp_path, expect_unknown=True)
-        status = db._read_one('SELECT status FROM session_admissions WHERE admission_id=?', (row['admission_id'],))[0]
-        from hermes_state_terminal import RESULT_PREFIX as _RESULT_PREFIX
-        stored = db._read_one('SELECT value FROM state_meta WHERE key=?', (_RESULT_PREFIX + row['admission_id'],))
+        holder = raw_holder(db)
+        status = holder._read_one('SELECT status FROM session_admissions WHERE admission_id=?', (row['admission_id'],))[0]
+        stored = holder._read_one('SELECT value FROM state_meta WHERE key=?', (admission_result_key(row['admission_id']),))
+    finally:
+        db.close()
     assert status == 'unknown'
     assert 'managed_exit' not in (authority.pending_results.get(row['admission_id']) or {})
     assert stored is None or 'managed_exit' not in stored[0]

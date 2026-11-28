@@ -14,7 +14,8 @@ call was in flight; the gateway booked it ``steered``.
   timestamp, and the steer texts are in no row.
 
 These tests run the real AIAgent turn loop, the built-in compressor (only its summary LLM call is
-stubbed, and the steer lands inside it), the real steer buffer and drains, sequence repair and SessionDB.
+stubbed, and the steer lands inside it), the real steer buffer and drains, sequence repair and the
+storage interface store (``persistence_assembly.open_persistence``).
 """
 
 from __future__ import annotations
@@ -26,8 +27,10 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 from agent.prompt_builder import STEER_DISPLAY_KIND, steer_user_row
-from hermes_state import SessionDB
+from persistence_assembly import Persistence, open_persistence, profile_scope
 from run_agent import AIAgent
+from tests.fixtures.storage_read import conversation, transcript_rows
+from tests.fixtures.storage_seed import seed_messages, seed_session
 from tools.registry import registry
 
 _PROBE_TOOL = "steer_compress_probe"
@@ -82,12 +85,12 @@ def _probe_tools_only():
         yield
 
 
-def _make_agent(monkeypatch, tmp_path: Path) -> tuple[AIAgent, SessionDB]:
+def _make_agent(monkeypatch, tmp_path: Path) -> tuple[AIAgent, Persistence]:
     from hermes_cli import config as config_mod
 
     monkeypatch.setattr(config_mod, "load_config", _config)
     monkeypatch.setattr(config_mod, "load_config_readonly", _config)
-    db = SessionDB(db_path=tmp_path / "state.db")
+    db = open_persistence(profile_scope(home=tmp_path))  # the caller closes it
     with (
         contextlib.redirect_stdout(io.StringIO()),
         _probe_tools_only(),
@@ -96,7 +99,7 @@ def _make_agent(monkeypatch, tmp_path: Path) -> tuple[AIAgent, SessionDB]:
         agent = AIAgent(
             base_url="https://openrouter.ai/api/v1", api_key="test-key", model="test/model",
             quiet_mode=True, skip_memory=True, skip_context_files=True,
-            session_db=db, session_id=SESSION,
+            persistence=db, session_id=SESSION,
         )
     assert _PROBE_TOOL in agent.valid_tool_names
     agent.client = MagicMock()
@@ -108,7 +111,7 @@ def _make_agent(monkeypatch, tmp_path: Path) -> tuple[AIAgent, SessionDB]:
     return agent, db
 
 
-def _history(db: SessionDB) -> list[dict]:
+def _history(db: Persistence) -> list[dict]:
     """Older turns, then the live tail: tool call, its result, an interrupted reply, an unanswered notice."""
     rows: list[dict] = []
     for i in range(12):
@@ -123,11 +126,9 @@ def _history(db: SessionDB) -> list[dict]:
         {"role": "assistant", "content": "An automated delivery was interrupted and was not run again."},
         {"role": "user", "content": BG_NOTICE},
     ]
-    db.create_session(session_id=SESSION, source="local")
-    for row in rows:
-        db.append_message(SESSION, role=row["role"], content=row["content"],
-                          tool_calls=row.get("tool_calls"), tool_call_id=row.get("tool_call_id"))
-    return db.get_messages_as_conversation(SESSION)
+    seed_session(db, SESSION, "local")
+    seed_messages(db, SESSION, *rows)
+    return conversation(db, SESSION)
 
 
 def _tool_call(call_id: str):
@@ -185,7 +186,7 @@ def _run_turn(monkeypatch, tmp_path, *, tool_rounds: int = 2, compress: bool = T
             persist_user_display_kind="internal_notification",
             persist_user_platform_id="bot:63e1988df0cc4c4b9e82e84ddd646f62",
         )
-    rows = db.get_messages(SESSION)
+    rows = transcript_rows(db, SESSION)
     return agent, db, result, payloads, rows
 
 

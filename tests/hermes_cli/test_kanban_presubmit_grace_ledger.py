@@ -25,6 +25,7 @@ import threading
 import pytest
 
 from hermes_cli import kanban_db as kb
+from tests.gateway.fixtures.storage_handles import close_storage_handles
 from hermes_cli import kanban_db_connect as kbc
 
 GRACE_EVENT = 'owner_restart_grace'
@@ -68,7 +69,8 @@ class _Board:
 
     def ledger(self, name, *, live=(), retired=()):
         """A hand-built owner ledger holding ``live`` and ``retired`` ``(session_id, request_id)`` admissions."""
-        from hermes_state_terminal import ADMISSION_PREFIX
+        from tests.fixtures.storage_holder import terminal_admission_key
+        ADMISSION_PREFIX = terminal_admission_key()
         path = self.tmp / name
         path.unlink(missing_ok=True)
         with closing(sqlite3.connect(path)) as ledger, ledger:
@@ -273,7 +275,7 @@ async def test_the_real_owner_marker_reopens_the_window_only_with_queue_acceptan
     from gateway.session_controls import AuthorityConnection
     from gateway.session_kanban import run_task
     from hermes_cli.kanban_presubmit_grace import accepted, record_grace
-    from hermes_state_runtime import list_session_admissions
+    from gateway.session_persistence import authority_persistence
     from tests.gateway.test_session_follow_profile_config import _owner
 
     monkeypatch.setenv('HERMES_HOME', str(tmp_path))
@@ -323,8 +325,8 @@ async def test_the_real_owner_marker_reopens_the_window_only_with_queue_acceptan
         payload = conn.execute("SELECT payload FROM task_events WHERE task_id=? AND run_id=? AND kind='owner_admitted'",
                                (tid, admitted['run_id'])).fetchone()[0]  # the marker committed either way
         binding = json.loads(payload)
-        rows = list_session_admissions(authority.db, session_id=binding['session_id'], pending_only=False)
-        assert [r['request_id'] for r in rows] == ([] if sid is None else [binding['request_id']])
+        rows = authority_persistence(authority).admissions.list(session_id=binding['session_id'], pending_only=False)
+        assert [r.request_id for r in rows] == ([] if sid is None else [binding['request_id']])
         assert accepted(payload) is (sid is not None)
         later = again()
         assert record_grace(db, later, OLD, NEW, tmp_path) is (sid is not None)

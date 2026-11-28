@@ -69,7 +69,7 @@ async def test_request_hard_interrupt_on_managed_worker_does_not_raise(tmp_path,
 def test_compat_interrupt_keeps_the_stop_control_and_its_errors():
     """Direct ABI: message and tool_reason are accepted, the frame is the same Stop as before, the
     acknowledgment window opens once, and an unexpected control error still propagates."""
-    from hermes_state_runtime import RuntimeStoreError
+    from persistence.core.errors import AuthorityRefusal
 
     worker = _worker('open')
     assert request_hard_interrupt(worker, 'Profile stopping', tool_reason='gateway shutdown') is True
@@ -77,7 +77,7 @@ def test_compat_interrupt_keeps_the_stop_control_and_its_errors():
     worker.interrupt()
     assert _queued(worker) == [{'type': 'stop'}, {'type': 'stop'}] and worker.stopped_at == first
 
-    worker.control = lambda frame: (_ for _ in ()).throw(RuntimeStoreError('unexpected_control_failure'))
-    with pytest.raises(RuntimeStoreError) as raised:
+    worker.control = lambda frame: (_ for _ in ()).throw(AuthorityRefusal('unexpected_control_failure'))
+    with pytest.raises(AuthorityRefusal) as raised:
         worker.interrupt('Profile stopping')
     assert raised.value.reason == 'unexpected_control_failure'

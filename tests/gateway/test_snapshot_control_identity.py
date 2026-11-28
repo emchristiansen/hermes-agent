@@ -17,11 +17,15 @@ from gateway.session_contract import SessionRef
 from gateway.session_controls import AuthorityConnection
 from gateway.session_managed_worker import _prompt_frame
 from gateway.session_settlement_recovery import _mark_unknown
-from hermes_state_runtime import get_session_admission
+from gateway.session_authority import admission_row
 from tests.gateway.test_person_message_redelivery import _drained
 from tests.gateway.test_redelivery_worker_fence import _claimed_head
 from tests.gateway.test_unknown_automation_settles import Peer, _statuses
 from tools import approval, clarify_gateway
+
+
+def get_session_admission(db, *, admission_id):
+    return admission_row(db.admissions.get(admission_id=admission_id))
 
 
 async def _register(owner, ref, row, kind, prompt_id, answers, entries, tasks):
@@ -82,7 +86,7 @@ async def test_old_control_cleanup_keeps_owning_identity_and_follower_response(t
         del owner._schedule
         owner._schedule(ref)
         await asyncio.wait_for(entered.wait(), 10)
-        follower_row = get_session_admission(owner.db, admission_id=follower)
+        follower_row = get_session_admission(owner.persistence, admission_id=follower)
         follower_stamp = dict(live.event_stream.execution)
         assert follower_stamp['admission_id'] == follower
         native = await _register(owner, ref, follower_row, kind, 'follower-control', answers, entries, tasks)
@@ -97,7 +101,7 @@ async def test_old_control_cleanup_keeps_owning_identity_and_follower_response(t
                 # Snapshot already settled the old projection; resolving its durable result
                 # must neither publish it twice nor remove the follower's native/remote waiter.
                 assert 'head-control' not in live.controls.pending
-                assert _statuses(owner.db)[head['admission_id']] == ('unknown', None)
+                assert _statuses(owner.persistence)[head['admission_id']] == ('unknown', None)
                 await owner.resolve_unknown_as_owner(ref, head['admission_id'], head['generation'])
             params = {'session_id': 's', 'execution_generation': follower_row['generation'], 'prompt_id': 'follower-control'}
             if kind.endswith('clarify'):
@@ -131,12 +135,12 @@ async def test_old_control_cleanup_keeps_owning_identity_and_follower_response(t
         completed = [f['params'] for f in frames if f['params']['type'] == 'message.complete']
         assert {f['admission_id'] for f in completed} == {head['admission_id'], follower}
         assert all(f['admission_id'] == f['payload']['admission_id'] for f in completed)
-        assert _statuses(owner.db)[head['admission_id']] == ('terminal', 'completed')
-        assert _statuses(owner.db)[follower] == ('terminal', 'completed')
+        assert _statuses(owner.persistence)[head['admission_id']] == ('terminal', 'completed')
+        assert _statuses(owner.persistence)[follower] == ('terminal', 'completed')
         assert live.event_stream.execution == {}
         print('SNAPSHOT_CONTROL_IDENTITY', json.dumps(dict(kind=kind, snapshot_first=snapshot_first,
             head_stamp=head_stamp, follower_stamp=follower_stamp, settled=settled, old_api=old_api,
-            new_api=new_api, replay=replay, states=_statuses(owner.db))), flush=True)
+            new_api=new_api, replay=replay, states=_statuses(owner.persistence))), flush=True)
     finally:
         for route, task in tasks:
             approval.resolve_gateway_approval(route, 'deny', resolve_all=True)

@@ -23,6 +23,16 @@ import pytest
 from tests.gateway.test_hosted_group_members import _gateway
 
 
+@pytest.fixture(autouse=True)
+def _voice_modes_in_the_test_home(tmp_path, monkeypatch):
+    """``GatewayRunner._VOICE_MODE_PATH`` is bound from the process home when ``gateway.run`` is first imported; a file
+    collected earlier in the session that imports it at module level binds it outside this test's home, and every
+    ``GatewayRunner()`` here then trips the home I/O guard. Pin it under this test's own directory (local helper until
+    the shared gateway fixtures do it; see the tB log REQUEST)."""
+    from gateway.run import GatewayRunner
+    monkeypatch.setattr(GatewayRunner, '_VOICE_MODE_PATH', tmp_path / 'gateway_voice_mode.json')
+
+
 def _stuck_room(service, write=None, wrote=None):
     """A room thread of *service*'s real runtime that outlives any Stop until released, then (with
     *write*) performs one real write to its profile's store, recording the outcome in *wrote*."""
@@ -113,12 +123,14 @@ def test_a_room_thread_that_outlives_its_stop_keeps_the_store_open_and_owned(tmp
     caplog.set_level(logging.INFO)
     with _gateway(tmp_path, monkeypatch, served=('alpha',)) as (runner, homes, call):
         authority, service = _alpha(runner, homes)
-        home, db_path = homes['alpha'], authority.db.db_path
+        from persistence_assembly import store_location
+        from tests.fixtures.storage_seed import seed_session
+        home, db_path = homes['alpha'], store_location(authority.persistence.scope)
         wrote, probes = {}, {}
 
         def late_write():
             probes['before'] = _probe(home)  # who holds alpha's flock as the old thread writes
-            authority.db.create_session('late-room-write', source='test')
+            seed_session(authority.persistence, 'late-room-write', 'test')
             probes['after'] = _probe(home)
         release, thread = _stuck_room(service, late_write, wrote)
         contender = None

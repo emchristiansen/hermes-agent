@@ -13,6 +13,7 @@
 Real authority, SQLite store and owner recovery; only the finite execution is a fixture.
 """
 import asyncio
+import json
 import sqlite3
 from types import SimpleNamespace
 
@@ -20,18 +21,24 @@ import pytest
 
 from gateway import session_busy_ingress, session_finite
 from gateway import session_managed_worker as managed
-from gateway.session_authority import LiveSession, initialize_session_authority
+from gateway.session_authority import LiveSession, admission_row, initialize_session_authority
 from gateway.session_contract import Submission
 from gateway.session_worker_reservation import lose_admission_worker
-import hermes_state_runtime as runtime
-from hermes_state_runtime import (
-    CONFIRMED_STEER_PREFIX, begin_runtime_epoch, claim_session_input, confirm_steer_transfer,
-    find_session_admission, get_session_admission, recover_session_inputs, register_worker_execution,
-    steer_session_input,
-)
+from persistence.sqlite.authority._runtime import CONFIRMED_STEER_PREFIX
+from persistence.sqlite.authority.admissions import SQLiteAdmissionRepository as Admissions
+from tests.fixtures.storage_holder import raw_holder
+from tests.gateway.test_person_message_redelivery import _read_one
 from tests.gateway.test_prompt_queued_controls import _call, _connection, _ledger, interactive
 from tests.gateway.test_prompt_queued_transfer import BufferedAgent
 from tests.gateway.test_session_authority_cancel_settlement import ACTOR, REF, _authority, _submit
+
+
+def get_session_admission(db, *, admission_id):
+    return admission_row(db.admissions.get(admission_id=admission_id))
+
+
+def claim_session_input(db, *, epoch, session_id):
+    return admission_row(db.admissions.claim(epoch=epoch, session_id=session_id) or None)
 
 
 def _state(db, admission):
@@ -66,34 +73,34 @@ async def test_a_transfer_the_lost_claim_never_settled_survives_an_owner_restart
         worker = managed.ManagedWorker(SimpleNamespace(pid=0))
         worker.kept['c1'] = managed.KeptCorrection('c1', correction_id)
         owner.adopted[ref.session_id] = (generation, worker)
-        register_worker_execution(db, epoch=owner.epoch, execution_id='execution', session_id=ref.session_id,
-                                  generation=generation, kind='compute', adoption_secret='test-only-secret')
-        real_handover = runtime.steer_session_input
+        db.worker_executions.register(epoch=owner.epoch, execution_id='execution', session_id=ref.session_id,
+                                      generation=generation, kind='compute', adoption_secret='test-only-secret')
+        real_handover = Admissions.steer
         if handover == 'commit-then-error':
             def commit_then_error(*args, **kwargs):
                 real_handover(*args, **kwargs)
                 raise OSError('hand-over reply lost after commit')
-            monkeypatch.setattr(runtime, 'steer_session_input', commit_then_error)
-        real_confirm = runtime.confirm_steer_transfer
+            monkeypatch.setattr(Admissions, 'steer', commit_then_error)
+        real_confirm = Admissions.confirm_steer
         if handover in ('confirmation-reply-lost', 'confirmation-unwritten'):
             def confirmation_fails(*args, **kwargs):
                 if handover == 'confirmation-reply-lost':
                     real_confirm(*args, **kwargs)
                 raise sqlite3.OperationalError('database or disk is full')
-            monkeypatch.setattr(runtime, 'confirm_steer_transfer', confirmation_fails)
+            monkeypatch.setattr(Admissions, 'confirm_steer', confirmation_fails)
         if handover != 'not-consumed':
             await managed.settle_consumed(owner, ref, row, worker, ['c1'])
-        monkeypatch.setattr(runtime, 'steer_session_input', real_handover)
-        monkeypatch.setattr(runtime, 'confirm_steer_transfer', real_confirm)
+        monkeypatch.setattr(Admissions, 'steer', real_handover)
+        monkeypatch.setattr(Admissions, 'confirm_steer', real_confirm)
         lose_admission_worker(owner, row, {'epoch': owner.epoch, 'generation': generation,
                                            'execution_id': 'execution'})
-        real_settle = runtime.settle_steer_transfers
+        real_settle = Admissions.settle_transfers
 
         def fail_once(*args, **kwargs):
-            monkeypatch.setattr(runtime, 'settle_steer_transfers', real_settle)
+            monkeypatch.setattr(Admissions, 'settle_transfers', real_settle)
             raise sqlite3.OperationalError('database or disk is full')  # not retried by the store
         if handover != 'not-consumed':
-            monkeypatch.setattr(runtime, 'settle_steer_transfers', fail_once)
+            monkeypatch.setattr(Admissions, 'settle_transfers', fail_once)
         await managed._settle_transferred(owner, ref, row, worker)
         lost.set()
         raise managed.ManagedExecutionUnknown('child teardown complete')
@@ -112,9 +119,15 @@ async def test_a_transfer_the_lost_claim_never_settled_survives_an_owner_restart
         assert row['status'] == 'unknown'
         if handover != 'not-consumed':
             assert _state(db, correction) == ('terminal', 'steering')  # still in transfer
+        from gateway.config import GatewayConfig
+        from gateway.session import SessionStore
+        session_store = SessionStore(config=GatewayConfig(), sessions_dir=tmp_path / 'sessions')
+        # production: the routing store and the authority share the profile's state.db (the conftest ``owner`` shape)
+        session_store._db, session_store._persistence_beside = db, lambda pinned: pinned
         runner = SimpleNamespace(_draining=False, config=SimpleNamespace(multiplex_profiles=False),
-                                 _adapter_for_source=lambda source: None, session_store=SimpleNamespace())
-        fresh = await initialize_session_authority(runner, profile_id='owned', instance_id='fresh-owner', db=db)
+                                 _adapter_for_source=lambda source: None, session_store=session_store)
+        fresh = await initialize_session_authority(runner, profile_id='owned', instance_id='fresh-owner',
+                                             persistence=db)
         fresh.sessions['s'] = LiveSession(authority.sessions['s'].source, 'route')
         recorded = handover in ('confirmed', 'confirmation-reply-lost')
         if recorded:
@@ -122,17 +135,17 @@ async def test_a_transfer_the_lost_claim_never_settled_survives_an_owner_restart
         else:
             # Eligible for delivery, never stranded behind the unknown head: queued, or already run.
             assert _state(db, correction) in (('queued', None), ('terminal', 'completed'))
-        assert db._read_one('SELECT 1 FROM state_meta WHERE key=?', (CONFIRMED_STEER_PREFIX + correction_id,)) is None
+        assert _read_one(db, 'SELECT 1 FROM state_meta WHERE key=?', (CONFIRMED_STEER_PREFIX + correction_id,)) is None
         await fresh.resolve_unknown(ACTOR, REF, head.admission_id, row['generation'])
         await asyncio.wait_for(fresh.sessions['s'].task, 10)
-    assert _state(db, head) == ('terminal', 'interrupted')
-    assert _state(db, follower) == ('terminal', 'completed')
-    assert _state(db, correction) == ('terminal', 'interrupted' if recorded else 'completed')
-    assert heads == ['ORIGINAL']
-    # Every message delivered, each exactly as often as its outcome requires; order is not asserted
-    # (IL465010: order never blocks a send, so the follower may run before the re-delivered correction).
-    assert sorted(executed) == sorted(['FOLLOWER'] if recorded else ['CORRECTION', 'FOLLOWER'])
-    assert not fresh.steer_transfers
+        assert _state(db, head) == ('terminal', 'interrupted')
+        assert _state(db, follower) == ('terminal', 'completed')
+        assert _state(db, correction) == ('terminal', 'interrupted' if recorded else 'completed')
+        assert heads == ['ORIGINAL']
+        # Every message delivered, each exactly as often as its outcome requires; order is not asserted
+        # (IL465010: order never blocks a send, so the follower may run before the re-delivered correction).
+        assert sorted(executed) == sorted(['FOLLOWER'] if recorded else ['CORRECTION', 'FOLLOWER'])
+        assert not fresh.steer_transfers
 
 
 @pytest.mark.parametrize('mark', [None, 'this-claim', 'other-claim'])
@@ -141,36 +154,36 @@ def test_an_owner_restart_settles_only_a_confirmed_transfer_interrupted(tmp_path
     db, authority = _authority(tmp_path, monkeypatch)
     with db:
         for request_id in ('running', 'follow-up'):
-            runtime.admit_session_input(db, epoch=authority.epoch, principal_id='human', session_id='s',
-                                        request_id=request_id, payload={'text': request_id})
+            db.admissions.admit(epoch=authority.epoch, principal_id='human', session_id='s',
+                                request_id=request_id, payload={'text': request_id})
         running = claim_session_input(db, epoch=authority.epoch, session_id='s')
-        follow = find_session_admission(db, principal_id='human', session_id='s', request_id='follow-up')
-        steer_session_input(db, epoch=authority.epoch, admission_id=follow['admission_id'],
+        follow = admission_row(db.admissions.find(principal_id='human', session_id='s', request_id='follow-up'))
+        db.admissions.steer(epoch=authority.epoch, admission_id=follow['admission_id'],
                             generation=running['generation'])
         if mark is not None:
-            assert confirm_steer_transfer(db, epoch=authority.epoch, admission_id=follow['admission_id'],
-                                          generation=running['generation'])
+            assert db.admissions.confirm_steer(epoch=authority.epoch, admission_id=follow['admission_id'],
+                                               generation=running['generation'])
         if mark == 'other-claim':
-            db._execute_write(lambda conn: conn.execute(
+            raw_holder(db)._execute_write(lambda conn: conn.execute(
                 'UPDATE state_meta SET value=? WHERE key=?',
-                (runtime._json({'epoch': authority.epoch, 'generation': running['generation'] + 1}),
+                (json.dumps({'epoch': authority.epoch, 'generation': running['generation'] + 1}),
                  CONFIRMED_STEER_PREFIX + follow['admission_id'])))
-        recover_session_inputs(db, epoch=begin_runtime_epoch(db, instance_id='next'))
-        assert db._read_one('SELECT 1 FROM state_meta WHERE key=?',
+        db.admissions.recover(epoch=db.runtime.begin_epoch(instance_id='next'))
+        assert _read_one(db, 'SELECT 1 FROM state_meta WHERE key=?',
                             (CONFIRMED_STEER_PREFIX + follow['admission_id'],)) is None
-    expected = ('follow-up', 'terminal', 'interrupted') if mark == 'this-claim' else ('follow-up', 'queued', None)
-    assert _ledger(db) == [('running', 'unknown', None), expected]
+        expected = ('follow-up', 'terminal', 'interrupted') if mark == 'this-claim' else ('follow-up', 'queued', None)
+        assert _ledger(db) == [('running', 'unknown', None), expected]
 
 
 def test_a_confirmation_is_refused_for_a_row_no_longer_in_that_claims_transfer(tmp_path, monkeypatch):
     db, authority = _authority(tmp_path, monkeypatch)
     with db:
-        runtime.admit_session_input(db, epoch=authority.epoch, principal_id='human', session_id='s',
-                                    request_id='running', payload={'text': 'running'})
+        db.admissions.admit(epoch=authority.epoch, principal_id='human', session_id='s',
+                            request_id='running', payload={'text': 'running'})
         running = claim_session_input(db, epoch=authority.epoch, session_id='s')
-        assert not confirm_steer_transfer(db, epoch=authority.epoch, admission_id=running['admission_id'],
-                                          generation=running['generation'])
-        assert db._read_one('SELECT 1 FROM state_meta WHERE key=?',
+        assert not db.admissions.confirm_steer(epoch=authority.epoch, admission_id=running['admission_id'],
+                                               generation=running['generation'])
+        assert _read_one(db, 'SELECT 1 FROM state_meta WHERE key=?',
                             (CONFIRMED_STEER_PREFIX + running['admission_id'],)) is None
 
 
@@ -212,6 +225,6 @@ async def test_a_refused_resolution_of_a_running_claim_leaves_its_buffered_steer
         finally:
             release.set()
             await asyncio.wait_for(authority.sessions['s'].task, 10)
-    assert drained == ['ACTIVE_CORRECTION']
-    assert ran == ['running']
-    assert _ledger(db) == [('running', 'terminal', 'completed'), ('correction', 'terminal', 'steered')]
+        assert drained == ['ACTIVE_CORRECTION']
+        assert ran == ['running']
+        assert _ledger(db) == [('running', 'terminal', 'completed'), ('correction', 'terminal', 'steered')]

@@ -4,7 +4,6 @@ import asyncio
 from contextlib import closing
 import json
 import os
-from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -40,7 +39,7 @@ def owner(tmp_path, monkeypatch):
         await connection.close()
         await dashboard.close()
         store.close_all_db_handles()
-    yield SimpleNamespace(authority=authority, db=authority.db, connection=connection, close=close, home=tmp_path)
+    yield SimpleNamespace(authority=authority, db=authority.persistence, connection=connection, close=close, home=tmp_path)
 
 
 def _board():
@@ -76,25 +75,50 @@ def _complete(params):
 
 def _settle(authority, sid):
     """Run the queued card turn to completion in the store, as a finished review would leave it."""
-    from hermes_state_runtime import claim_session_input, settle_session_input
-    claimed = claim_session_input(authority.db, epoch=authority.epoch, session_id=sid)
-    settle_session_input(authority.db, epoch=authority.epoch, admission_id=claimed['admission_id'],
-                         generation=claimed['generation'], outcome='completed')
+    from tests.fixtures.storage_seed import settle_claim
+    store = authority.persistence
+    settle_claim(store, store.admissions.claim(epoch=authority.epoch, session_id=sid))
+
+
+def _messages(db, sid):
+    from tests.fixtures.storage_read import transcript_rows
+    return transcript_rows(db, sid)
 
 
 def _transcript(db, sid):
-    return [(m['role'], m.get('content'), m.get('tool_calls')) for m in db.get_messages(sid)]
+    return [(m['role'], m.get('content'), m.get('tool_calls')) for m in _messages(db, sid)]
+
+
+def _append(db, sid, role, content, **fields):
+    from tests.fixtures.storage_seed import seed_messages
+    seed_messages(db, sid, {'role': role, 'content': content, **fields})
+
+
+def _admissions(db, sid):
+    from gateway.session_authority import admission_row
+    return [admission_row(record) for record in db.admissions.list(session_id=sid, pending_only=False)]
 
 
 def _admitted_text(db, sid):
-    from hermes_state_runtime import list_session_admissions
-    [row] = list_session_admissions(db, session_id=sid, pending_only=False)
+    [row] = _admissions(db, sid)
     return row['payload']['text']
 
 
 def _receipt(db, sid):
-    from hermes_state_local import local_receipt
-    return local_receipt(db, sid)
+    """The session's creation receipt as stored (``review_seed`` is a key of it no verb returns raw)."""
+    from persistence.sqlite.authority._local import local_receipt
+    from tests.fixtures.storage_holder import raw_holder
+    return local_receipt(raw_holder(db), sid)
+
+
+def _conversation(db, sid):
+    from tests.fixtures.storage_read import conversation
+    return conversation(db, sid)
+
+
+def _owner_db(db):
+    from persistence_assembly import store_location
+    return (store_location(db.scope) or db.scope.profile_dir).resolve()
 
 
 async def _source_review(owner, *, settle=True, complete=True, messages=True):
@@ -104,11 +128,11 @@ async def _source_review(owner, *, settle=True, complete=True, messages=True):
     params = _claim_review(spec)
     sid = (await run_task(owner.connection, params))['session_id']
     if messages:
-        owner.db.append_message(sid, 'user', 'work kanban task ' + spec)
-        owner.db.append_message(sid, 'assistant', None, tool_calls=[{'id': 'c1', 'type': 'function',
+        _append(owner.db, sid, 'user', 'work kanban task ' + spec)
+        _append(owner.db, sid, 'assistant', None, tool_calls=[{'id': 'c1', 'type': 'function',
             'function': {'name': 'kanban_show', 'arguments': '{}'}}])
-        owner.db.append_message(sid, 'tool', '{"task": "spec"}', tool_call_id='c1', tool_name='kanban_show')
-        owner.db.append_message(sid, 'assistant', f'{_SENTINEL}: the spec needs a retry budget')
+        _append(owner.db, sid, 'tool', '{"task": "spec"}', tool_call_id='c1', tool_name='kanban_show')
+        _append(owner.db, sid, 'assistant', f'{_SENTINEL}: the spec needs a retry budget')
     if settle:
         _settle(owner.authority, sid)
     if complete:
@@ -137,10 +161,11 @@ def test_review_inherits_the_named_spec_review_conversation_once(owner):
             assert text.startswith(f'work kanban task {impl}\n\n')
             assert 'ended before this run' in text and f"task {impl} run {params['run_id']}" in text
             assert 'fresh verdict' in text
-            row = owner.db.get_session(dest)
+            from tests.fixtures.storage_read import session_row
+            row = session_row(owner.db, dest)
             assert row['parent_session_id'] is None and row['message_count'] == 4
             # The worker's first-turn read, turn recovery and the goal loop all re-read this.
-            assert _SENTINEL in json.dumps(owner.db.get_messages_as_conversation(dest))
+            assert _SENTINEL in json.dumps(_conversation(owner.db, dest))
         finally:
             await owner.close()
     asyncio.run(scenario())
@@ -161,7 +186,7 @@ def test_busy_or_running_source_is_described_as_a_snapshot(owner):
             assert 'snapshot' in text and 'may still be active' in text and str(seed['boundary']) in text
             assert 'ended' not in text and 'closed' not in text
             # The source keeps going; a retry neither copies the new rows nor rewords the note.
-            owner.db.append_message(src, 'assistant', 'LATE_ROW')
+            _append(owner.db, src, 'assistant', 'LATE_ROW')
             retry = await run_task(owner.connection, params)
             assert retry['session_id'] == dest and 'LATE_ROW' not in json.dumps(_transcript(owner.db, dest))
             assert _admitted_text(owner.db, dest) == text
@@ -177,15 +202,16 @@ def test_settled_source_under_a_transcript_guard_is_a_recorded_snapshot(owner, g
     from gateway.session_kanban import run_task
 
     acquire, release = {
-        'turn_lease': (owner.db.try_acquire_session_turn_lease, owner.db.release_session_turn_lease),
-        'compression_lock': (owner.db.try_acquire_compression_lock, owner.db.release_compression_lock),
+        'turn_lease': (owner.db.coordination.try_acquire_turn_lease, owner.db.coordination.release_turn_lease),
+        'compression_lock': (owner.db.coordination.try_acquire_compression_lock,
+                             owner.db.coordination.release_compression_lock),
     }[guard]
 
     async def scenario():
         src = None
         try:
             spec, _params, src = await _source_review(owner)
-            assert acquire(src, 'held-source-guard')
+            assert acquire(session_id=src, holder='held-source-guard')
             impl = _handed_off('impl', {'reviewer_context': 'continue', 'review_continues_task': spec})
             params = _claim_review(impl)
             first = await run_task(owner.connection, params)
@@ -199,13 +225,13 @@ def test_settled_source_under_a_transcript_guard_is_a_recorded_snapshot(owner, g
             assert 'ended' not in text and 'closed' not in text
             assert f"task {impl} run {params['run_id']}" in text and 'fresh verdict' in text
             # A retry returns the stored record: no second copy, no rewording.
-            owner.db.append_message(src, 'assistant', 'LATE_ROW')
+            _append(owner.db, src, 'assistant', 'LATE_ROW')
             assert await run_task(owner.connection, params) == first
             assert 'LATE_ROW' not in json.dumps(_transcript(owner.db, dest))
             assert _admitted_text(owner.db, dest) == text
         finally:
             if src is not None:
-                release(src, 'held-source-guard')
+                release(session_id=src, holder='held-source-guard')
             await owner.close()
     asyncio.run(scenario())
 
@@ -234,12 +260,12 @@ def test_empty_source_and_unavailable_sources_review_cold_but_admit(owner):
                 forged = _claim_review(other)
                 with _board() as conn, kb.write_txn(conn):
                     kb._append_event(conn, other, 'owner_admitted', dict(marker, db=marker['db'] or str(
-                        Path(owner.db.db_path).resolve()), request_id='kanban:x'), run_id=forged['run_id'])
+                        _owner_db(owner.db)), request_id='kanban:x'), run_id=forged['run_id'])
                 _complete(forged)
                 card = _handed_off('cold-' + reason, {'reviewer_context': 'continue', 'review_continues_task': other})
                 dest = (await run_task(owner.connection, _claim_review(card)))['session_id']
                 assert _receipt(owner.db, dest)['review_seed'] == {'outcome': 'unavailable', 'reason': reason}
-                assert owner.db.get_messages(dest) == []
+                assert _messages(owner.db, dest) == []
         finally:
             await owner.close()
     asyncio.run(scenario())
@@ -254,7 +280,7 @@ def test_no_opt_in_review_is_unchanged(owner):
             plain = _handed_off('plain', {'tests_run': ['x']})
             params = _claim_review(plain)
             dest = (await run_task(owner.connection, params))['session_id']
-            assert 'review_seed' not in _receipt(owner.db, dest) and owner.db.get_messages(dest) == []
+            assert 'review_seed' not in _receipt(owner.db, dest) and _messages(owner.db, dest) == []
             assert _admitted_text(owner.db, dest) == f'work kanban task {plain}'
         finally:
             await owner.close()
@@ -264,7 +290,7 @@ def test_no_opt_in_review_is_unchanged(owner):
 def test_admission_failure_after_seed_retries_without_a_second_copy(owner, monkeypatch):
     from gateway.session_kanban import run_task
     from hermes_cli import kanban_db as kb
-    from hermes_state_runtime import RuntimeStoreError
+    from persistence.core.errors import AuthorityRefusal
 
     async def scenario():
         try:
@@ -275,10 +301,10 @@ def test_admission_failure_after_seed_retries_without_a_second_copy(owner, monke
 
             def crash(conn, task_id, kind, *args, **kwargs):
                 if kind == 'owner_admitted':
-                    raise RuntimeStoreError('storage_unavailable')
+                    raise AuthorityRefusal('storage_unavailable')
                 return real(conn, task_id, kind, *args, **kwargs)
             monkeypatch.setattr(kb, '_append_event', crash)
-            with pytest.raises(RuntimeStoreError):
+            with pytest.raises(AuthorityRefusal):
                 await run_task(owner.connection, params)
             monkeypatch.setattr(kb, '_append_event', real)
             dest = (await run_task(owner.connection, params))['session_id']
@@ -313,11 +339,11 @@ def test_unanswered_verdict_call_at_the_source_tail_is_repaired_not_replayed(own
     async def scenario():
         try:
             spec, _params, src = await _source_review(owner)
-            owner.db.append_message(src, 'assistant', None, tool_calls=[{'id': 'v1', 'type': 'function',
+            _append(owner.db, src, 'assistant', None, tool_calls=[{'id': 'v1', 'type': 'function',
                 'function': {'name': 'kanban_complete', 'arguments': '{"summary": "spec ok"}'}}])
             impl = _handed_off('impl', {'reviewer_context': 'continue', 'review_continues_task': spec})
             dest = (await run_task(owner.connection, _claim_review(impl)))['session_id']
-            history = canonicalize_replay_history(owner.db.get_messages_as_conversation(dest))
+            history = canonicalize_replay_history(_conversation(owner.db, dest))
             answered = {m.get('tool_call_id') for m in history if m['role'] == 'tool'}
             calls = [c['id'] for m in history if m['role'] == 'assistant' for c in m.get('tool_calls') or ()]
             assert set(calls) <= answered, 'every replayed call is answered (or stubbed), none left to run'
@@ -337,7 +363,7 @@ def test_two_cards_continuing_one_review_get_independent_copies(owner):
             for title in ('impl-1', 'impl-2'):
                 card = _handed_off(title, {'reviewer_context': 'continue', 'review_continues_task': spec})
                 dests.append((await run_task(owner.connection, _claim_review(card)))['session_id'])
-            owner.db.append_message(dests[0], 'assistant', 'ONLY_IN_FIRST')
+            _append(owner.db, dests[0], 'assistant', 'ONLY_IN_FIRST')
             assert _transcript(owner.db, dests[1]) == _transcript(owner.db, src)
             assert 'ONLY_IN_FIRST' not in json.dumps(_transcript(owner.db, src))
         finally:
@@ -363,7 +389,7 @@ def _restart(owner, monkeypatch):
         await dashboard.close()
         store.close_all_db_handles()
         await previous()
-    return SimpleNamespace(authority=authority, db=authority.db, connection=connection, close=close, home=owner.home)
+    return SimpleNamespace(authority=authority, db=authority.persistence, connection=connection, close=close, home=owner.home)
 
 
 @pytest.mark.parametrize('crash', ['before_seed', 'after_seed'])
@@ -371,10 +397,10 @@ def test_crash_between_session_creation_and_admission_retries_to_the_no_crash_pa
     """The owner dies after creating the review session, before (or just after) seeding it; the
     retry of the same attempt on a restarted owner reuses that session, seeds once and admits
     exactly what an undisturbed attempt admits; the card then completes once."""
-    import hermes_state_review_seed
     from gateway.session_kanban import run_task
     from hermes_cli import kanban_db as kb
-    from hermes_state_runtime import RuntimeStoreError, list_session_admissions
+    from persistence.core.errors import AuthorityRefusal
+    from persistence.sqlite.conversation._store import review_seed  # the verb imports it at call time
 
     async def scenario():
         nonlocal owner
@@ -386,30 +412,30 @@ def test_crash_between_session_creation_and_admission_retries_to_the_no_crash_pa
             impl = _handed_off('impl', {'reviewer_context': 'continue', 'review_continues_task': spec})
             params = _claim_review(impl)
             seeded = []
-            real_seed, real_append = hermes_state_review_seed.seed_review_continuity, kb._append_event
+            real_seed, real_append = review_seed.seed_review_continuity, kb._append_event
 
             def die_before_seed(*args, **kwargs):
-                raise RuntimeStoreError('storage_unavailable')
+                raise AuthorityRefusal('storage_unavailable')
 
             def die_before_admission(conn, task_id, kind, *args, **kwargs):
                 if kind == 'owner_admitted':
-                    raise RuntimeStoreError('storage_unavailable')
+                    raise AuthorityRefusal('storage_unavailable')
                 return real_append(conn, task_id, kind, *args, **kwargs)
             if crash == 'before_seed':
-                monkeypatch.setattr(hermes_state_review_seed, 'seed_review_continuity', die_before_seed)
+                monkeypatch.setattr(review_seed, 'seed_review_continuity', die_before_seed)
             else:
                 monkeypatch.setattr(kb, '_append_event', die_before_admission)
-            with pytest.raises(RuntimeStoreError):
+            with pytest.raises(AuthorityRefusal):
                 await run_task(owner.connection, params)
-            monkeypatch.setattr(hermes_state_review_seed, 'seed_review_continuity', real_seed)
+            monkeypatch.setattr(review_seed, 'seed_review_continuity', real_seed)
             monkeypatch.setattr(kb, '_append_event', real_append)
-            from gateway.session_local_recovery import local_identity
+            from persistence.sqlite._state.keys import local_identity  # the LOCAL creation receipt's session id
             request_id = 'kanban:' + json.dumps(['owned', impl, params['run_id']], separators=(',', ':'))
             dest = local_identity(owner.authority.profile_id, 'owner', request_id)
-            assert owner.db.get_session(dest) is not None, 'the crash left the created session behind'
+            assert owner.db.sessions.get(dest) is not None, 'the crash left the created session behind'
             assert ('review_seed' in _receipt(owner.db, dest)) == (crash == 'after_seed')
-            assert len(owner.db.get_messages(dest)) == (0 if crash == 'before_seed' else 4)
-            assert list_session_admissions(owner.db, session_id=dest, pending_only=False) == []
+            assert len(_messages(owner.db, dest)) == (0 if crash == 'before_seed' else 4)
+            assert _admissions(owner.db, dest) == []
             before_retry = _receipt(owner.db, dest).get('review_seed')
 
             owner = _restart(owner, monkeypatch)
@@ -417,7 +443,7 @@ def test_crash_between_session_creation_and_admission_retries_to_the_no_crash_pa
             def counted(*args, **kwargs):
                 seeded.append(kwargs['session_id'])
                 return real_seed(*args, **kwargs)
-            monkeypatch.setattr(hermes_state_review_seed, 'seed_review_continuity', counted)
+            monkeypatch.setattr(review_seed, 'seed_review_continuity', counted)
             first = await run_task(owner.connection, params)
             again = await run_task(owner.connection, params)
             assert first['session_id'] == again['session_id'] == dest and again == first
@@ -428,8 +454,8 @@ def test_crash_between_session_creation_and_admission_retries_to_the_no_crash_pa
             twin_seed = _receipt(owner.db, twin_dest)['review_seed']
             assert {k: v for k, v in seed.items() if k != 'dest_last_row'} == {
                 k: v for k, v in twin_seed.items() if k != 'dest_last_row'}
-            [admitted] = list_session_admissions(owner.db, session_id=dest, pending_only=False)
-            [twin_admitted] = list_session_admissions(owner.db, session_id=twin_dest, pending_only=False)
+            [admitted] = _admissions(owner.db, dest)
+            [twin_admitted] = _admissions(owner.db, twin_dest)
             normal = lambda payload, p: json.loads(json.dumps(payload).replace(p['task_id'], 'TASK').replace(
                 f"run {p['run_id']}", 'run RUN').replace(f'"run_id": {p["run_id"]}', '"run_id": "RUN"'))
             assert normal(admitted['payload'], params) == normal(twin_admitted['payload'], twin)

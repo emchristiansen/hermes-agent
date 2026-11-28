@@ -3,10 +3,10 @@
 ``ThreadPoolExecutor.submit`` queues the work item BEFORE it grows the pool, so a worker-thread start
 that fails raises out of ``submit`` while the item stays queued for a surviving worker. Treating that
 exception as "not admitted" released the unit's writer lifetime, dropped its record and reported a
-rejection, and the surviving worker then ran the child anyway: the stop closed the shared SessionDB
+rejection, and the surviving worker then ran the child anyway: the stop closed the shared store
 under it. The dispatcher and the worker now race on a one-shot claim: a revoked unit never runs, and a
 unit a worker already started stays dispatched and counted. Real executor, dispatch, child agent,
-SessionDB and stop; only one thread start fails and the model call is held.
+store and stop; only one thread start fails and the model call is held.
 """
 
 from __future__ import annotations
@@ -19,7 +19,8 @@ from unittest.mock import patch
 import pytest
 
 from tests.gateway.restart_test_helpers import make_restart_runner
-from tests.gateway.test_shutdown_async_delegation_writers import _make_agent, _probe_tools_only
+from tests.gateway.test_shutdown_async_delegation_writers import (_integrity_check, _make_agent, _observe_store,
+                                                                    _probe_tools_only, _shared_holder)
 from tools import async_delegation as ad
 
 
@@ -51,26 +52,25 @@ async def test_a_unit_whose_submit_raised_after_enqueue_never_writes_uncounted(
         monkeypatch, tmp_path, worker_starts_first):
     from contextlib import ExitStack
 
-    from hermes_state_registry import close_all
+    from persistence_assembly import close_all_stores as close_all
     from tools.delegate_tool import _open_child_session_db
     child, db = _make_agent(monkeypatch, tmp_path)
-    assert _open_child_session_db(SimpleNamespace(_session_db=db)) is db  # the child writes the shared DB
+    shared = _shared_holder(db)
+    child_store = _open_child_session_db(SimpleNamespace(_session_db=db))
+    assert _shared_holder(child_store) is shared  # the child writes the shared store
+    child_store.close()
     child.context_compressor.threshold_tokens = 10**9
     first_entered, first_release = threading.Event(), threading.Event()
     child_entered, child_release = threading.Event(), threading.Event()
     closes, writes = [], []
-    real_write, real_close = db._execute_write, db.close
 
-    def observed_write(fn, *a, **kw):
+    def observed_write(_holder):
         writes.append({"after_close": bool(closes), "thread": threading.current_thread().name})
-        return real_write(fn, *a, **kw)
 
-    def observed_close(*a, **kw):
+    def observed_close(_holder):
         closes.append(ad.join_workers(0))
-        return real_close(*a, **kw)
 
-    monkeypatch.setattr(db, "_execute_write", observed_write)
-    monkeypatch.setattr(db, "close", observed_close)
+    _observe_store(monkeypatch, tmp_path / "state.db", observed_write, observed_close)
 
     def first():
         first_entered.set()
@@ -122,7 +122,7 @@ async def test_a_unit_whose_submit_raised_after_enqueue_never_writes_uncounted(
             runner._restart_drain_timeout = 0.0
             runner._session_db = db
             await runner.stop()
-            closed_at_stop = db._conn is None
+            closed_at_stop = shared._conn is None
         finally:
             first_release.set()
             child_release.set()

@@ -91,26 +91,29 @@ def compress_review(home, card, receipt):
     in the closed parent. Only the summary text is the fixture's; publication is the store's own."""
     from agent.context_compressor import SUMMARY_PREFIX
     from hermes_cli.kanban_db_connect import connect
-    from hermes_state import SessionDB
+    from persistence.conversation.lineage import CompressionChild
+    from persistence.conversation.messages import NewMessage
+    from persistence_assembly import open_persistence, profile_scope
     with closing(connect(board='owned')) as conn:
         sid = json.loads(conn.execute("SELECT payload FROM task_events WHERE task_id=? AND kind='owner_admitted' "
                                       "ORDER BY id DESC LIMIT 1", (card,)).fetchone()[0])['session_id']
-    db = SessionDB(db_path=home / 'state.db')
+    db = open_persistence(profile_scope(home=home))
     try:
-        original = db.get_messages_as_conversation(sid)
+        original = [message.as_openai_message() for message in db.messages.read_conversation(sid)]
         # A's own prompt turn is the pre-compaction-only row: the summary stands in for it.
         assert original[0]['role'] == 'user' and f'work kanban task {card}' in json.dumps(original[0]), original
         assert f'work kanban task {card}' not in json.dumps(original[1:]), original
         tail = original[1:]  # the sentinel turn with its verdict call, the call's result, the final reply
         handoff = [{'role': 'user', 'content': f'{SUMMARY_PREFIX}\n{COMPACTION_MARK}: the spec was read.'}, *tail]
-        assert db.try_acquire_compression_lock(sid, 'probe-compaction')
+        assert db.coordination.try_acquire_compression_lock(session_id=sid, holder='probe-compaction')
         try:
-            db.publish_compression_child(parent_session_id=sid, child_session_id=sid + '-compacted', source='cli',
-                                         messages=handoff, compression_lock_holder='probe-compaction')
+            db.lineage.publish_compression_child(sid, CompressionChild(session_id=sid + '-compacted', source='cli'),
+                                                 [NewMessage.from_live(message) for message in handoff],
+                                                 compression_lock_holder='probe-compaction')
         finally:
-            db.release_compression_lock(sid, 'probe-compaction')
+            db.coordination.release_compression_lock(session_id=sid, holder='probe-compaction')
         receipt.update(a_session=sid, a_compacted=sid + '-compacted', a_original_rows=len(original),
-                       a_tip_rows=len(db.get_messages(sid + '-compacted')))
+                       a_tip_rows=len(db.messages.read_transcript(sid + '-compacted')))
     finally:
         db.close()
 
@@ -172,9 +175,9 @@ def review_continue(peer, home, workspace, receipt, clients, wait_for):
                                         (b, b_run)).fetchone()[0])['session_id']
     import sqlite3
     with closing(sqlite3.connect((home / 'state.db').as_uri() + '?mode=ro', uri=True)) as db:
-        from hermes_state_local import POLICY_PREFIX
+        from tests.fixtures.storage_holder import policy_key
         receipt['b_seed'] = json.loads(db.execute('SELECT value FROM state_meta WHERE key=?',
-                                                  (POLICY_PREFIX + b_sid,)).fetchone()[0]).get('review_seed')
+                                                  (policy_key(b_sid),)).fetchone()[0]).get('review_seed')
         receipt['b_rows'] = [list(r) for r in db.execute(
             'SELECT session_id, role, active, compacted, substr(coalesce(content, \'\'), 1, 80) FROM messages '
             'WHERE session_id=? OR session_id IN (SELECT id FROM sessions WHERE parent_session_id=?) ORDER BY id', (b_sid, b_sid))]

@@ -1,14 +1,36 @@
 """TITLE-CANCEL-01 regression (review6658 probe test_review_cancelled_title_fence.py, sha256 b51b3503..., adopted unchanged
-except this docstring): a cancelled retirement's title fence must not fence the re-served successor. The trace pauses at
-``join_title_upgrades_under``'s ``if fence and live == 0`` line (123), between the completed join and the fence publication."""
+except this docstring and its port onto the storage interface): a cancelled retirement's title fence must not fence the
+re-served successor. The trace pauses at ``join_title_upgrades_under``'s ``if fence and live == 0`` line, between the
+completed join and the fence publication. The probe named that line by its absolute number (123), which the candidate's
+``agent/title_generator.py`` has moved; it is now found by content (as the schedules variant does), the same line."""
 import asyncio
+import inspect
 import json
 import os
 import threading
 import sys
 
+from persistence_assembly import store_location
+from tests.fixtures.storage_seed import seed_session
 from tests.gateway.test_hosted_group_members import _gateway
 import pytest
+
+
+@pytest.fixture(autouse=True)
+def _voice_modes_in_the_test_home(tmp_path, monkeypatch):
+    """``GatewayRunner._VOICE_MODE_PATH`` is bound from the process home when ``gateway.run`` is first imported; a file
+    collected earlier in the session that imports it at module level binds it outside this test's home, and every
+    ``GatewayRunner()`` here then trips the home I/O guard. Pin it under this test's own directory (local helper until
+    the shared gateway fixtures do it; see the tB log REQUEST)."""
+    from gateway.run import GatewayRunner
+    monkeypatch.setattr(GatewayRunner, '_VOICE_MODE_PATH', tmp_path / 'gateway_voice_mode.json')
+
+
+def _fence_line(fn):
+    lines, first = inspect.getsourcelines(fn)
+    hits = [first + i for i, line in enumerate(lines) if 'if fence and live == 0:' in line]
+    assert len(hits) == 1, hits
+    return hits[0]
 
 
 @pytest.mark.parametrize('cancel_first', [False, True], ids=['joined-control', 'cancelled-retirement'])
@@ -25,11 +47,12 @@ def test_cancelled_retirement_cannot_fence_a_successfully_reserved_successor(tmp
     armed = threading.Event()
     release_title = threading.Event()
     caught = []
+    fence_line = _fence_line(tg.join_title_upgrades_under)
     def trace(frame, event, arg):
         if frame.f_code is not tg.join_title_upgrades_under.__code__:
             return None
         if (event == 'line' and armed.is_set() and not at_fence.is_set()
-                and frame.f_lineno == 123):
+                and frame.f_lineno == fence_line):
             caught.append(threading.get_ident())
             at_fence.set()
             assert resume.wait(20)
@@ -43,7 +66,7 @@ def test_cancelled_retirement_cannot_fence_a_successfully_reserved_successor(tmp
             home = homes['alpha']
             old = runner.session_authorities.for_home(home)
             writer = threading.Thread(target=release_title.wait, name='auto-title', daemon=True)
-            tg._UPGRADE_STORES[writer] = str(old.db.db_path)
+            tg._UPGRADE_STORES[writer] = str(store_location(old.persistence.scope))
             tg.start_title_upgrade(writer)
             release_title.set()
             writer.join(5)
@@ -74,10 +97,11 @@ def test_cancelled_retirement_cannot_fence_a_successfully_reserved_successor(tmp
                     return 'Successor model title witness'
                 monkeypatch.setattr(tg, 'generate_title', title_model)
                 from gateway.session_authorities import owner_scope
-                successor.db.create_session('successor-title-probe', source='test')
+                seed_session(successor.persistence, 'successor-title-probe', 'test')
                 with owner_scope(successor):
-                    new_title = tg.maybe_auto_title(successor.db, 'successor-title-probe',
-                                                    'Investigate cancelled profile retirement')
+                    new_title = tg.maybe_auto_title(successor.persistence, 'successor-title-probe',
+                                                    'Investigate cancelled profile retirement',
+                                                    persistence=successor.persistence)
                 assert new_title is not None
                 if new_title.ident is not None:
                     new_title.join(5)

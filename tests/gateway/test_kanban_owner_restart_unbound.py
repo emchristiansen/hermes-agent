@@ -29,8 +29,8 @@ from hermes_cli.kanban_db_retry_policy import KANBAN_OWNER_RESTART_EXIT_CODE
 from hermes_cli.kanban_owner_recovery import owner_attempt_provably_over, owner_reclaim_blocked
 from hermes_cli.process_identity import worker_birth
 from hermes_cli.quiet_single_query import KANBAN_WORKER_EXIT_TRAILER
-from hermes_state_runtime import get_session_admission
-from tests.gateway.test_kanban_owner_restart_durable import SID, _bind_worker, _owner, _start_turn
+from persistence_assembly import store_location
+from tests.gateway.test_kanban_owner_restart_durable import SID, _bind_worker, _owner, _start_turn, get_session_admission
 from tests.hermes_cli.test_kanban_owner_restart_result import _dead_pid
 
 OWNER_RESTART = KANBAN_OWNER_RESTART_EXIT_CODE
@@ -54,7 +54,9 @@ def _board(tmp_path, monkeypatch, *, register_worker):
     from types import SimpleNamespace
     from gateway.config import GatewayConfig
     from gateway.session import SessionStore
-    from hermes_state_local import POLICY_PREFIX
+    from persistence_assembly import open_persistence, profile_scope
+    from tests.fixtures.storage_holder import policy_key, raw_holder
+    from tests.fixtures.storage_seed import seed_session
     monkeypatch.setenv('HERMES_HOME', str(tmp_path))
     monkeypatch.setenv('HERMES_KANBAN_HOME', str(tmp_path))
     monkeypatch.setenv('HERMES_KANBAN_CRASH_GRACE_SECONDS', '0')
@@ -70,24 +72,28 @@ def _board(tmp_path, monkeypatch, *, register_worker):
         kbd._set_worker_pid(conn, tid, _dead_pid())  # its spawned submitter, gone by the sweep
     board_db = conn.execute('PRAGMA database_list').fetchone()[2]
     params = {'board': 'default', 'task_id': tid, 'run_id': task.current_run_id, 'claim_lock': task.claim_lock}
+    persistence = open_persistence(profile_scope(home=tmp_path))
     store = SessionStore(tmp_path / 'sessions', GatewayConfig())
-    runner = SimpleNamespace(_session_db=store._db, session_store=store, _draining=False,
+    store._db = persistence  # production: the routing store and the authority share the profile's state.db
+    runner = SimpleNamespace(_session_db=persistence, session_store=store, _draining=False,
                              _adapter_for_source=lambda source: None)
-    store._db.create_session(SID, source='test')
+    seed_session(persistence, SID, 'test')
     context = dict(params, db=board_db)
-    store._db._execute_write(lambda c: c.execute('INSERT INTO state_meta(key,value) VALUES (?,?)', (
-        POLICY_PREFIX + SID, json.dumps({'session_id': SID, 'profile_id': 'p', 'principal_id': 'kanban', 'request_id': 'attempt',
-                                         'entry': {'session_id': SID}, 'policy': {'kanban_json': json.dumps(context)}}))))
+    raw_holder(persistence)._execute_write(lambda c: c.execute('INSERT INTO state_meta(key,value) VALUES (?,?)', (
+        policy_key(SID), json.dumps({'session_id': SID, 'profile_id': 'p', 'principal_id': 'kanban', 'request_id': 'attempt',
+                                     'route': SID, 'entry': {'session_id': SID},
+                                     'policy': {'kanban_json': json.dumps(context)}}))))
     yield store, runner, conn, params, board_db
     conn.close()
     store.close_all_db_handles()
+    persistence.close()
 
 
 def _admitted(conn, store, params, *, owner_pid, owner_birth):
     """The owner's ``owner_admitted`` marker on the run, as ``session_kanban.run_task`` writes it."""
     with kb.write_txn(conn):
         kb._append_event(conn, params['task_id'], 'owner_admitted', {
-            'db': str(store._db.db_path), 'session_id': SID, 'request_id': 'attempt',
+            'db': str(store_location(store._db.scope).resolve()), 'session_id': SID, 'request_id': 'attempt',
             'pid': owner_pid, 'birth': owner_birth}, run_id=params['run_id'])
 
 

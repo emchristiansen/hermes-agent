@@ -329,11 +329,11 @@ async def test_a_refused_admission_whose_release_fails_stays_refused_and_owed(tm
     from gateway.config import GatewayConfig
     from gateway.session import SessionStore
     from gateway.session_authority import initialize_session_authority
-    from hermes_state import SessionDB
+    from persistence_assembly import open_persistence, profile_scope
     from tests.gateway.test_api_unknown_resolution import _AUTH_HEADERS, _adapter, _runs_client
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     sessions = SessionStore(tmp_path / "sessions", GatewayConfig())
-    db = SessionDB(tmp_path / "state.db")
+    db = open_persistence(profile_scope(home=tmp_path))
     executed = []
 
     async def answer(event):
@@ -343,13 +343,15 @@ async def test_a_refused_admission_whose_release_fails_stays_refused_and_owed(tm
         return "ACK"
 
     runner = SimpleNamespace(_session_db=db, session_store=sessions, _draining=False, _handle_message=answer)
-    authority = await initialize_session_authority(runner, profile_id="default", instance_id="release-owner")
+    authority = await initialize_session_authority(runner, profile_id="default", instance_id="release-owner",
+                                                   persistence=db)
     adapter = _adapter(runner, db)
     runner._adapter_for_source = lambda source: adapter
     adapter._run_idempotency_store.close()
     store = adapter._run_idempotency_store = RunIdempotencyStore(str(tmp_path / "idem.db"))
     denied = _deny_deletes(store._conn, 1)
-    monkeypatch.setattr(SessionDB, "_WRITE_PATIENCE_S", 0.3)
+    from tests.fixtures.storage_holder import raw_holder
+    monkeypatch.setattr(raw_holder(db), "_WRITE_PATIENCE_S", 0.3)
     client = _runs_client(adapter)
     await client.start_server()
     headers = {**_AUTH_HEADERS, "Idempotency-Key": "refused-owed"}
@@ -381,7 +383,7 @@ async def test_a_refused_admission_whose_release_fails_stays_refused_and_owed(tm
         await client.close()
         adapter._response_store.close()
         await store.aclose()
-        authority.db.close()
+        authority.persistence.close()
         sessions.close_all_db_handles()
 
 

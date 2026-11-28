@@ -24,9 +24,8 @@ from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_dispatch as kbd
 from hermes_cli import kanban_db_workspace as ws
 from hermes_cli.kanban_db_retry_policy import KANBAN_OWNER_RESTART_EXIT_CODE
-from hermes_state_runtime import get_session_admission
 from tests.gateway.test_kanban_completion_workspace import _ended_process_identity
-from tests.gateway.test_kanban_owner_restart_durable import _owner, _start_turn
+from tests.gateway.test_kanban_owner_restart_durable import _owner, _start_turn, get_session_admission
 
 pytest_plugins = ('tests.gateway.test_kanban_owner_restart_durable',)  # its ``card`` fixture
 

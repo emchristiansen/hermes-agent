@@ -29,8 +29,8 @@ def _boundary(agent):
     return messages[-1]['content'] if messages[-1]['role'] == 'user' else None
 
 
-def _status(db, request_id):
-    return next((status, outcome) for rid, status, outcome in _ledger(db) if rid == request_id)
+def _status(store, request_id):
+    return next((status, outcome) for rid, status, outcome in _ledger(store) if rid == request_id)
 
 
 class HeldTurn:
@@ -64,25 +64,25 @@ async def _pass_done(authority, session_id='s'):
     await live.steering
 
 
-async def _transferred(db, request_id):
-    await async_wait_until(lambda: _status(db, request_id) == ('terminal', 'steering'), timeout=10,
+async def _transferred(store, request_id):
+    await async_wait_until(lambda: _status(store, request_id) == ('terminal', 'steering'), timeout=10,
                            what=f'{request_id} to transfer to the running turn')
 
 
 @pytest.mark.asyncio
 async def test_a_busy_prompt_steers_into_the_running_turn_without_any_steer_request(tmp_path, monkeypatch):
     db, authority = _authority(tmp_path, monkeypatch)
-    interactive(db)
+    interactive(authority.persistence)
     turn = HeldTurn(monkeypatch)
     with db:
         await _submit(authority, 'running')
         await asyncio.wait_for(turn.running.wait(), 30)
         await _submit(authority, 'follow-up', 'and the staging logs')
-        await _transferred(db, 'follow-up')
+        await _transferred(authority.persistence, 'follow-up')
         turn.boundary.set()
         await _drained(authority)
     assert turn.ran == ['running'], 'never its own turn after the running one'
-    assert _ledger(db) == [('running', 'terminal', 'completed'), ('follow-up', 'terminal', 'steered')]
+    assert _ledger(authority.persistence) == [('running', 'terminal', 'completed'), ('follow-up', 'terminal', 'steered')]
     [content] = turn.taken
     assert 'and the staging logs' in content
 
@@ -90,20 +90,20 @@ async def test_a_busy_prompt_steers_into_the_running_turn_without_any_steer_requ
 @pytest.mark.asyncio
 async def test_a_prompt_admitted_before_the_turn_adopted_its_agent_steers_at_adoption(tmp_path, monkeypatch):
     db, authority = _authority(tmp_path, monkeypatch)
-    interactive(db)
+    interactive(authority.persistence)
     turn = HeldTurn(monkeypatch, adopt_late=True)
     with db:
         await _submit(authority, 'running')
         await asyncio.wait_for(turn.running.wait(), 30)
         await _submit(authority, 'early')
         await _pass_done(authority)
-        assert _status(db, 'early') == ('queued', None), 'no agent to reach yet: it waits for adoption'
+        assert _status(authority.persistence, 'early') == ('queued', None), 'no agent to reach yet: it waits for adoption'
         turn.adopt_now.set()
-        await _transferred(db, 'early')
+        await _transferred(authority.persistence, 'early')
         turn.boundary.set()
         await _drained(authority)
     assert turn.ran == ['running']
-    assert _status(db, 'early') == ('terminal', 'steered')
+    assert _status(authority.persistence, 'early') == ('terminal', 'steered')
     [content] = turn.taken
     assert 'early' in content
 
@@ -111,7 +111,7 @@ async def test_a_prompt_admitted_before_the_turn_adopted_its_agent_steers_at_ado
 @pytest.mark.asyncio
 async def test_an_idle_session_runs_a_prompt_as_its_own_turn_at_once(tmp_path, monkeypatch):
     db, authority = _authority(tmp_path, monkeypatch)
-    interactive(db)
+    interactive(authority.persistence)
     turn = HeldTurn(monkeypatch)
     turn.boundary.set()
     with db:
@@ -120,14 +120,14 @@ async def test_an_idle_session_runs_a_prompt_as_its_own_turn_at_once(tmp_path, m
         await _submit(authority, 'second')
         await _drained(authority)
     assert turn.ran == ['first', 'second']
-    assert _ledger(db) == [('first', 'terminal', 'completed'), ('second', 'terminal', 'completed')]
+    assert _ledger(authority.persistence) == [('first', 'terminal', 'completed'), ('second', 'terminal', 'completed')]
 
 
 @pytest.mark.asyncio
 async def test_a_message_the_turn_never_read_runs_once_as_its_own_turn(tmp_path, monkeypatch):
     """Arrives after the turn's last boundary: queued again in its own place, run exactly once."""
     db, authority = _authority(tmp_path, monkeypatch)
-    interactive(db)
+    interactive(authority.persistence)
     agent, ran, release, done_boundary = BufferedAgent(), [], asyncio.Event(), asyncio.Event()
 
     async def execute(authority, ref, row):
@@ -144,33 +144,33 @@ async def test_a_message_the_turn_never_read_runs_once_as_its_own_turn(tmp_path,
         await _submit(authority, 'running')
         await asyncio.wait_for(done_boundary.wait(), 30)
         await _submit(authority, 'late')
-        await _transferred(db, 'late')
+        await _transferred(authority.persistence, 'late')
         release.set()
         await _drained(authority)
         await async_wait_until(lambda: len(ran) == 2, timeout=10, what='the returned message ran')
         await _drained(authority)
     assert ran == ['running', 'late']
-    assert _ledger(db) == [('running', 'terminal', 'completed'), ('late', 'terminal', 'completed')]
+    assert _ledger(authority.persistence) == [('running', 'terminal', 'completed'), ('late', 'terminal', 'completed')]
 
 
 @pytest.mark.asyncio
 async def test_a_whole_job_row_still_runs_as_its_own_turn(tmp_path, monkeypatch):
     """A session launched by a job producer (here cron) reads each turn's own result: not a message."""
     db, authority = _authority(tmp_path, monkeypatch)
-    interactive(db, source='cron')
+    interactive(authority.persistence, source='cron')
     turn = HeldTurn(monkeypatch)
     with db:
         await _submit(authority, 'running')
         await asyncio.wait_for(turn.running.wait(), 30)
         await _submit(authority, 'job')
         await _pass_done(authority)
-        assert _status(db, 'job') == ('queued', None)
+        assert _status(authority.persistence, 'job') == ('queued', None)
         turn.boundary.set()
         await _drained(authority)
         await async_wait_until(lambda: len(turn.ran) == 2, timeout=10, what='the job ran')
         await _drained(authority)
     assert turn.ran == ['running', 'job']
-    assert _status(db, 'job') == ('terminal', 'completed')
+    assert _status(authority.persistence, 'job') == ('terminal', 'completed')
 
 
 @pytest.mark.asyncio
@@ -233,20 +233,20 @@ async def test_a_client_steer_of_a_row_the_pass_already_transferred_replays_it_o
     """An older client still sends ``prompt.steer_queued`` for the row it showed: it answers with the
     committed transfer, and the turn receives the text once."""
     db, authority = _authority(tmp_path, monkeypatch)
-    interactive(db)
+    interactive(authority.persistence)
     turn = HeldTurn(monkeypatch)
     with db:
         await _submit(authority, 'running')
         await asyncio.wait_for(turn.running.wait(), 30)
         queued = await _submit(authority, 'follow-up')
-        await _transferred(db, 'follow-up')
+        await _transferred(authority.persistence, 'follow-up')
         reply = await _call(_connection(authority), 'prompt.steer_queued', admission_id=queued.admission_id)
         turn.boundary.set()
         await _drained(authority)
     assert 'error' not in reply and reply['result']['admission_id'] == queued.admission_id, reply
     [content] = turn.taken
     assert content.count('follow-up') == 1
-    assert _ledger(db) == [('running', 'terminal', 'completed'), ('follow-up', 'terminal', 'steered')]
+    assert _ledger(authority.persistence) == [('running', 'terminal', 'completed'), ('follow-up', 'terminal', 'steered')]
 
 
 @pytest.mark.asyncio
@@ -254,10 +254,9 @@ async def test_input_queued_for_the_next_owner_during_a_restart_never_enters_the
     """A restart drain admits an interactive client's input queue-only (``queue_while_restarting``): it waits
     for the next owner, as the drain makes it, and is not steered into the turn the restart lets finish."""
     from gateway.session_contract import Submission
-    from hermes_state_runtime import get_session_admission
     from tests.gateway.test_session_authority_cancel_settlement import ACTOR, REF
     db, authority = _authority(tmp_path, monkeypatch)
-    interactive(db)
+    interactive(authority.persistence)
     turn = HeldTurn(monkeypatch)
     with db:
         await _submit(authority, 'running')
@@ -269,9 +268,9 @@ async def test_input_queued_for_the_next_owner_during_a_restart_never_enters_the
         await _pass_done(authority)
         turn.boundary.set()
         await _drained(authority)
-        row = get_session_admission(db, admission_id=queued.admission_id)
+        row = authority.persistence.admissions.get(admission_id=queued.admission_id)
     assert turn.taken == [None], 'nothing reached the old turn'
-    assert (row['status'], row['outcome']) == ('queued', None)
+    assert (row.status, row.outcome) == ('queued', None)
 
 
 def test_only_the_users_text_carries_the_user_marker():
@@ -311,19 +310,21 @@ async def test_a_restart_that_begins_while_the_pass_reads_the_queue_still_holds_
     """The drain begins (and admits its queue-only input) after the pass checked the runtime but before it
     read the queue: the gate holds at each transfer, not only once per pass."""
     from gateway import session_busy_ingress
-    from hermes_state_runtime import admit_session_input, get_session_admission
     db, authority = _authority(tmp_path, monkeypatch)
-    interactive(db)
+    interactive(authority.persistence)
     turn, restart, armed = HeldTurn(monkeypatch), {}, []
-    real = session_busy_ingress.list_session_admissions
+    real = session_busy_ingress.owned_offload
 
-    def read_as_the_restart_begins(*args, **kwargs):
-        if armed and not restart:
-            authority.runner._draining = True  # the restart drain begins while the pass awaits its read
-            restart['row'] = admit_session_input(db, epoch=authority.epoch, principal_id='human', session_id='s',
-                                                 request_id='next-owner', payload={'text': 'next-owner'})
-        return real(*args, **kwargs)
-    monkeypatch.setattr(session_busy_ingress, 'list_session_admissions', read_as_the_restart_begins)
+    async def read_as_the_restart_begins(runner, read, *args, **kwargs):
+        def read_queue(*a, **kw):  # the pass's queue read (admissions.list), off the loop
+            if armed and not restart:
+                authority.runner._draining = True  # the restart drain begins while the pass awaits its read
+                restart['row'] = authority.persistence.admissions.admit(
+                    epoch=authority.epoch, principal_id='human', session_id='s', request_id='next-owner',
+                    payload={'text': 'next-owner'})
+            return read(*a, **kw)
+        return await real(runner, read_queue, *args, **kwargs)
+    monkeypatch.setattr(session_busy_ingress, 'owned_offload', read_as_the_restart_begins)
     with db:
         await _submit(authority, 'running')
         await asyncio.wait_for(turn.running.wait(), 30)
@@ -334,10 +335,10 @@ async def test_a_restart_that_begins_while_the_pass_reads_the_queue_still_holds_
         await _pass_done(authority)
         turn.boundary.set()
         await _drained(authority)
-        admitted = restart['row'][0] if isinstance(restart['row'], tuple) else restart['row']
-        row = get_session_admission(db, admission_id=admitted['admission_id'])
+        admitted, _created = restart['row']
+        row = authority.persistence.admissions.get(admission_id=admitted.admission_id)
     assert 'next-owner' not in (turn.taken[0] or ''), 'never into the old turn'
-    assert (row['status'], row['outcome']) == ('queued', None)
+    assert (row.status, row.outcome) == ('queued', None)
 
 
 @pytest.mark.asyncio
@@ -362,7 +363,7 @@ async def test_an_operator_replay_of_a_transferred_delivery_keeps_its_sender(bot
 
     async def held_after_commit(authority, operation, *args, **kwargs):
         result = await write(authority, operation, *args, **kwargs)
-        if getattr(getattr(operation, 'func', None), '__name__', '') == 'steer_session_input' and not committed.is_set():
+        if getattr(getattr(operation, 'func', None), '__name__', '') == 'steer' and not committed.is_set():
             committed.set()
             await asyncio.wait_for(handover.wait(), 30)  # the pass's hand-over waits; the operator's replay runs
         return result

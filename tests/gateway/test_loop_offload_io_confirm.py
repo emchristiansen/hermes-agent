@@ -197,11 +197,11 @@ async def _authority_fixture(tmp_path, monkeypatch, executed):
     from gateway.config import GatewayConfig
     from gateway.session import SessionStore
     from gateway.session_authority import initialize_session_authority
-    from hermes_state import SessionDB
+    from persistence_assembly import open_persistence, profile_scope
     from tests.gateway.test_api_unknown_resolution import _adapter
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     sessions = SessionStore(tmp_path / "sessions", GatewayConfig())
-    db = SessionDB(tmp_path / "state.db")
+    db = open_persistence(profile_scope(home=tmp_path))
     executing = asyncio.Event()
 
     async def answer(event):
@@ -212,7 +212,8 @@ async def _authority_fixture(tmp_path, monkeypatch, executed):
         return "ACK"
 
     runner = SimpleNamespace(_session_db=db, session_store=sessions, _draining=False, _handle_message=answer)
-    authority = await initialize_session_authority(runner, profile_id="default", instance_id="confirm-owner")
+    authority = await initialize_session_authority(runner, profile_id="default", instance_id="confirm-owner",
+                                                   persistence=db)
 
     def adapter_on_store():
         adapter = _adapter(runner, db)
@@ -289,7 +290,7 @@ async def test_a_cancelled_requests_real_authority_admission_is_replayed_by_a_fr
             if each is not None:
                 each._response_store.close()
                 await each._run_idempotency_store.aclose()
-        authority.db.close()
+        authority.persistence.close()
         fx.sessions.close_all_db_handles()
     if cancelled:
         assert handlers[0].cancelled(), first_result
@@ -348,7 +349,7 @@ async def test_a_provisional_row_without_an_authority_admission_is_still_refused
             if each is not None:
                 each._response_store.close()
                 await each._run_idempotency_store.aclose()
-        authority.db.close()
+        authority.persistence.close()
         fx.sessions.close_all_db_handles()
     assert refused.status == 503 and refused_body["error"]["code"] == "idempotency_key_in_flight", refused_body
     assert [a for _, a, _ in stored_while_undecided] == [0]

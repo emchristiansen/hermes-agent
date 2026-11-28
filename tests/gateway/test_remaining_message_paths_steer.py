@@ -26,6 +26,16 @@ from agent.agent_runtime_helpers import apply_pending_steer_to_tool_results
 from tests.gateway.test_prompt_queued_transfer import BufferedAgent
 from tests.waiting import async_wait_until
 
+
+@pytest.fixture(autouse=True)
+def _voice_modes_in_the_test_home(tmp_path, monkeypatch):
+    """``GatewayRunner._VOICE_MODE_PATH`` is bound from the process home when ``gateway.run`` is first imported; a file
+    collected earlier in the session that imports it at module level binds it outside this test's home, and every
+    ``GatewayRunner()`` here then trips the home I/O guard. Pin it under this test's own directory (local helper until
+    the shared gateway fixtures do it; see the tB log REQUEST)."""
+    from gateway.run import GatewayRunner
+    monkeypatch.setattr(GatewayRunner, '_VOICE_MODE_PATH', tmp_path / 'gateway_voice_mode.json')
+
 USER_MARKER = 'a direct message from the user'
 AUTOMATION_MARKER = '[DELIVERED MESSAGE — from Hermes automation'
 
@@ -63,9 +73,10 @@ async def _gateway(monkeypatch, *, authority=True):
 
 
 def _rows(authority, runner, key):
-    from hermes_state_runtime import list_session_admissions
+    from gateway.session_authority import admission_row
     owner = runner.session_store.peek_session_id(key)
-    return list_session_admissions(authority.db, session_id=owner, pending_only=False) if owner else []
+    return [admission_row(record) for record in authority.persistence.admissions.list(
+        session_id=owner, pending_only=False)] if owner else []
 
 
 async def _pre_adoption(monkeypatch, schedule):
@@ -457,22 +468,29 @@ async def test_a_mark_recorded_while_an_older_queue_read_is_in_flight_survives_i
     monkeypatch.setattr(runner, '_handle_message_with_agent', turn)
 
     loop, read_taken, release = asyncio.get_running_loop(), asyncio.Event(), threading.Event()
-    real_list, held = session_busy_ingress.list_session_admissions, []
+    from gateway.session_authority import admission_row
+    real_offload, held = session_busy_ingress.owned_offload, []
 
-    def listing(*args, **kwargs):  # the pass's first read after adoption: its snapshot, then held in flight
-        rows = real_list(*args, **kwargs)
-        if not held:
-            held.append(rows)
-            loop.call_soon_threadsafe(read_taken.set)
-            release.wait(30)
-        return rows
+    def offload(runner, fn, *args, **kwargs):
+        # The busy pass's ledger read (``admissions.list``, off-loop through ``owned_offload``).
+        if getattr(fn, '__name__', None) != 'list':
+            return real_offload(runner, fn, *args, **kwargs)
+
+        def listing(*a, **kw):  # the pass's first read after adoption: its snapshot, then held in flight
+            rows = fn(*a, **kw)
+            if not held:
+                held.append([admission_row(row) for row in rows])
+                loop.call_soon_threadsafe(read_taken.set)
+                release.wait(30)
+            return rows
+        return real_offload(runner, listing, *args, **kwargs)
 
     def row_b():
         return next((r for r in _rows(authority, runner, key) if r['payload'].get('text') == human), None)
 
     await adapter.handle_message(MessageEvent(text='A', source=source, message_id='A'))
     await asyncio.wait_for(running.wait(), 30)
-    monkeypatch.setattr(session_busy_ingress, 'list_session_admissions', listing)
+    monkeypatch.setattr(session_busy_ingress, 'owned_offload', offload)
     sid = runner.session_store.peek_session_id(key)
     authority.adopt_agent(sid, authority.executing[sid], agent)  # the runner still shows the sentinel
     await asyncio.wait_for(read_taken.wait(), 10)

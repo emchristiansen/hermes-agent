@@ -22,13 +22,11 @@ async def test_kanban_wake_is_admitted_into_a_local_session(tmp_path, monkeypatc
     from gateway.session_contract import SessionActor
     from gateway.session_local import LocalSessionAdapter, create_local_session
     from gateway.wake import deliver_wake
-    from hermes_state import SessionDB
 
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     runner = GatewayRunner(GatewayConfig(sessions_dir=tmp_path / "sessions"))
-    db = SessionDB(tmp_path / "state.db")
-    runner.session_store._db = runner._session_db = db
-    authority = await initialize_session_authority(runner, profile_id="default", instance_id="owner", db=db)
+    # The authority takes the storage handle the runner's session store resolves for the profile.
+    authority = await initialize_session_authority(runner, profile_id="default", instance_id="owner")
     turns = []
 
     async def answer(event):
@@ -52,4 +50,5 @@ async def test_kanban_wake_is_admitted_into_a_local_session(tmp_path, monkeypatc
         await deliver_wake(adapter, text="kanban: t_1 completed", source=source)
         await async_wait_until(lambda: "kanban: t_1 completed" in turns, timeout=10, what="the wake turn")
     finally:
-        db.close()
+        runner.close_all_session_db_handles()
+        runner.session_store.close_all_db_handles()

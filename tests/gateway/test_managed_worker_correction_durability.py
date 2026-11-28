@@ -196,10 +196,10 @@ def test_a_failed_final_flush_settles_failed_and_confirms_no_correction(tmp_path
                 assert (row['status'], row['outcome']) == ('terminal', 'interrupted'), row
             else:
                 assert (row['status'], row['outcome']) == ('terminal', 'failed'), row
-                from hermes_state_terminal import RESULT_PREFIX
+                from tests.fixtures.storage_holder import admission_result_key
                 with sqlite3.connect(f'file:{home / "state.db"}?mode=ro', uri=True) as db:
                     stored = db.execute("SELECT value FROM state_meta WHERE key=?",
-                                        (RESULT_PREFIX + row['admission_id'],)).fetchone()
+                                        (admission_result_key(row['admission_id']),)).fetchone()
                 assert stored and 'session_persistence_failed' in stored[0], stored
             assert receipt['outcome'] == row['outcome'], receipt
             # The steer reached the model inside the turn (its follow-up), but the turn's persistence
@@ -244,7 +244,7 @@ def test_a_consumed_correction_of_an_execution_that_cannot_finish_settles_and_ne
 
 def _failing_handover_site(tmp_path, *, handover_fails=True, settlement_fails=False):
     """``_failing_store_site`` (the child's store cannot finish) plus, in the OWNER only: with
-    ``handover_fails`` the first ``hermes_state_runtime.steer_session_input`` (the consumed hand-over
+    ``handover_fails`` the first ``persistence.sqlite.authority._admission_store.steer_session_input`` (the consumed hand-over
     write) commits and then raises, as a write whose reply was lost after its commit would; with
     ``settlement_fails`` the first transfer settlement of a lost claim (``settle_steer_transfers``,
     outcome ``unknown``) fails inside its transaction, as a full disk would (a held writer lock
@@ -258,24 +258,33 @@ def _failing_handover_site(tmp_path, *, handover_fails=True, settlement_fails=Fa
         settlement_flag.touch()
     with (site / 'sitecustomize.py').open('a') as f:
         f.write(textwrap.dedent(f'''
+            # The admission store's hand-over write, and the transfer settlement wherever the store calls it.
+            _OWNER_MODULES = {{'persistence.sqlite.authority._admission_store', 'persistence.sqlite.authority._admission_owner'}}
+
             class _OwnerHook(importlib.abc.MetaPathFinder):
                 def find_spec(self, name, path, target=None):
-                    if name != 'hermes_state_runtime':
+                    if name not in _OWNER_MODULES:
                         return None
-                    sys.meta_path.remove(self)
-                    spec = importlib.util.find_spec(name)
+                    _OWNER_MODULES.discard(name)
+                    if not _OWNER_MODULES:
+                        sys.meta_path.remove(self)
+                    meta_path, sys.meta_path[:] = list(sys.meta_path), [f for f in sys.meta_path if f is not self]
+                    try:
+                        spec = importlib.util.find_spec(name)
+                    finally:
+                        sys.meta_path[:] = meta_path
                     exec_module = spec.loader.exec_module
 
                     def patched(module):
                         exec_module(module)
-                        original = module.steer_session_input
-
-                        def steer_session_input(*args, **kwargs):
-                            result = original(*args, **kwargs)
-                            if _once({str(flag)!r}):
-                                raise RuntimeError('hand-over reply lost after commit')
-                            return result
-                        module.steer_session_input = steer_session_input
+                        original = getattr(module, 'steer_session_input', None)
+                        if original is not None:
+                            def steer_session_input(*args, **kwargs):
+                                result = original(*args, **kwargs)
+                                if _once({str(flag)!r}):
+                                    raise RuntimeError('hand-over reply lost after commit')
+                                return result
+                            module.steer_session_input = steer_session_input
                         settle = module.settle_steer_transfers
 
                         def settle_steer_transfers(conn, **kwargs):

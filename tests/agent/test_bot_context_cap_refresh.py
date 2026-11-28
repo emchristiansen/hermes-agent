@@ -1,4 +1,4 @@
-"""Cap-only uptake through the real prompt builder, stale check and SessionDB."""
+"""Cap-only uptake through the real prompt builder, stale check and the storage interface."""
 
 import json
 from copy import deepcopy
@@ -7,9 +7,11 @@ from types import SimpleNamespace
 from agent.conversation_loop import _restore_or_build_system_prompt
 from agent.system_prompt import build_system_prompt
 from hermes_constants import reset_hermes_home_override, set_hermes_home_override
-from hermes_state import SessionDB
 from tools.bot_mode_dm import message_agent_tool_schema
 from tools.bot_mode_probe import stored_prompt_capability_stale
+from tests.fixtures.storage_read import conversation, session_row
+from tests.fixtures.storage_seed import seed_messages, seed_session
+from tests.gateway.fixtures.storage_handles import close_storage_handles, storage_handle
 
 
 def test_cap_only_next_turn_persists_whole_soul_without_replacing_session(tmp_path, monkeypatch):
@@ -27,18 +29,17 @@ def test_cap_only_next_turn_persists_whole_soul_without_replacing_session(tmp_pa
     # Only suppress the unrelated host probe; loader/build/epoch/persistence are real.
     monkeypatch.setattr("agent.prompt_builder.build_environment_hints", lambda: "")
     token = set_hermes_home_override(str(home))
-    db = SessionDB(db_path=home / "state.db")
+    db = storage_handle(home)
     sid = "local-cap-refresh-fixture"
     try:
-        db.create_session(sid, "cli", model="fixture-model", user_id="fixture-owner",
-                          session_key="fixture-route", profile_name="editor")
-        db.set_session_title(sid, "Bot Chat")
-        db.append_message(sid, "user", "Keep the existing conversation.")
-        db.append_message(sid, "assistant", "The existing history stays.")
-        history = db.get_messages(sid)
+        seed_session(db, sid, "cli", title="Bot Chat", model="fixture-model", user_id="fixture-owner",
+                     session_key="fixture-route", profile_name="editor")
+        seed_messages(db, sid, {"role": "user", "content": "Keep the existing conversation."},
+                      {"role": "assistant", "content": "The existing history stays."})
+        history = conversation(db, sid)
         saved_history = deepcopy(history)
         agent = SimpleNamespace(
-            session_id=sid, _session_db=db, _owns_session_db=True,
+            session_id=sid, _session_db=db, persistence=db, _owns_session_db=True,
             _session_title_hint="Bot Chat", load_soul_identity=True,
             skip_context_files=True, valid_tool_names=[], tools=[],
             enabled_toolsets=None, disabled_toolsets=None, _environment_probe=False,
@@ -55,18 +56,18 @@ def test_cap_only_next_turn_persists_whole_soul_without_replacing_session(tmp_pa
 
         agent._build_system_prompt = build
         _restore_or_build_system_prompt(agent, None, [])
-        clipped = db.get_session(sid)["system_prompt"]
+        clipped = session_row(db, sid)["system_prompt"]
         assert clipped == agent._cached_system_prompt
         assert soul not in clipped
         assert "truncated" in clipped
         assert not stored_prompt_capability_stale(clipped, home)
-        before = db.get_session(sid)
-        assert db.try_acquire_session_turn_lease(sid, "fixture-turn-owner")
-        lease_before = db.session_turn_lease_expires_at(sid, "fixture-turn-owner")
+        before = session_row(db, sid)
+        assert db.coordination.try_acquire_turn_lease(session_id=sid, holder="fixture-turn-owner")
+        lease_before = db.coordination.turn_lease_expires_at(session_id=sid, holder="fixture-turn-owner")
 
         config.write_text("context_file_max_chars: 138976\n", encoding="utf-8")
         _restore_or_build_system_prompt(agent, None, history)
-        whole = db.get_session(sid)["system_prompt"]
+        whole = session_row(db, sid)["system_prompt"]
         assert whole.count(soul) == 1
         assert "truncated" not in whole
         assert whole == agent._cached_system_prompt
@@ -77,10 +78,10 @@ def test_cap_only_next_turn_persists_whole_soul_without_replacing_session(tmp_pa
         agent._cached_system_prompt = None
         _restore_or_build_system_prompt(agent, None, history)
         assert agent._cached_system_prompt == whole
-        assert db.get_session(sid)["system_prompt"] == whole
+        assert session_row(db, sid)["system_prompt"] == whole
         assert len(builds) == 2
-        assert history == saved_history == db.get_messages(sid)
-        after = db.get_session(sid)
+        assert history == saved_history == conversation(db, sid)
+        after = session_row(db, sid)
         for key in ("id", "source", "model", "user_id", "session_key", "profile_name",
                     "parent_session_id", "started_at", "ended_at", "message_count"):
             assert after[key] == before[key], key
@@ -90,9 +91,10 @@ def test_cap_only_next_turn_persists_whole_soul_without_replacing_session(tmp_pa
         assert pinned_after == {**pinned_before, "tools": [*pinned_before["tools"], message_agent_tool_schema()]}
         assert agent._session_db is db and agent._owns_session_db is True
         assert agent.session_id == sid
-        assert db.session_turn_lease_expires_at(sid, "fixture-turn-owner") == lease_before
+        assert db.coordination.turn_lease_expires_at(session_id=sid, holder="fixture-turn-owner") == lease_before
         assert not (root / "state.db").exists()
     finally:
-        db.release_session_turn_lease(sid, "fixture-turn-owner")
-        db.close()
-        reset_hermes_home_override(token)
+        try:
+            db.coordination.release_turn_lease(session_id=sid, holder="fixture-turn-owner")
+        finally:
+            reset_hermes_home_override(token)

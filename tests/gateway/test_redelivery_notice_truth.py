@@ -14,6 +14,10 @@ want all messages to be delivered at least once."
 """
 import pytest
 
+from gateway.session_authority import admission_row
+from tests.fixtures.storage_seed import seed_messages, seed_session
+from tests.gateway.test_person_message_redelivery import _read_one
+from tests.gateway.fixtures.storage_handles import storage_handle
 from tests.gateway.test_restart_interrupt_notice import _notices, _settle_on_real_store
 
 CAUSES = [('Gateway restarting', 'reconnects'), ('Gateway shutting down', 'is back')]
@@ -29,17 +33,15 @@ def _next_owner_boot(db):
     no-tool turn its redelivery in the same write), the unattended settlement, then the redelivery."""
     from gateway.session_message_redelivery import redeliver_recovered_messages
     from gateway.session_unattended_unknown import settle_recovered_unattended
-    from hermes_state_runtime import begin_runtime_epoch, recover_session_inputs
-    epoch = begin_runtime_epoch(db, instance_id='next-owner')
-    recover_session_inputs(db, epoch=epoch)
+    epoch = db.runtime.begin_epoch(instance_id='next-owner')
+    db.admissions.recover(epoch=epoch)
     settle_recovered_unattended(db, epoch)
     return epoch, redeliver_recovered_messages(db, epoch)
 
 
 def _status(db, row):
-    from hermes_state_runtime import get_session_admission
-    current = get_session_admission(db, admission_id=row['admission_id'])
-    return current['status'], current['outcome']
+    current = db.admissions.get(admission_id=row['admission_id'])
+    return current.status, current.outcome
 
 
 @pytest.mark.parametrize(('cause', 'when'), CAUSES)
@@ -51,7 +53,7 @@ def test_s1_no_tool_person_turn_both_notices_say_it_runs_again_and_the_next_owne
         assert notice.startswith(cause + ':') and 'will run again once Hermes ' + when in notice
         assert 'not be run again' not in notice and 'Send your message again' not in notice
         assert _warning(frames) == notice == settlement['settled']['owner_stop_notice']
-        assert db._read_one('SELECT 1 FROM state_meta WHERE key=?', (REDELIVER_PREFIX + row['admission_id'],))
+        assert _read_one(db, 'SELECT 1 FROM state_meta WHERE key=?', (REDELIVER_PREFIX + row['admission_id'],))
         assert _status(db, row) == ('terminal', 'interrupted')
         _epoch, queued = _next_owner_boot(db)
         assert queued == 1 and _status(db, row) == ('queued', None)  # what the notice promised happens
@@ -66,7 +68,7 @@ def test_s2_business_turn_both_notices_say_it_will_not_run_again_and_the_next_ow
     with db:
         assert _notices(db) == [expected] and _warning(frames) == expected
         assert 'will not be run again' in expected and settlement['settled']['owner_stop_notice'] == expected
-        assert db._read_one('SELECT 1 FROM state_meta WHERE key=?', (REDELIVER_PREFIX + row['admission_id'],)) is None
+        assert _read_one(db, 'SELECT 1 FROM state_meta WHERE key=?', (REDELIVER_PREFIX + row['admission_id'],)) is None
         _epoch, queued = _next_owner_boot(db)
         assert queued == 0 and _status(db, row) == ('terminal', 'interrupted')  # never re-run: as promised
 
@@ -95,23 +97,21 @@ def test_u_unattended_turn_keeps_the_neutral_copy_and_no_redelivery(tmp_path, ca
     with db:
         assert _notices(db) == [AUTOMATION_INTERRUPTED_NOTICE] and _warning(frames) == AUTOMATION_INTERRUPTED_NOTICE
         assert settlement['settled']['owner_stop_notice'] == AUTOMATION_INTERRUPTED_NOTICE
-        assert db._read_one('SELECT 1 FROM state_meta WHERE key=?', (REDELIVER_PREFIX + row['admission_id'],)) is None
+        assert _read_one(db, 'SELECT 1 FROM state_meta WHERE key=?', (REDELIVER_PREFIX + row['admission_id'],)) is None
 
 
 @pytest.mark.parametrize('tool_step', [False, True], ids=['no-tool', 'tool'])
 def test_d_owner_died_the_boot_boundary_matches_what_the_boot_did(tmp_path, tool_step):
     from gateway.session_message_redelivery import REDELIVERY_NOTICE
-    from hermes_state import SessionDB
-    from hermes_state_runtime import admit_session_input, begin_runtime_epoch, claim_session_input
-    db = SessionDB(db_path=tmp_path / 'state.db')
-    db.create_session('s', source='test')
-    epoch = begin_runtime_epoch(db, instance_id='owner')
-    admit_session_input(db, epoch=epoch, principal_id='person', session_id='s', request_id='r',
+    db = storage_handle(tmp_path)
+    seed_session(db, 's', 'test')
+    epoch = db.runtime.begin_epoch(instance_id='owner')
+    db.admissions.admit(epoch=epoch, principal_id='person', session_id='s', request_id='r',
                         payload={'text': 'please work'})
-    row = claim_session_input(db, epoch=epoch, session_id='s')
-    db.append_message('s', 'user', 'please work')
+    row = admission_row(db.admissions.claim(epoch=epoch, session_id='s'))
+    seed_messages(db, 's', {'role': 'user', 'content': 'please work'})
     if tool_step:
-        db.append_message('s', 'tool', 'done', tool_call_id='c1', tool_name='terminal')
+        seed_messages(db, 's', {'role': 'tool', 'content': 'done', 'tool_call_id': 'c1', 'tool_name': 'terminal'})
     with db:  # the owner dies here: no settlement, no live frame
         _epoch, queued = _next_owner_boot(db)
         if tool_step:
@@ -149,19 +149,18 @@ def test_a_commit_reported_as_failed_is_retried_and_publishes_the_committed_noti
     """MR-NOTICE-05: the settlement write commits, then its caller sees a storage error (the reply is lost);
     the real settle_with_retry retries, reads the committed row back and publishes that write's notice once."""
     import asyncio
-    from gateway import session_results
     from gateway.session_settlement_recovery import settle_with_retry
+    from persistence.sqlite.authority.admissions import SQLiteAdmissionRepository
     from tests.gateway.test_restart_interrupt_notice import _settle_on_real_store as settle
-    real = session_results.settle_session_input
+    real = SQLiteAdmissionRepository.settle
     calls = []
 
-    def committed_then_lost(*args, **kwargs):
-        result = real(*args, **kwargs)
-        calls.append(result['status'])
+    def committed_then_lost(self, *args, **kwargs):
+        result = real(self, *args, **kwargs)
+        calls.append(result.status)
         if len(calls) == 1:
             raise OSError('reply lost after commit')
         return result
-    monkeypatch.setattr(session_results, 'settle_session_input', committed_then_lost)
     monkeypatch.setattr('gateway.session_settlement_recovery._SETTLE_RETRY_DELAYS_S', (0.0, 0.0))
     import gateway.session_settlement_recovery as recovery
     real_commit = recovery.commit_and_publish
@@ -172,6 +171,7 @@ def test_a_commit_reported_as_failed_is_retried_and_publishes_the_committed_noti
     monkeypatch.setattr(recovery, 'commit_and_publish', no_first_commit)
     db, authority, row, frames, _settlement = settle(tmp_path, 'Gateway restarting', tool_step=tool_step)
     monkeypatch.setattr(recovery, 'commit_and_publish', real_commit)
+    monkeypatch.setattr(SQLiteAdmissionRepository, 'settle', committed_then_lost)
     with db:
         settlement = {}
         cap = captured['cap']
@@ -197,12 +197,11 @@ def test_the_fallback_after_a_reported_settlement_error_publishes_the_committed_
     import gateway.session_settlement_recovery as recovery
     from gateway.session_contract import SessionRef
     from gateway.session_results import admission_result
-    from hermes_state_runtime import get_session_admission
     db, authority, row, frames, _settlement = _settle_on_real_store(tmp_path, cause, principal=principal,
                                                                     tool_step=tool_step)
     with db:
         (committed,) = _notices(db)
-        current = get_session_admission(db, admission_id=row['admission_id'])
+        current = admission_row(db.admissions.get(admission_id=row['admission_id']))
         captured = admission_result(db, row['admission_id'])
         frames.clear()
         recovery.publish_terminal(authority, SessionRef('owned', 's'), row, current,

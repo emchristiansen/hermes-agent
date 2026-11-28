@@ -6,12 +6,12 @@ from types import SimpleNamespace
 
 import pytest
 
-from gateway import session_worker
 from gateway.config import Platform
 from tests.gateway import test_worker_receipt_loop_isolation as receipt_tests
 from tests.gateway.test_worker_cold_dispatch import child_scope, prepare
 
 runtime = receipt_tests.runtime
+store_holder = receipt_tests.store_holder
 
 
 async def prepare_finish(authority, row, state):
@@ -36,7 +36,8 @@ async def test_finish_and_retry_resolve_off_loop_but_schedule_on_loop(runtime, m
     process, connection, scope = await prepare_finish(authority, row, state)
     owner_thread = threading.get_ident()
     reads, scheduled = [], []
-    original_read = authority.db._read_ctx
+    db = store_holder(authority)
+    original_read = db._read_ctx
 
     @contextmanager
     def read(**kwargs):
@@ -51,14 +52,14 @@ async def test_finish_and_retry_resolve_off_loop_but_schedule_on_loop(runtime, m
     monkeypatch.setattr(authority, '_schedule', schedule)
     try:
         with monkeypatch.context() as patch:
-            patch.setattr(authority.db, '_read_ctx', read)
+            patch.setattr(db, '_read_ctx', read)
             first = await connection.dispatch(finish(scope))
             retry = await connection.dispatch(finish(scope))
         assert first == retry
         assert first['result']['status'] == 'terminal'
         assert reads and owner_thread not in reads
         assert scheduled == ([('owned', owner_thread)] * 2 if state == 'warm' else [])
-        with authority.db._read_ctx() as conn:
+        with store_holder(authority)._read_ctx() as conn:
             stored = conn.execute('SELECT status,last_sequence FROM worker_executions WHERE execution_id=?',
                                   (scope['execution_id'],)).fetchone()
             count = conn.execute('SELECT COUNT(*) FROM worker_receipts WHERE execution_id=?',
@@ -79,10 +80,13 @@ async def test_postcommit_writer_lock_leaves_finish_and_loop_serviceable(runtime
     loop = asyncio.get_running_loop()
     reading = asyncio.Event()
     holder = pending = None
-    original = session_worker.mutate_worker_execution
+    db = store_holder(authority)
+    # The worker receipt's commit: the store's ``worker_executions.persist_operation`` (session_worker).
+    workers = authority.persistence.worker_executions
+    original = workers.persist_operation
 
     def hold():
-        with authority.db._lock:
+        with db._lock:
             locked.set()
             if not release.wait(5):
                 timed_out.set()
@@ -100,8 +104,8 @@ async def test_postcommit_writer_lock_leaves_finish_and_loop_serviceable(runtime
             loop.call_soon_threadsafe(reading.set)
 
     try:
-        monkeypatch.setattr(session_worker, 'mutate_worker_execution', commit_then_contend)
-        monkeypatch.setattr(authority.db, '_checkout_read_conn', fallback)
+        monkeypatch.setattr(workers, 'persist_operation', commit_then_contend)
+        monkeypatch.setattr(db, '_checkout_read_conn', fallback)
         pending = asyncio.create_task(connection.dispatch(finish(scope)))
         await asyncio.wait_for(reading.wait(), 8)
         # An unrelated control refusal must answer while the finish waits on storage.
@@ -128,13 +132,14 @@ async def test_postcommit_writer_lock_leaves_finish_and_loop_serviceable(runtime
 async def test_compressed_finish_wakes_live_logical_owner_on_loop(runtime, monkeypatch, keep_physical):
     from gateway.session_authority import LiveSession
     authority, _row = runtime
-    authority.db.end_session('owned', 'compression')
-    authority.db.create_session('tip', source='cli', parent_session_id='owned')
+    from tests.fixtures.storage_seed import seed_session
+    authority.persistence.sessions.end('owned', 'compression')
+    seed_session(authority.persistence, 'tip', 'cli', parent_session_id='owned')
     if keep_physical:
         authority.sessions['tip'] = LiveSession(None, 'tip-route')
     scheduled = []
     owner_thread = threading.get_ident()
-    receipt_tests.forbid_loop_reads(authority.db, monkeypatch)
+    receipt_tests.forbid_loop_reads(authority.persistence, monkeypatch)
 
     def schedule(ref):
         scheduled.append((ref.session_id, threading.get_ident()))
@@ -164,7 +169,7 @@ async def test_retirement_during_finish_lineage_read_preserves_commit_without_sc
         reply = await connection.dispatch(finish(scope))
         assert reply['error']['message'] == 'runtime_retired', reply
         assert scheduled == []
-        with authority.db._read_ctx() as conn:
+        with store_holder(authority)._read_ctx() as conn:
             stored = conn.execute('SELECT status,last_sequence FROM worker_executions WHERE execution_id=?',
                                   (scope['execution_id'],)).fetchone()
         assert tuple(stored) == ('terminal', 1), 'Refusing the stale owner must not erase a committed finish'

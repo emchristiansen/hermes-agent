@@ -13,18 +13,27 @@ import pytest
 
 from tools import async_delegation as ad
 from tools import detached_writers as dw
-from gateway.run import GatewayRunner
-from gateway.run_shutdown import GatewayShutdownMixin
 from gateway import run_shutdown_budget as budget
-from tests.gateway.restart_test_helpers import make_restart_runner
+from tests.fixtures.storage_holder import raw_holder
+
+
+def _ledger_store():
+    """A handle on the delegation ledger's store, the profile store ``async_delegation._ledger`` opens."""
+    from persistence_assembly import open_persistence, profile_scope
+    return open_persistence(profile_scope())
 
 
 @pytest.mark.parametrize('full_stop', [False, True], ids=['close-gate', 'full-stop'])
 @pytest.mark.parametrize('worker_returns', [False, True], ids=['worker-counted-control', 'monitor-only-writer'])
 def test_monitor_finalization_is_a_physical_writer(monkeypatch, tmp_path, worker_returns, full_stop):
-    from hermes_state_registry import acquire, close_all
+    # Imported here, not at collection: ``gateway.run``'s class constants (``_VOICE_MODE_PATH``) bind the home that is
+    # active at import, which at collection is the session's real home.
+    from gateway.run_shutdown import GatewayShutdownMixin
+    from persistence_assembly import close_all_stores
+    from tests.gateway.restart_test_helpers import make_restart_runner
     ad._reset_for_tests(); dw._reset_for_tests(); budget._reset_maintenance_for_tests()
-    db = acquire(ad._db_path())
+    store = _ledger_store()
+    db = raw_holder(store)  # the registry's shared holder: the one the ledger writes through and the close gate closes
     worker_entered, release_worker, persist_entered, release_persist = [threading.Event() for _ in range(4)]
     writes, closes = [], []
     original_persist, original_close = ad._persist_completion, db.close
@@ -80,7 +89,7 @@ def test_monitor_finalization_is_a_physical_writer(monkeypatch, tmp_path, worker
                 patches.enter_context(patch('cron.scheduler.mark_running_jobs_interrupted', return_value=[]))
                 asyncio.run(runner.stop())
         else:
-            GatewayRunner._stop_quiesce_and_close_session_dbs(runner, 30, ctx)
+            GatewayShutdownMixin._stop_quiesce_and_close_session_dbs(runner, 30, ctx)
         closed_at_gate = db._conn is None
     finally:
         release_worker.set(); release_persist.set()
@@ -88,10 +97,12 @@ def test_monitor_finalization_is_a_physical_writer(monkeypatch, tmp_path, worker
             ad._executor.shutdown(wait=True)
         if ad._monitor_thread is not None:
             ad._monitor_stop.set(); ad._monitor_thread.join(30)
-    persisted_state = db._read_one('SELECT state FROM async_delegations WHERE delegation_id=?', (h['delegation_id'],))[0]
+    store.close()
+    with _ledger_store() as reader:
+        persisted_state = reader.coordination.get_delegation(delegation_id=h['delegation_id']).state
     obs = {'worker_returns': worker_returns, 'full_stop': full_stop, 'before': before, 'closed_at_gate': closed_at_gate,
            'closes': closes, 'writes': writes, 'persisted_state_after_release': persisted_state}
     (tmp_path / ('monitor-'+str(worker_returns)+'-full-'+str(full_stop)+'.json')).write_text(json.dumps(obs, indent=2))
-    db.close(); close_all(); ad._reset_for_tests(); dw._reset_for_tests(); budget._reset_maintenance_for_tests()
+    close_all_stores(); ad._reset_for_tests(); dw._reset_for_tests(); budget._reset_maintenance_for_tests()
     assert not closed_at_gate, obs
     assert not any(x['after_close'] for x in writes), obs

@@ -12,10 +12,24 @@ epochs; the turn is lost the way a dead owner leaves it (claimed, its user row w
 """
 import pytest
 
+from gateway.session_authority import admission_row
 from gateway.session_contract import SessionRef
-from hermes_state_runtime import claim_session_input
+from persistence.core.errors import AuthorityRefusal
+from tests.fixtures.storage_holder import raw_holder
+from tests.fixtures.storage_read import transcript_rows
+from tests.fixtures.storage_seed import seed_messages, seed_session
 from tests.gateway.test_unknown_automation_settles import _person_head, _runner, _statuses
 from tests.waiting import async_wait_until
+
+
+def claim_session_input(db, *, epoch, session_id, **kw):
+    """The claim as the drain takes it: ``admissions.claim``, as the row dict the drain and settlement read."""
+    return admission_row(db.admissions.claim(epoch=epoch, session_id=session_id, **kw) or None)
+
+
+def _read_one(db, sql, args=()):
+    with raw_holder(db)._read_ctx() as conn:
+        return conn.execute(sql, args).fetchone()
 
 
 async def _owner(runner, name):
@@ -35,21 +49,22 @@ async def _lost_person_turn(tmp_path, monkeypatch, executed, *, tool_step, stopp
     from gateway.session_contract import Submission
     from tests.gateway.test_unknown_automation_settles import Peer
     store, runner = _runner(tmp_path, monkeypatch, executed)
-    db = store._db
-    db.create_session('s', source='telegram')
+    db = store.persistence
+    seed_session(db, 's', 'telegram')
     first = await _owner(runner, 'owner-1')
     first._schedule = lambda ref: None
     ref = SessionRef('p', 's')
     actor = AuthorityConnection(first, Peer(), {'user_id': 'human'}).actor
     head_id = await _person_head(first, actor, ref)
     follower = await first.submit(actor, Submission('follower', ref, {'text': 'FOLLOWER'}, 'queue'))
-    claimed = claim_session_input(db, epoch=first.epoch, session_id='s')
+    claimed = globals()['claim_session_input'](db, epoch=first.epoch, session_id='s')
     assert claimed['admission_id'] == head_id
-    db.append_message('s', 'user', 'HEAD')
+    seed_messages(db, 's', {'role': 'user', 'content': 'HEAD'})
     if tool_step:
-        db.append_message('s', 'assistant', None, tool_calls=[{'id': 'c1', 'type': 'function', 'function': {
-            'name': 'terminal', 'arguments': '{"command": "touch effect"}'}}])
-        db.append_message('s', 'tool', 'done', tool_call_id='c1', tool_name='terminal')
+        seed_messages(db, 's', {'role': 'assistant', 'content': None, 'tool_calls': [{
+            'id': 'c1', 'type': 'function', 'function': {'name': 'terminal',
+                                                         'arguments': '{"command": "touch effect"}'}}]},
+                      {'role': 'tool', 'content': 'done', 'tool_call_id': 'c1', 'tool_name': 'terminal'})
     if stopped:
         from gateway.run import _INTERRUPT_REASON_GATEWAY_SHUTDOWN
         from gateway.session_results import finish_result
@@ -69,7 +84,7 @@ async def _drained(authority):
 
 
 def _notices(db):
-    return [m['content'] for m in db.get_messages('s') if m.get('display_kind') == 'failed_turn']
+    return [m['content'] for m in transcript_rows(db, 's') if m.get('display_kind') == 'failed_turn']
 
 
 @pytest.mark.asyncio
@@ -82,9 +97,9 @@ async def test_a_persons_lost_message_runs_again_at_the_next_owner(tmp_path, mon
         await _drained(authority)
         # The lost message ran again (its first run was never answered), then the follower, once each.
         assert executed == ['HEAD', 'FOLLOWER']
-        assert _statuses(authority.db)[head_id] == ('terminal', 'completed')
-        assert _statuses(authority.db)[follower_id] == ('terminal', 'completed')
-        assert any('will run again' in notice for notice in _notices(authority.db)), _notices(authority.db)
+        assert _statuses(authority.persistence)[head_id] == ('terminal', 'completed')
+        assert _statuses(authority.persistence)[follower_id] == ('terminal', 'completed')
+        assert any('will run again' in notice for notice in _notices(authority.persistence)), _notices(authority.persistence)
     finally:
         store.close_all_db_handles()
 
@@ -101,15 +116,15 @@ async def test_a_lost_turn_that_reached_a_tool_is_not_run_again(tmp_path, monkey
         assert 'HEAD' not in executed
         if stopped:
             # Settled interrupted with the stop's own notice ("Send your message again"); the follower runs.
-            assert _statuses(authority.db)[head_id] == ('terminal', 'interrupted')
+            assert _statuses(authority.persistence)[head_id] == ('terminal', 'interrupted')
             assert executed == ['FOLLOWER']
-            assert not any('will run again' in notice for notice in _notices(authority.db))
+            assert not any('will run again' in notice for notice in _notices(authority.persistence))
         else:
             # HEAD stays uncertain and is never replayed; that cannot strand FOLLOWER.
-            assert _statuses(authority.db)[head_id] == ('unknown', None)
+            assert _statuses(authority.persistence)[head_id] == ('unknown', None)
             assert executed == ['FOLLOWER']
-            assert _statuses(authority.db)[follower_id] == ('terminal', 'completed')
-            assert not any('will run again' in notice for notice in _notices(authority.db))
+            assert _statuses(authority.persistence)[follower_id] == ('terminal', 'completed')
+            assert not any('will run again' in notice for notice in _notices(authority.persistence))
     finally:
         store.close_all_db_handles()
 
@@ -123,14 +138,16 @@ async def test_a_redelivered_managed_turns_worker_outbox_is_never_replayed(tmp_p
     (that would drop the claim fence). The independent FOLLOWER completes while HEAD and its worker
     remain unknown; HEAD's outbox and business operation are never replayed."""
     import hashlib
-    from hermes_state_runtime import RuntimeStoreError, adopt_worker_execution
     executed = []
     real_claim = claim_session_input
+
+    def adopt_worker_execution(db, **kw):
+        return db.worker_executions.adopt(**kw)
 
     def claim_with_worker(db, *, epoch, session_id, **kw):
         row = real_claim(db, epoch=epoch, session_id=session_id, **kw)
         if row and row['payload']['text'] == 'HEAD':  # the claim the dead owner's worker ran
-            db._execute_write(lambda c: c.execute(
+            raw_holder(db)._execute_write(lambda c: c.execute(
                 "INSERT INTO worker_executions(execution_id,session_id,kind,owner_epoch,generation,status,adoption_digest) "
                 "VALUES(?,?,'compute',?,?,'running',?)", ('admission-worker:' + row['admission_id'], session_id, epoch,
                                                           row['generation'], hashlib.sha256(b's3cret').hexdigest())))
@@ -139,30 +156,30 @@ async def test_a_redelivered_managed_turns_worker_outbox_is_never_replayed(tmp_p
     store, authority, head_id, follower_id = await _lost_person_turn(
         tmp_path, monkeypatch, executed, tool_step=False, stopped=False)
     try:
-        worker = authority.db._read_one("SELECT status, generation FROM worker_executions WHERE execution_id=?",
+        worker = _read_one(authority.persistence, "SELECT status, generation FROM worker_executions WHERE execution_id=?",
                                         ('admission-worker:' + head_id,))
         assert worker[0] == 'unknown'
-        with pytest.raises(RuntimeStoreError):
-            adopt_worker_execution(authority.db, epoch=authority.epoch, execution_id='admission-worker:' + head_id,
+        with pytest.raises(AuthorityRefusal):
+            adopt_worker_execution(authority.persistence, epoch=authority.epoch, execution_id='admission-worker:' + head_id,
                                    session_id='s', generation=worker[1], adoption_secret='s3cret')
-        old_worker = dict(authority.db._read_one('SELECT * FROM worker_executions WHERE execution_id=?',
+        old_worker = dict(_read_one(authority.persistence, 'SELECT * FROM worker_executions WHERE execution_id=?',
                                                 ('admission-worker:' + head_id,)))
-        with authority.db._read_ctx() as conn:
+        with raw_holder(authority.persistence)._read_ctx() as conn:
             old_receipts = [tuple(row) for row in conn.execute(
                 'SELECT * FROM worker_receipts WHERE execution_id=?', ('admission-worker:' + head_id,))]
         await _drained(authority)
         assert executed == ['FOLLOWER']
-        assert _statuses(authority.db)[head_id] == ('unknown', None)
-        assert _statuses(authority.db)[follower_id] == ('terminal', 'completed')
-        assert authority.db._read_one("SELECT status FROM worker_executions WHERE execution_id=?",
+        assert _statuses(authority.persistence)[head_id] == ('unknown', None)
+        assert _statuses(authority.persistence)[follower_id] == ('terminal', 'completed')
+        assert _read_one(authority.persistence, "SELECT status FROM worker_executions WHERE execution_id=?",
                                       ('admission-worker:' + head_id,))[0] == 'unknown'
-        assert dict(authority.db._read_one('SELECT * FROM worker_executions WHERE execution_id=?',
+        assert dict(_read_one(authority.persistence, 'SELECT * FROM worker_executions WHERE execution_id=?',
                                            ('admission-worker:' + head_id,))) == old_worker
-        with authority.db._read_ctx() as conn:
+        with raw_holder(authority.persistence)._read_ctx() as conn:
             assert [tuple(row) for row in conn.execute('SELECT * FROM worker_receipts WHERE execution_id=?',
                                                        ('admission-worker:' + head_id,))] == old_receipts
-        with pytest.raises(RuntimeStoreError):
-            adopt_worker_execution(authority.db, epoch=authority.epoch, execution_id='admission-worker:' + head_id,
+        with pytest.raises(AuthorityRefusal):
+            adopt_worker_execution(authority.persistence, epoch=authority.epoch, execution_id='admission-worker:' + head_id,
                                    session_id='s', generation=worker[1], adoption_secret='s3cret')
     finally:
         store.close_all_db_handles()

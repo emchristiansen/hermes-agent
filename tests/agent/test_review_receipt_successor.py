@@ -9,6 +9,10 @@ from types import SimpleNamespace
 import pytest
 from tests.agent import test_steer_preflight_compression as support
 from tests.agent.test_merged_turn_receipt import _run, _assert_receipt_names_stored_rows
+from tests.agent.test_persisted_receipt_folds_and_store_faults import append_rows, compact_rows
+from tests.fixtures.storage_read import transcript_rows
+from tests.fixtures.storage_seed import seed_session
+from tests.gateway.fixtures.storage_handles import close_storage_handles, storage_handle
 
 
 def receipts(agent, history, result):
@@ -31,7 +35,7 @@ def test_real_turn_both_producers(monkeypatch, tmp_path, shape):
     history, agent, db, result, _payloads, rows = _run(monkeypatch, tmp_path, **options)
     try:
         got = receipts(agent, history, result)
-        current = db.get_messages(agent.session_id)
+        current = transcript_rows(db, agent.session_id)
         (tmp_path / f'real-{shape}.json').write_text(json.dumps({'session_id':agent.session_id,
             'receipts':got, 'messages':result['messages'], 'current_rows':current,
             'original_session_rows':rows, 'turn_message':agent._turn_user_message}, indent=2))
@@ -57,30 +61,25 @@ def test_real_turn_both_producers(monkeypatch, tmp_path, shape):
 
 @pytest.mark.parametrize('compacted', [False, True])
 def test_folded_prompt_cannot_publish_gapped_user_id_list(tmp_path, compacted):
-    from hermes_state import SessionDB
-    from agent.context_compressor import stamp_db_persisted_markers
-    from agent.agent_runtime_helpers import _merge_consecutive_users
-    db = SessionDB(db_path=tmp_path / 'folded.db')
-    db.create_session(session_id='folded', source='local')
+    from session_rules.turns import _merge_consecutive_users
+    db = storage_handle(tmp_path)
+    seed_session(db, 'folded', 'local')
     def persist(rows):
-        db.append_messages_batch('folded', rows)
-        stamp_db_persisted_markers(rows)
-        return rows
+        return append_rows(db, 'folded', rows)
     try:
         prompt, steer = persist([dict(role='user', content='prompt'), dict(role='user', content='steer', display_kind='steer')])
         turn = dict(prompt)
         merged, count = _merge_consecutive_users([prompt, steer])
         assert count == 1
         if compacted:
-            db.archive_and_compact('folded', merged)
-            stamp_db_persisted_markers(merged)
+            compact_rows(db, 'folded', merged)
         tail = persist([dict(role='assistant', content='response'), dict(role='user', content='later steer', display_kind='steer'), dict(role='assistant', content='done')])
         agent = SimpleNamespace(_session_db=db, session_id='folded', _persist_user_message_idx=0,
             _turn_user_message=turn, _persist_user_message_override=turn['content'],
             context_compressor=SimpleNamespace(compression_count=int(compacted)))
         result = {'messages':merged+tail, 'final_response':'done'}
         got = receipts(agent, [], result)
-        (tmp_path / f'folded-{compacted}.json').write_text(json.dumps({'receipts':got,'rows':db.get_messages('folded'),'messages':merged+tail,'original_identities':{'prompt':{'row_id':turn['_row_id'],'uid':turn['message_uid']},'steer':{'row_id':steer['_row_id'],'uid':steer['message_uid']},'later':{'row_id':tail[1]['_row_id'],'uid':tail[1]['message_uid']}}},indent=2))
+        (tmp_path / f'folded-{compacted}.json').write_text(json.dumps({'receipts':got,'rows':transcript_rows(db, 'folded'),'messages':merged+tail,'original_identities':{'prompt':{'row_id':turn['_row_id'],'uid':turn['message_uid']},'steer':{'row_id':steer['_row_id'],'uid':steer['message_uid']},'later':{'row_id':tail[1]['_row_id'],'uid':tail[1]['message_uid']}}},indent=2))
         for receipt in got.values():
             assert receipt and not receipt['complete']
             assert 'user_row_ids' not in receipt, 'absorbed steer occurrence omitted from positional list'

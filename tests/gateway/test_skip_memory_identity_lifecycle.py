@@ -124,10 +124,10 @@ def test_ordinary_and_distinct_sessions_still_load_and_a_launch_can_declare_an_i
     _view(SKILL, task_id='fresh', session_id=explicit.session_id)
     assert provider.loads == ['hindsight', 'hindsight']
     # A launch is an authoritative declaration: a new ordinary launch of a previously suppressed plain id loads.
-    from hermes_state_runtime import RuntimeStoreError
+    from persistence.core.errors import AuthorityRefusal
     from tools.skills_tool import suppress_memory_provider_loads_for
     suppress_memory_provider_loads_for('relaunched')
-    with pytest.raises(RuntimeStoreError, match='unknown_skill'):
+    with pytest.raises(AuthorityRefusal, match='unknown_skill'):
         render_launch_skills({'skip_memory': False, 'skills': [SKILL]}, 'relaunched')
     _view(SKILL, task_id='relaunched')
     assert provider.loads == ['hindsight'] * 5

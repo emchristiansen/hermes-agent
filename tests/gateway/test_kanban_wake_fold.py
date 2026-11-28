@@ -4,8 +4,9 @@ Each Kanban notice used to become its own queued admission. On 2026-11-04 the In
 local session held 31 queued notices (from 144 notify+wake subscriptions, the backlog released when
 local wakes started being delivered); at about a minute a turn, every slot a turn freed was
 refilled within one 5 s notifier tick, so its ``ADMISSION_QUEUE_MAX`` FIFO stayed full and refused
-human input. A new wake now folds the route's queued wakes into its own admission, oldest notice
-first, cancelling them in the same transaction; a human input already queued keeps its place.
+human input. A new wake now folds the route's newest queued wake (which carries every notice folded before it)
+into its own admission, oldest notice first, cancelling it in the same transaction; a human input
+already queued keeps its place.
 """
 import asyncio
 import json
@@ -25,13 +26,12 @@ async def busy_local(tmp_path, monkeypatch):
     from gateway.session_authority import initialize_session_authority
     from gateway.session_contract import SessionActor
     from gateway.session_local import create_local_session
-    from hermes_state import SessionDB
 
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     runner = GatewayRunner(GatewayConfig(sessions_dir=tmp_path / "sessions"))
-    db = SessionDB(tmp_path / "state.db")
-    runner.session_store._db = runner._session_db = db
-    authority = await initialize_session_authority(runner, profile_id="default", instance_id="owner", db=db)
+    # The authority takes the storage handle the runner's session store resolves for the profile.
+    authority = await initialize_session_authority(runner, profile_id="default", instance_id="owner")
+    db = authority.persistence
     turns, release = [], asyncio.Event()
 
     async def answer(event):
@@ -59,12 +59,14 @@ async def busy_local(tmp_path, monkeypatch):
         yield busy
     finally:
         release.set()
-        db.close()
+        runner.close_all_session_db_handles()
+        runner.session_store.close_all_db_handles()
 
 
 def _rows(busy):
-    from hermes_state_runtime import list_session_admissions
-    return list_session_admissions(busy.db, session_id=busy.ref.session_id, pending_only=False)
+    from gateway.session_authority import admission_row
+    return [admission_row(record) for record in
+            busy.db.admissions.list(session_id=busy.ref.session_id, pending_only=False)]
 
 
 def _queued_wakes(busy):
@@ -80,11 +82,11 @@ async def _occupy(busy):
 
 async def _human(busy, text):
     """A client input admitted like the local viewer's submit, not a producer wake."""
-    from hermes_state_runtime import admit_session_input
-    row = admit_session_input(busy.db, epoch=busy.authority.epoch, principal_id="human:test",
-                              session_id=busy.ref.session_id, request_id="human-" + text,
-                              payload={"text": text})
-    return row
+    from gateway.session_authority import admission_row
+    record, _created = busy.db.admissions.admit(epoch=busy.authority.epoch, principal_id="human:test",
+                                                session_id=busy.ref.session_id, request_id="human-" + text,
+                                                payload={"text": text})
+    return admission_row(record)
 
 
 @pytest.mark.asyncio
@@ -143,16 +145,17 @@ async def test_a_wake_whose_folded_row_was_claimed_first_cancels_nothing(busy_lo
     busy = busy_local
     await _occupy(busy)
     await deliver_wake(busy.adapter, text="kanban: t_1 completed", source=busy.source)
-    fold = session_automation._fold_queued_kanban_wakes
+    from tests.fixtures.storage_holder import raw_holder
+    fold = session_automation._fold_queued_kanban_wake
 
     async def claimed_meanwhile(authority, entry, identity, text, category):
         folded = await fold(authority, entry, identity, text, category)
-        with busy.db._lock:  # the drain starts the folded wake between the read and the write
-            busy.db._conn.execute("UPDATE session_admissions SET status='started',owner_epoch=?,generation=1 "
-                                  "WHERE admission_id=?", (busy.authority.epoch, *folded[1]))
-            busy.db._conn.commit()
+        # the drain starts the folded wake between the read and the write
+        raw_holder(busy.db)._execute_write(lambda conn: conn.execute(
+            "UPDATE session_admissions SET status='started',owner_epoch=?,generation=1 WHERE admission_id=?",
+            (busy.authority.epoch, folded[1])))
         return folded
-    monkeypatch.setattr(session_automation, '_fold_queued_kanban_wakes', claimed_meanwhile)
+    monkeypatch.setattr(session_automation, '_fold_queued_kanban_wake', claimed_meanwhile)
 
     with pytest.raises(WakeNotAccepted) as refused:
         await deliver_wake(busy.adapter, text="kanban: t_2 completed", source=busy.source)
@@ -164,66 +167,72 @@ async def test_a_wake_whose_folded_row_was_claimed_first_cancels_nothing(busy_lo
 
 @pytest.mark.asyncio
 async def test_a_refused_fold_cancels_nothing_and_leaves_the_queue_as_it_was(busy_local, monkeypatch):
-    """A fold whose write is refused (here the owner admission gate) rolls back every cancellation."""
+    """A fold whose write is refused after its cancellation ran (here a refusal raised right after the
+    admission's typed extras, inside the write transaction) rolls the cancellation back."""
     from gateway.wake import WakeNotAccepted, deliver_wake
-    from hermes_state_runtime import RuntimeStoreError
+    from persistence.core.errors import AuthorityRefusal
+    from persistence.sqlite.authority import _admission_store
     busy = busy_local
     await _occupy(busy)
     for n in (1, 2):
         await deliver_wake(busy.adapter, text=f"kanban: t_{n} completed", source=busy.source)
     before = [(row['admission_id'], row['status'], row['outcome']) for row in _rows(busy)]
-    gate = busy.authority._admission_gate
+    extras = _admission_store.authorize_admission
+    ran = []
 
-    def refusing(authorize=None, **kwargs):
-        inner = gate(authorize, **kwargs)
-
-        def guard(conn):
-            inner(conn)  # the fold's cancellations run here, inside the write transaction
-            raise RuntimeStoreError('runtime_draining')
-        return guard
-    monkeypatch.setattr(busy.authority, '_admission_gate', refusing)
+    def refusing(*args, **kwargs):
+        extras(*args, **kwargs)  # the fold's supersession cancels the waiting wake here, inside the write
+        ran.append(kwargs.get('supersedes'))
+        raise AuthorityRefusal('runtime_draining')
+    monkeypatch.setattr(_admission_store, 'authorize_admission', refusing)
 
     with pytest.raises(WakeNotAccepted):
         await deliver_wake(busy.adapter, text="kanban: t_3 completed", source=busy.source)
+    assert ran and ran[0] is not None  # the refused write did supersede the waiting wake before refusing
     assert [(row['admission_id'], row['status'], row['outcome']) for row in _rows(busy)] == before
 
 
 @pytest.mark.asyncio
-async def test_a_wake_folds_a_full_fifo_of_legacy_wakes(busy_local, monkeypatch):
+async def test_a_wake_folds_into_a_full_fifo_of_legacy_wakes(busy_local, monkeypatch):
     """The 2026-11-04 shape: a FIFO already full (ADMISSION_QUEUE_MAX) of unfolded wakes admitted
     one per notice, plus a human input behind some of them. The next wake needs only the room its
-    fold leaves, so it is admitted, and the human input moves to the head."""
+    fold leaves, so it is admitted. It supersedes the newest waiting wake only (the store supersedes
+    one queued row per admission); the older pre-fold wakes and the human input keep their FIFO place."""
     from gateway import session_automation
     from gateway.wake import deliver_wake
-    from hermes_state_runtime import ADMISSION_QUEUE_MAX
+    from persistence.authority.vocabulary import ADMISSION_QUEUE_MAX
     busy = busy_local
     await _occupy(busy)
-    fold = session_automation._fold_queued_kanban_wakes
+    fold = session_automation._fold_queued_kanban_wake
 
     async def unfolded(authority, entry, identity, text, category):  # the pre-fold producer
-        return text, (), ()
-    monkeypatch.setattr(session_automation, '_fold_queued_kanban_wakes', unfolded)
+        return text, None, ()
+    monkeypatch.setattr(session_automation, '_fold_queued_kanban_wake', unfolded)
     for n in range(ADMISSION_QUEUE_MAX - 1):
         if n == 10:
             human = await _human(busy, "eric asks")
         await deliver_wake(busy.adapter, text=f"kanban: t_{n} completed", source=busy.source)
-    assert len([row for row in _rows(busy) if row['status'] == 'queued']) == ADMISSION_QUEUE_MAX
-    monkeypatch.setattr(session_automation, '_fold_queued_kanban_wakes', fold)
+    before = [row['admission_id'] for row in _rows(busy) if row['status'] == 'queued']
+    assert len(before) == ADMISSION_QUEUE_MAX
+    monkeypatch.setattr(session_automation, '_fold_queued_kanban_wake', fold)
 
     await deliver_wake(busy.adapter, text="kanban: t_new completed", source=busy.source)
     queued = [row for row in _rows(busy) if row['status'] == 'queued']
-    assert [row['admission_id'] for row in queued][:1] == [human['admission_id']]
-    assert len(queued) == 2
-    assert queued[1]['payload']['text'] == "\n\n".join(
-        [*(f"kanban: t_{n} completed" for n in range(ADMISSION_QUEUE_MAX - 1)), "kanban: t_new completed"])
-    assert len(queued[1]['payload']['local_automation_v1']['identities']) == ADMISSION_QUEUE_MAX
+    assert len(queued) == ADMISSION_QUEUE_MAX
+    assert [row['admission_id'] for row in queued[:-1]] == before[:-1]  # every other row keeps its place
+    assert queued[10]['admission_id'] == human['admission_id']
+    last = ADMISSION_QUEUE_MAX - 2
+    assert queued[-1]['payload']['text'] == f"kanban: t_{last} completed\n\nkanban: t_new completed"
+    assert len(queued[-1]['payload']['local_automation_v1']['identities']) == 2
+    cancelled = [row for row in _rows(busy) if row['outcome'] == 'cancelled']
+    assert [row['admission_id'] for row in cancelled] == before[-1:]
 
 
 @pytest.mark.asyncio
 async def test_a_wake_with_nothing_to_fold_still_respects_a_full_fifo(busy_local):
     """No bypass: the cap still refuses a wake when the FIFO is full of inputs it cannot fold."""
     from gateway.wake import WakeNotAccepted, deliver_wake
-    from hermes_state_runtime import ADMISSION_QUEUE_MAX
+    from persistence.authority.vocabulary import ADMISSION_QUEUE_MAX
     busy = busy_local
     await _occupy(busy)
     for n in range(ADMISSION_QUEUE_MAX):

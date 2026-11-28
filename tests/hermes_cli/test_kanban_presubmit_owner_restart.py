@@ -40,6 +40,7 @@ import time
 import pytest
 
 from gateway.status import get_process_start_time
+from tests.gateway.fixtures.storage_handles import close_storage_handles
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_connect as kbc
 from hermes_cli import kanban_db_dispatch as kbd
@@ -145,10 +146,16 @@ class _Host:
         self.record = self.home / 'gateway_state.json'
         self.sent = tmp_path / 'sent.log'
         self.connects = tmp_path / 'connects.log'
-        self.ledger = tmp_path / 'owner-state.db'
-        with sqlite3.connect(self.ledger) as ledger:  # the admitting owner's ledger: settled, not paused
-            ledger.execute('CREATE TABLE session_admissions (target_session_id TEXT, request_id TEXT, status TEXT, outcome TEXT)')
-            ledger.execute("INSERT INTO session_admissions VALUES ('s', 'r', 'terminal', 'failed')")
+        # The admitting owner's ledger, a real store (the dispatcher reads it through the storage interface):
+        # admission ``r`` on session ``s``, settled ``failed``, not paused.
+        from persistence_assembly import open_persistence, profile_scope, store_location
+        from tests.fixtures.storage_seed import seed_admission, seed_session
+        ledger_home = tmp_path / 'owner'
+        ledger_home.mkdir()
+        with open_persistence(profile_scope(home=ledger_home)) as ledger:
+            seed_session(ledger, 's', 'cli')
+            seed_admission(ledger, 's', 'r', 'terminal', 'failed')
+        self.ledger = store_location(profile_scope(home=ledger_home))
         self.owners: list[subprocess.Popen] = []
         self.submitters: list[subprocess.Popen] = []
         self.scenario: dict = {}
@@ -432,7 +439,9 @@ async def test_real_owner_admission_reopens_the_grace_after_a_counted_failure(ho
     from gateway.session_managed_worker import _fence_lost_worker
     from gateway.session_unattended_unknown import settle_unattended_unknown
     from hermes_cli.kanban_presubmit_grace import accepted
-    from hermes_state_runtime import claim_session_input, find_session_admission
+    from gateway.session_persistence import authority_persistence
+    from persistence_assembly import store_location
+    from tests.fixtures.storage_holder import raw_holder
     from tests.gateway.test_session_follow_profile_config import _owner
 
     (host.home / 'config.yaml').write_text(json.dumps(
@@ -465,14 +474,16 @@ async def test_real_owner_admission_reopens_the_grace_after_a_counted_failure(ho
         sid, receipt = answer['session_id'], answer['receipt']
         binding = json.loads(marker()[0])  # step 1: the board marker
         assert (binding['session_id'], binding['pid']) == (sid, os.getpid())
-        assert binding['db'] == str(Path(authority.db.db_path).resolve())
-        queued = find_session_admission(authority.db, principal_id=connection.actor.subject, session_id=sid,
+        ledger = authority_persistence(authority)
+        assert binding['db'] == str(store_location(ledger.scope).resolve())
+        queued = ledger.admissions.match(principal_id=connection.actor.subject, session_id=sid,
                                         request_id=binding['request_id'])  # step 2: the queue accepted it
-        assert queued is not None and queued['admission_id'] == receipt['admission_id']
-        assert (queued['status'], receipt['status']) == ('queued', 'queued')
+        assert len(queued) == 1 and queued[0].admission_id == receipt['admission_id']
+        assert (queued[0].status, receipt['status']) == ('queued', 'queued')
         assert accepted(marker()[0])
-        row = claim_session_input(authority.db, epoch=authority.epoch, session_id=sid)
-        authority.db._execute_write(lambda c: c.execute(
+        claimed = ledger.admissions.claim(epoch=authority.epoch, session_id=sid)
+        row = {'admission_id': claimed.admission_id, 'generation': claimed.generation}
+        raw_holder(ledger)._execute_write(lambda c: c.execute(  # the owner's worker registration (no verb writes it)
             "INSERT INTO worker_executions(execution_id,session_id,kind,owner_epoch,generation,status,adoption_digest) "
             "VALUES('execution',?,'compute',?,?,'registered','test')", (sid, authority.epoch, row['generation'])))
         await _fence_lost_worker(authority, row, {'epoch': authority.epoch, 'generation': row['generation'],

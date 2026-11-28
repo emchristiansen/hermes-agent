@@ -5,7 +5,7 @@ title thread. The thread later reopened the store and wrote it under an independ
 before the home's stores close or its reservation goes, only the title upgrades writing a store under THAT home.
 
 The real-producer pair uses the shape of the review's ``test_review_q06_title_unserve.py``: an initialized runner serving
-alpha and beta, alpha's registry SessionDB, a real ``run_conversation`` on the gateway executor, the real title
+alpha and beta, alpha's registry-shared store holder (``raw_holder``), a real ``run_conversation`` on the gateway executor, the real title
 spawn/registration/persistence, the production unserve and stop, and separate contender processes. Only the model answers
 (the title one held on an event) and the unrelated MCP/memory/log teardown are substituted. Here the held title is
 released after the unserves, before the whole stop. The stop then closes and releases normally (the review's probe holds
@@ -36,14 +36,49 @@ from types import SimpleNamespace
 import pytest
 
 from tests.agent.test_run_agent import _mock_response
+from tests.fixtures.storage_holder import raw_holder
+from tests.fixtures.storage_seed import seed_session
 from tests.gateway.test_hosted_group_members import _gateway
 from tests.gateway.test_profile_store_release import _external_teardown, _let_go
 from tests.gateway.test_shutdown_async_delegation_writers import _make_agent
 from tests.gateway.test_shutdown_hosted_room_writers import _contender, _probe
 
 
+@pytest.fixture(autouse=True)
+def _voice_modes_in_the_test_home(tmp_path, monkeypatch):
+    """``GatewayRunner._VOICE_MODE_PATH`` is bound from the process home when ``gateway.run`` is first imported; a file
+    collected earlier in the session that imports it at module level binds it outside this test's home, and every
+    ``GatewayRunner()`` here then trips the home I/O guard. Pin it under this test's own directory (local helper until
+    the shared gateway fixtures do it; see the tB log REQUEST)."""
+    from gateway.run import GatewayRunner
+    monkeypatch.setattr(GatewayRunner, '_VOICE_MODE_PATH', tmp_path / 'gateway_voice_mode.json')
+
+
 def _read(contender):
     return json.loads(contender.stdout.readline())['contender']
+
+
+def _alpha_store(runner, home):
+    """alpha's authority handle and the registry-shared holder its store writes through."""
+    persistence = runner.session_authorities.for_home(home).persistence
+    return persistence, raw_holder(persistence)
+
+
+def _observe(monkeypatch, db, on_write, on_close=lambda holder: None):
+    """Observe every write to, and every physical close of, alpha's store file: per file, not per holder object (the
+    backend acquires a new holder after the registry closes ``db``, and a later write goes through that one;
+    a registry-owned holder's ``close()`` only releases a reference). ``_observe_store`` is the async-delegation
+    witnesses' helper for the same observation."""
+    from pathlib import Path
+    from tests.gateway.test_shutdown_async_delegation_writers import _observe_store
+    _observe_store(monkeypatch, Path(db.db_path), on_write, on_close)
+
+
+def _close_if_unshared(db):
+    """The test's own last close of *db*: only once the registry no longer owns it (a shared holder's close would
+    drop a reference the test never took)."""
+    if not db._shared_registry_owned:
+        db.close()
 
 
 @pytest.mark.parametrize('retire_before_unserve', [False, True], ids=['title-held', 'title-retired'])
@@ -59,32 +94,28 @@ def test_unserve_keeps_only_the_profile_whose_title_writer_lives(tmp_path, monke
         return 'Profile local title witness'
     monkeypatch.setattr(tg, 'generate_title', model)
     with _gateway(tmp_path, monkeypatch, served=('alpha', 'beta')) as (runner, homes, call):
-        home = homes['alpha']; beta = homes['beta']; db = runner.session_authorities.for_home(home).db
+        home = homes['alpha']; beta = homes['beta']; _persistence, db = _alpha_store(runner, home)
         child, child_db = _make_agent(monkeypatch, home)
-        assert child_db is db
+        assert raw_holder(child_db) is db
         child.platform = 'api_server'
         child.context_compressor.threshold_tokens = 10**9
         child._interruptible_api_call = lambda _kwargs: _mock_response(content='Completed alpha turn', finish_reason='stop')
-        real_write = db._execute_write; real_close = db.close
 
-        def write(fn, *a, **kw):
-            row = {'thread': threading.current_thread().name, 'owned': process_ownership.owns(home),
-                   'connection_absent': db._conn is None, 'after_close': bool(closes), 'probe': _probe(home)}
-            writes.append(row)
-            result = real_write(fn, *a, **kw); row['returned'] = True
-            return result
+        def write(holder):
+            writes.append({'thread': threading.current_thread().name, 'owned': process_ownership.owns(home),
+                           'connection_absent': holder._conn is None, 'after_close': bool(closes),
+                           'probe': _probe(home)})
 
-        def close(*a, **kw):
-            closes.append({'thread_live': upgrade.is_alive() if upgrade else None})
-            return real_close(*a, **kw)
-        monkeypatch.setattr(db, '_execute_write', write)
+        def close(holder):
+            if upgrade is not None:   # observed from the title's registration on, as before
+                closes.append({'thread_live': upgrade.is_alive()})
+        _observe(monkeypatch, db, write, close)
         turn = call(runner._run_in_executor_with_context(child.run_conversation, 'Investigate profile local title ownership'))
         assert turn['final_response'] == 'Completed alpha turn', turn
         assert entered.wait(15)
         upgrades = [t for t in tg._UPGRADE_THREADS if t.is_alive()]
         assert len(upgrades) == 1, upgrades
         upgrade = upgrades[0]
-        monkeypatch.setattr(db, 'close', close)
         try:
             if retire_before_unserve:
                 release.set(); upgrade.join(20); assert not upgrade.is_alive()
@@ -99,7 +130,7 @@ def test_unserve_keeps_only_the_profile_whose_title_writer_lives(tmp_path, monke
             obs['beta'] = {'owned': process_ownership.owns(beta), 'contender': _read(contender)}
             release.set(); upgrade.join(20)        # the held title finishes before the whole stop
             obs['writer_alive_before_stop'] = upgrade.is_alive()
-            obs['title_before_stop'] = db.get_session_title(child.session_id) if db._conn is not None else None
+            obs['title_before_stop'] = child_db.sessions.get_title(child.session_id) if db._conn is not None else None
             call(runner.stop()); release_gateway_runtime_lock()
             contender = _contender(home); contenders.append(contender)
             obs['after_stop'] = {'owned': process_ownership.owns(home), 'db_closed': db._conn is None,
@@ -123,7 +154,7 @@ def test_unserve_keeps_only_the_profile_whose_title_writer_lives(tmp_path, monke
             release.set(); upgrade.join(20)
             for contender in contenders:
                 _let_go(contender)
-            db.close()
+            _close_if_unshared(db)
 
 
 def test_retirement_reads_titles_after_the_turns_that_register_them_retired(tmp_path, monkeypatch):
@@ -135,10 +166,11 @@ def test_retirement_reads_titles_after_the_turns_that_register_them_retired(tmp_
     gate = threading.Event(); registered = []
     real_join = workers.join_authority_work
     with _gateway(tmp_path, monkeypatch, served=('alpha', 'beta')) as (runner, homes, call):
-        home = homes['alpha']; db = runner.session_authorities.for_home(home).db
+        home = homes['alpha']; alpha_authority = runner.session_authorities.for_home(home)
+        db = raw_holder(alpha_authority.persistence)
 
         async def join(authority, timeout):
-            if authority.db is db and not registered:   # alpha's last turn hands its title over as it retires
+            if authority is alpha_authority and not registered:   # alpha's last turn hands its title over as it retires
                 thread = threading.Thread(target=gate.wait, args=(30,), name='auto-title', daemon=True)
                 tg._UPGRADE_STORES[thread] = str(db.db_path)
                 tg.start_title_upgrade(thread); registered.append(thread)
@@ -261,32 +293,28 @@ def test_the_control_consumer_answers_a_held_title_retained_then_releases_after_
         return 'Control consumer title witness'
     monkeypatch.setattr(tg, 'generate_title', model)
     with _host(tmp_path, monkeypatch, served=('alpha', 'beta')) as (runner, root, homes, call):
-        home = homes['alpha']; beta = homes['beta']; db = runner.session_authorities.for_home(home).db
+        home = homes['alpha']; beta = homes['beta']; _persistence, db = _alpha_store(runner, home)
         child, child_db = _make_agent(monkeypatch, home)
-        assert child_db is db
+        assert raw_holder(child_db) is db
         child.platform = 'api_server'
         child.context_compressor.threshold_tokens = 10**9
         child._interruptible_api_call = lambda _kwargs: _mock_response(content='Completed consumer turn', finish_reason='stop')
-        real_write = db._execute_write; real_close = db.close
 
-        def write(fn, *a, **kw):
-            row = {'thread': threading.current_thread().name, 'owned': process_ownership.owns(home),
-                   'connection_absent': db._conn is None, 'after_close': bool(closes), 'probe': _probe(home)}
-            writes.append(row)
-            result = real_write(fn, *a, **kw); row['returned'] = True
-            return result
+        def write(holder):
+            writes.append({'thread': threading.current_thread().name, 'owned': process_ownership.owns(home),
+                           'connection_absent': holder._conn is None, 'after_close': bool(closes),
+                           'probe': _probe(home)})
 
-        def close(*a, **kw):
-            closes.append({'thread_live': upgrade.is_alive() if upgrade else None})
-            return real_close(*a, **kw)
-        monkeypatch.setattr(db, '_execute_write', write)
+        def close(holder):
+            if upgrade is not None:   # observed from the title's registration on, as before
+                closes.append({'thread_live': upgrade.is_alive()})
+        _observe(monkeypatch, db, write, close)
         turn = call(runner._run_in_executor_with_context(child.run_conversation, 'Investigate control consumer title ownership'))
         assert turn['final_response'] == 'Completed consumer turn', turn
         assert entered.wait(15)
         upgrades = [t for t in tg._UPGRADE_THREADS if t.is_alive()]
         assert len(upgrades) == 1, upgrades
         upgrade = upgrades[0]
-        monkeypatch.setattr(db, 'close', close)
         requests = _record_requests(monkeypatch)
         try:
             _cli_as(monkeypatch, 'alpha', home, root)
@@ -308,7 +336,7 @@ def test_the_control_consumer_answers_a_held_title_retained_then_releases_after_
             obs['beta_requests'] = list(requests)
             contenders.append(_contender(beta)); obs['beta'] = {'owned': process_ownership.owns(beta), 'contender': _read(contenders[-1])}
             release.set(); upgrade.join(20)
-            obs['title'] = db.get_session_title(child.session_id)
+            obs['title'] = child_db.sessions.get_title(child.session_id)
             obs['owned_after_title'] = process_ownership.owns(home)
             _let_go(contenders.pop(0))                     # alpha's refused contender gives up
             del requests[:]
@@ -356,25 +384,20 @@ def test_a_deferred_title_handed_over_after_the_profile_retired_is_refused(tmp_p
     monkeypatch.setattr(tg, 'title_upgrade_must_wait_for_turn', lambda runtime: True)   # the self-hosted (deferred) branch
     monkeypatch.setattr(tg, 'generate_title', lambda *a, **k: modelled.append(1) or 'Late deferred title')
     with _gateway(tmp_path, monkeypatch, served=('alpha', 'beta')) as (runner, homes, call):
-        home = homes['alpha']; db = runner.session_authorities.for_home(home).db
+        home = homes['alpha']; persistence, db = _alpha_store(runner, home)
         _make_agent(monkeypatch, home)
-        db.create_session('deferred', source='test')
+        seed_session(persistence, 'deferred', 'test')
         with _profile_runtime_scope(home):
-            upgrade = tg.maybe_auto_title(db, 'deferred', 'Investigate the deferred title fence',
-                                          main_runtime={'model': 'test/model', 'provider': 'custom', 'base_url': 'http://127.0.0.1:9'})
+            upgrade = tg.maybe_auto_title(persistence, 'deferred', 'Investigate the deferred title fence',
+                                          main_runtime={'model': 'test/model', 'provider': 'custom', 'base_url': 'http://127.0.0.1:9'},
+                                          persistence=persistence)
         assert upgrade is not None and upgrade.ident is None and upgrade not in tg._UPGRADE_THREADS
         assert tg._UPGRADE_STORES.get(upgrade) == str(db.db_path)
-        instant = db.get_session_title('deferred')
-        real_write = db._execute_write; real_close = db.close
-
-        def write(fn, *a, **kw):
-            writes.append({'thread': threading.current_thread().name, 'owned': process_ownership.owns(home), 'after_close': bool(closes)})
-            return real_write(fn, *a, **kw)
-
-        def close(*a, **kw):
-            closes.append(True)
-            return real_close(*a, **kw)
-        monkeypatch.setattr(db, '_execute_write', write); monkeypatch.setattr(db, 'close', close)
+        instant = persistence.sessions.get_title('deferred')
+        _observe(monkeypatch, db, lambda holder: writes.append({'thread': threading.current_thread().name,
+                                                                'owned': process_ownership.owns(home),
+                                                                'after_close': bool(closes)}),
+                 lambda holder: closes.append(True))
         try:
             with _external_teardown():
                 alpha = call(runner._unserve_profile('alpha', home))
@@ -454,12 +477,13 @@ def test_a_deferred_title_stays_refused_after_a_reserve_attempt_releases_the_hom
     monkeypatch.setattr(tg, 'title_upgrade_must_wait_for_turn', lambda runtime: True)   # the self-hosted (deferred) branch
     monkeypatch.setattr(tg, 'generate_title', lambda *a, **k: modelled.append(1) or 'Late deferred title after reserve')
     with _gateway(tmp_path, monkeypatch, served=('alpha', 'beta')) as (runner, homes, call):
-        home = homes['alpha']; db = runner.session_authorities.for_home(home).db
+        home = homes['alpha']; _persistence, db = _alpha_store(runner, home)
         child, child_db = _make_agent(monkeypatch, home)
-        assert child_db is db
-        db.create_session('deferred-reserve', source='test')
+        assert raw_holder(child_db) is db
+        seed_session(child_db, 'deferred-reserve', 'test')
         with _profile_runtime_scope(home):
-            upgrade = tg.maybe_auto_title(db, 'deferred-reserve', 'Investigate the title fence across a failed reserve')
+            upgrade = tg.maybe_auto_title(child_db, 'deferred-reserve', 'Investigate the title fence across a failed reserve',
+                                          persistence=child_db)
         assert upgrade is not None and upgrade.ident is None
         child._deferred_title_upgrade = upgrade      # the turn's finalizer hands it over later
         with _external_teardown():
@@ -477,12 +501,8 @@ def test_a_deferred_title_stays_refused_after_a_reserve_attempt_releases_the_hom
         obs['before_late_start'] = {'owned': process_ownership.owns(home), 'contender': _read(contenders[-1]),
                                     'authority': runner.session_authorities.for_home(home) is not None,
                                     'fenced': _root(home) in tg._FENCED_HOMES}
-        real_write = db._execute_write
-
-        def write(fn, *a, **kw):
-            writes.append({'thread': threading.current_thread().name, 'owned': process_ownership.owns(home)})
-            return real_write(fn, *a, **kw)
-        monkeypatch.setattr(db, '_execute_write', write)
+        _observe(monkeypatch, db, lambda holder: writes.append({'thread': threading.current_thread().name,
+                                                                'owned': process_ownership.owns(home)}))
         try:
             start_deferred_title_upgrade(child)
             if upgrade.ident is not None:
@@ -499,7 +519,7 @@ def test_a_deferred_title_stays_refused_after_a_reserve_attempt_releases_the_hom
         finally:
             for contender in contenders:
                 _let_go(contender)
-            db.close()
+            _close_if_unshared(db)
 
 
 @pytest.mark.platforms('linux')
@@ -520,12 +540,13 @@ def test_a_failed_reserve_keeps_an_already_started_title_owned_then_releases_and
     monkeypatch.setattr(tg, 'title_upgrade_must_wait_for_turn', lambda runtime: True)
     monkeypatch.setattr(tg, 'generate_title', model)
     with _gateway(tmp_path, monkeypatch, served=('alpha', 'beta')) as (runner, homes, call):
-        home = homes['alpha']; db = runner.session_authorities.for_home(home).db
+        home = homes['alpha']; _persistence, db = _alpha_store(runner, home)
         child, child_db = _make_agent(monkeypatch, home)
-        assert child_db is db
-        db.create_session('live-old', source='test')
+        assert raw_holder(child_db) is db
+        seed_session(child_db, 'live-old', 'test')
         with _profile_runtime_scope(home):
-            upgrade = tg.maybe_auto_title(db, 'live-old', 'Investigate a title started during a failed reserve')
+            upgrade = tg.maybe_auto_title(child_db, 'live-old', 'Investigate a title started during a failed reserve',
+                                          persistence=child_db)
         assert upgrade is not None and upgrade.ident is None
         child._deferred_title_upgrade = upgrade
         with _external_teardown():
@@ -536,12 +557,8 @@ def test_a_failed_reserve_keeps_an_already_started_title_owned_then_releases_and
             assert entered.wait(10)
             obs['during_build'] = {'owned': process_ownership.owns(home), 'writer_alive': upgrade.is_alive()}
         restore = _failing_initialize(monkeypatch, home, started_during_build)
-        real_write = db._execute_write
-
-        def write(fn, *a, **kw):
-            writes.append({'thread': threading.current_thread().name, 'owned': process_ownership.owns(home)})
-            return real_write(fn, *a, **kw)
-        monkeypatch.setattr(db, '_execute_write', write)
+        _observe(monkeypatch, db, lambda holder: writes.append({'thread': threading.current_thread().name,
+                                                                'owned': process_ownership.owns(home)}))
         try:
             obs['serve_error'] = call(runner._serve_profile_runtime('alpha', home))
             contenders.append(_contender(home))
@@ -552,18 +569,18 @@ def test_a_failed_reserve_keeps_an_already_started_title_owned_then_releases_and
                 obs['beta_unserve'] = call(runner._unserve_profile('beta', homes['beta']))
             contenders.append(_contender(homes['beta'])); obs['beta_contender'] = _read(contenders[-1])
             gate.set(); upgrade.join(20)
-            obs['old_title'] = db.get_session_title('live-old')
+            obs['old_title'] = child_db.sessions.get_title('live-old')
             obs['writer_alive_after_join'] = upgrade.is_alive()
             restore()
             monkeypatch.setattr(tg, 'title_upgrade_must_wait_for_turn', lambda runtime: False)
             obs['reserve_again'] = call(runner._serve_profile_runtime('alpha', home))
-            fresh = runner.session_authorities.for_home(home).db
-            fresh.create_session('live-new', source='test')
+            fresh = runner.session_authorities.for_home(home).persistence
+            seed_session(fresh, 'live-new', 'test')
             with _profile_runtime_scope(home):
-                new = tg.maybe_auto_title(fresh, 'live-new', 'Investigate the next generation title')
+                new = tg.maybe_auto_title(fresh, 'live-new', 'Investigate the next generation title', persistence=fresh)
             assert new is not None
             new.join(20)
-            obs['new_title'] = fresh.get_session_title('live-new')
+            obs['new_title'] = fresh.sessions.get_title('live-new')
             with _external_teardown():
                 obs['last_unserve'] = call(runner._unserve_profile('alpha', home))
             contenders.append(_contender(home)); obs['last_contender'] = _read(contenders[-1])
@@ -584,7 +601,7 @@ def test_a_failed_reserve_keeps_an_already_started_title_owned_then_releases_and
                 upgrade.join(20)
             for contender in contenders:
                 _let_go(contender)
-            db.close()
+            _close_if_unshared(db)
 
 
 def test_a_failed_initialization_restores_the_fence_unless_a_writer_started(tmp_path, monkeypatch):

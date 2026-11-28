@@ -7,9 +7,13 @@ independent process can own that store; only a stop that actually closed the sto
 - STARTUP-01: the real ``start_gateway`` outer finally, cancelled in its pre-stop drain while a
   writer on the runner's executor is live, must not release the launch profile.
 - A stop cancelled before its first step (the same bypass one step later) keeps the reservations.
-- TOKEN-01: a SessionDB token writer still live past its close join keeps its store open and owned.
-- CLOSE-QUAL-01: a store close that raises (here SessionDB's own retired-generation capture
+- TOKEN-01: a store holder's token writer still live past its close join keeps its store open and owned.
+- CLOSE-QUAL-01: a store close that raises (here the holder's own retired-generation capture
   failure) does not attest a closed store, even where a quiet layer swallows the exception.
+
+The store is the SQLite backend's registry-shared holder (``persistence.sqlite._holder.StoreHolder``,
+reached through ``tests.fixtures.storage_holder.raw_holder``); the stop closes it through
+``persistence_assembly.close_all_stores`` and its verdict reads ``unsettled_closes``.
 - Controls: a clean startup failure and a close that finishes still release.
 
 Failures are injected (a held writer, a slow room Stop, a held token batch, a failed capture);
@@ -25,8 +29,21 @@ from unittest.mock import patch
 
 import pytest
 
+from persistence_assembly import store_location
+from tests.fixtures.storage_holder import raw_holder
+from tests.fixtures.storage_seed import seed_session
 from tests.gateway.test_hosted_group_members import _gateway
 from tests.gateway.test_shutdown_hosted_room_writers import _alpha, _contender, _probe, _stuck_room
+
+
+@pytest.fixture(autouse=True)
+def _voice_modes_in_the_test_home(tmp_path, monkeypatch):
+    """``GatewayRunner._VOICE_MODE_PATH`` is bound from the process home when ``gateway.run`` is first imported; a file
+    collected earlier in the session that imports it at module level binds it outside this test's home, and every
+    ``GatewayRunner()`` here then trips the home I/O guard. Pin it under this test's own directory (local helper until
+    the shared gateway fixtures do it; see the tB log REQUEST)."""
+    from gateway.run import GatewayRunner
+    monkeypatch.setattr(GatewayRunner, '_VOICE_MODE_PATH', tmp_path / 'gateway_voice_mode.json')
 
 
 def _answer(contender):
@@ -43,7 +60,7 @@ def _let_go(contender):
 
 def _bootstrap_patches(run_runner):
     """The external boot chores and listeners of ``start_gateway`` (no live services, no provider);
-    runtime initialization, the drain, the stop, ownership and SessionDB stay real."""
+    runtime initialization, the drain, the stop, ownership and the store stay real."""
     from gateway import run, run_bootstrap as boot
 
     async def nothing(*args, **kwargs):
@@ -112,7 +129,7 @@ async def test_a_cancelled_startup_cleanup_keeps_the_launch_profile_owned(tmp_pa
     async def failed_start(runner, signals):
         box['runner'] = runner
         authority = runner.session_authority
-        box['db_path'] = authority.db.db_path
+        box['db_path'] = store_location(authority.persistence.scope)
         service = CanonicalHostedRoomService(authority, asyncio.get_running_loop())
         authority.hosted_room_service = service
         original = service.stop
@@ -126,7 +143,7 @@ async def test_a_cancelled_startup_cleanup_keeps_the_launch_profile_owned(tmp_pa
         def writer():
             release_writer.wait(60)
             probes['at_write'] = _probe(home)  # who holds the launch profile's flock as it writes
-            authority.db.create_session('startup-late-write', source='test')
+            seed_session(authority.persistence, 'startup-late-write', 'test')
             return 'wrote'
         box['future'] = runner._get_executor().submit(writer)
         raise RuntimeError('injected startup failure after a writer started')
@@ -282,14 +299,15 @@ def test_a_stop_cancelled_before_its_first_step_keeps_the_reservations(tmp_path,
 @pytest.mark.platforms('linux')
 def test_a_token_writer_that_outlives_its_close_keeps_the_store_open_and_owned(tmp_path, monkeypatch, caplog):
     """TOKEN-01. The store's own token writer is mid-batch when the whole runtime stops and stays so
-    past SessionDB's native 10 s join. The stop must neither close that connection (the writer would
+    past the holder's native 10 s join. The stop must neither close that connection (the writer would
     reopen it) nor let the release free the profile; the writer's late write lands while still owned."""
     from gateway.runtime_ownership import process_ownership
     from gateway.status import release_gateway_runtime_lock
     caplog.set_level(logging.INFO)
     with _gateway(tmp_path, monkeypatch, served=()) as (runner, homes, call):
-        home, db = homes['default'], runner.session_authority.db
-        db.create_session('token-late-write', source='test')
+        home, persistence = homes['default'], runner.session_authority.persistence
+        db = raw_holder(persistence)
+        seed_session(persistence, 'token-late-write', 'test')
         entered, release, wrote = threading.Event(), threading.Event(), threading.Event()
         probes = {}
         original = db._apply_token_batch
@@ -302,7 +320,7 @@ def test_a_token_writer_that_outlives_its_close_keeps_the_store_open_and_owned(t
             original(batch)
             wrote.set()
         monkeypatch.setattr(db, '_apply_token_batch', held)
-        db.queue_token_counts('token-late-write', input_tokens=7)
+        _queue_input_tokens(persistence, 'token-late-write', 7)
         assert entered.wait(10)
         writer = db._token_writer_thread
         contender = None
@@ -346,9 +364,10 @@ def test_a_token_writer_that_settles_lets_the_stop_close_and_release(tmp_path, m
     from gateway.status import release_gateway_runtime_lock
     caplog.set_level(logging.INFO)
     with _gateway(tmp_path, monkeypatch, served=()) as (runner, homes, call):
-        home, db = homes['default'], runner.session_authority.db
-        db.create_session('token-settled', source='test')
-        db.queue_token_counts('token-settled', input_tokens=5)
+        home, persistence = homes['default'], runner.session_authority.persistence
+        db = raw_holder(persistence)
+        seed_session(persistence, 'token-settled', 'test')
+        _queue_input_tokens(persistence, 'token-settled', 5)
         call(runner.stop())
         release_gateway_runtime_lock()
         with closing(sqlite3.connect(f'file:{db.db_path}?mode=ro', uri=True)) as ro:
@@ -358,11 +377,17 @@ def test_a_token_writer_that_settles_lets_the_stop_close_and_release(tmp_path, m
         assert persisted == 5
 
 
+def _queue_input_tokens(persistence, session_id, count):
+    """One usage delta for the store's background token writer (``usage.queue_usage``)."""
+    from persistence.conversation.usage import TokenCounts, UsageDelta
+    persistence.usage.queue_usage(session_id, UsageDelta(tokens=TokenCounts(input_tokens=count)))
+
+
 def _failed_capture(db):
-    """SessionDB's own close failure: a lost WAL generation whose capture fails leaves the handle open
-    (``hermes_state._settle_lost_generation_locked``); every production caller but the stop's direct
-    close reaches it through a layer that swallows the exception (``hermes_state_registry``)."""
-    from hermes_state_dbfile import RetiredGenerationCaptureError
+    """The holder's own close failure: a lost WAL generation whose capture fails leaves the handle open
+    (``StoreHolder._settle_lost_generation_locked``); every production caller reaches it through a layer
+    that swallows the exception (``persistence.sqlite._registry``: ``close_all`` / ``release_or_close``)."""
+    from persistence.sqlite._state.dbfile import RetiredGenerationCaptureError
 
     def capture_fails():
         raise RetiredGenerationCaptureError('injected: retired WAL generation not captured')
@@ -383,7 +408,7 @@ def test_a_store_close_that_raises_keeps_the_profile_owned(tmp_path, monkeypatch
     from gateway.status import release_gateway_runtime_lock
     caplog.set_level(logging.INFO)
     with _gateway(tmp_path, monkeypatch, served=()) as (runner, homes, call):
-        home, db = homes['default'], runner.session_authority.db
+        home, db = homes['default'], raw_holder(runner.session_authority.persistence)
         undo = _failed_capture(db)
         contender = None
         try:
@@ -406,17 +431,17 @@ def test_a_store_close_that_raises_keeps_the_profile_owned(tmp_path, monkeypatch
 
 @pytest.mark.platforms('linux')
 def test_a_close_swallowed_by_a_quiet_layer_is_not_a_closed_store(tmp_path):
-    """CLOSE-QUAL-01 at the verdict: a SessionDB close that raised inside ``release_or_close`` (which
+    """CLOSE-QUAL-01 at the verdict: a store holder's close that raised inside ``release_or_close`` (which
     swallows it) keeps the reservation; once a later close of the same handle finishes, the verdict
     releases (control)."""
     from gateway.run_shutdown_budget import stores_closed
     from gateway.runtime_ownership import process_ownership
-    from hermes_state import SessionDB
-    from hermes_state_registry import release_or_close
+    from persistence.sqlite._holder import StoreHolder
+    from persistence.sqlite._registry import release_or_close
     home = tmp_path / 'home'
     home.mkdir(mode=0o700)
     process_ownership.reserve([home])
-    db = SessionDB(db_path=home / 'state.db')
+    db = StoreHolder(db_path=home / 'state.db')  # not registry-shared: release_or_close closes it, quietly
     undo = _failed_capture(db)
     try:
         release_or_close(db)  # swallowed: no exception reaches the stop

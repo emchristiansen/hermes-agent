@@ -8,30 +8,39 @@ from types import SimpleNamespace
 
 import pytest
 
-from gateway.session_authority import LiveSession, SessionAuthority
+from gateway.session_authority import LiveSession, SessionAuthority, admission_row
 from gateway.session_controls import AuthorityConnection
 from gateway.session_worker_reservation import reserve_admission_worker
-from hermes_state import SessionDB
-from hermes_state_runtime import admit_session_input, begin_runtime_epoch, claim_session_input
+from persistence_assembly import open_persistence, profile_scope
+from tests.fixtures.storage_holder import raw_holder
+from tests.fixtures.storage_seed import seed_session
 from tests.gateway.test_worker_admission_reservation import hello
 
 
 @pytest.fixture
 def runtime(tmp_path):
-    with SessionDB(tmp_path / 'state.db') as db:
-        db.create_session('owned', 'cli')
-        epoch = begin_runtime_epoch(db, instance_id='test-owner')
+    with open_persistence(profile_scope(home=tmp_path)) as db:
+        seed_session(db, 'owned', 'cli')
+        epoch = db.runtime.begin_epoch(instance_id='test-owner')
         authority = SessionAuthority(SimpleNamespace(_draining=False), profile_id=str(tmp_path),
-                                     instance_id='test-owner', db=db, epoch=epoch)
+                                     instance_id='test-owner', epoch=epoch, persistence=db)
         authority.sessions['owned'] = LiveSession(None, 'route')
-        admit_session_input(db, epoch=epoch, principal_id='human', session_id='owned',
+        db.admissions.admit(epoch=epoch, principal_id='human', session_id='owned',
                             request_id='input', payload={})
-        row = claim_session_input(db, epoch=epoch, session_id='owned')
+        row = admission_row(db.admissions.claim(epoch=epoch, session_id='owned'))
         yield authority, row
 
 
-def forbid_loop_reads(db, monkeypatch):
+def store_holder(authority):
+    """The SQLite holder of the authority's store: every storage read (``_read_ctx``) and write
+    (``_execute_write``, under ``_lock``) of every repository goes through it."""
+    return raw_holder(authority.persistence)
+
+
+def forbid_loop_reads(store, monkeypatch):
+    """Fail any read of the storage interface handle *store* that runs on this (the owner loop's) thread."""
     loop_thread = threading.get_ident()
+    db = raw_holder(store)
     original = db._read_ctx
 
     @contextmanager
@@ -54,7 +63,7 @@ async def test_worker_authentication_and_persistence_read_off_loop(runtime, monk
         connection = AuthorityConnection(authority, object(), {
             'user_id': 'human', 'provider': 'local', 'profile_id': authority.profile_id,
             'instance_id': authority.instance_id, 'capabilities': ['worker:adopt']})
-        forbid_loop_reads(authority.db, monkeypatch)
+        forbid_loop_reads(authority.persistence, monkeypatch)
         identity = {key: value for key, value in scope.items() if key != 'epoch'}
         adopted = await connection.dispatch({'id': 1, 'method': 'worker.adopt', 'params': identity})
         assert 'error' not in adopted, adopted
@@ -70,7 +79,7 @@ async def test_worker_authentication_and_persistence_read_off_loop(runtime, monk
 async def test_submitter_receipt_poll_reads_off_loop(runtime, monkeypatch):
     authority, row = runtime
     connection = AuthorityConnection(authority, object(), {'user_id': 'human'})
-    forbid_loop_reads(authority.db, monkeypatch)
+    forbid_loop_reads(authority.persistence, monkeypatch)
     reply = await connection.dispatch({'id': 1, 'method': 'prompt.receipt', 'params': {
         'session_id': 'owned', 'admission_id': row['admission_id'], 'include_result': True}})
     assert 'error' not in reply, reply
@@ -82,7 +91,7 @@ async def test_submitter_receipt_poll_reads_off_loop(runtime, monkeypatch):
 async def test_terminal_result_read_off_loop_rechecks_retirement(runtime, monkeypatch, retire):
     from gateway import session_results
     authority, row = runtime
-    session_results.retain_result(authority.db, epoch=authority.epoch, row=row,
+    session_results.retain_result(authority.persistence, epoch=authority.epoch, row=row,
         result={'result': {'final_response': 'completed once', 'messages': []}, 'usage': {}})
     original = session_results.admission_result
     loop = asyncio.get_running_loop()
@@ -94,7 +103,7 @@ async def test_terminal_result_read_off_loop_rechecks_retirement(runtime, monkey
         return result
 
     monkeypatch.setattr(session_results, 'admission_result', read_result)
-    forbid_loop_reads(authority.db, monkeypatch)
+    forbid_loop_reads(authority.persistence, monkeypatch)
     connection = AuthorityConnection(authority, object(), {'user_id': 'human'})
     reply = await connection.dispatch({'id': 1, 'method': 'prompt.receipt', 'params': {
         'session_id': 'owned', 'admission_id': row['admission_id'], 'include_result': True}})
@@ -109,7 +118,7 @@ async def test_terminal_result_read_off_loop_rechecks_retirement(runtime, monkey
 async def test_blocked_receipt_read_does_not_block_another_owner_connection(runtime, tmp_path, monkeypatch):
     """The documented reader-pool fallback may wait on a real writer lock, never the loop."""
     authority, row = runtime
-    db = authority.db
+    db = store_holder(authority)
     loop = asyncio.get_running_loop()
     reading = asyncio.Event()
     locked, release, timed_out = threading.Event(), threading.Event(), threading.Event()
@@ -134,17 +143,17 @@ async def test_blocked_receipt_read_does_not_block_another_owner_connection(runt
     try:
         await asyncio.wait_for(reading.wait(), 5)
         # A different profile's receipt on the same loop must remain deliverable.
-        with SessionDB(tmp_path / 'other.db') as other_db:
-            other_db.create_session('other', 'cli')
-            other_epoch = begin_runtime_epoch(other_db, instance_id='other-owner')
+        with open_persistence(profile_scope(home=tmp_path / 'other')) as other_db:
+            seed_session(other_db, 'other', 'cli')
+            other_epoch = other_db.runtime.begin_epoch(instance_id='other-owner')
             other = SessionAuthority(SimpleNamespace(_draining=False), profile_id='other',
-                                     instance_id='other-owner', db=other_db, epoch=other_epoch)
+                                     instance_id='other-owner', epoch=other_epoch, persistence=other_db)
             other.sessions['other'] = LiveSession(None, 'other-route')
-            other_row = admit_session_input(other_db, epoch=other_epoch, principal_id='human',
+            other_row, _created = other_db.admissions.admit(epoch=other_epoch, principal_id='human',
                 session_id='other', request_id='other-input', payload={})
             peer = AuthorityConnection(other, object(), {'user_id': 'human'})
             reply = await peer.dispatch({'id': 2, 'method': 'prompt.receipt', 'params': {
-                'session_id': 'other', 'admission_id': other_row['admission_id']}})
+                'session_id': 'other', 'admission_id': other_row.admission_id}})
             assert reply['result']['status'] == 'queued'
             assert not timed_out.is_set(), 'receipt read held the event loop until writer watchdog released'
             assert not pending.done()
@@ -191,7 +200,7 @@ async def test_retirement_during_worker_verification_prevents_operation(runtime,
             release.set()
         reply = await asyncio.wait_for(pending, 5)
         assert reply['error']['message'] == 'runtime_retired'
-        with authority.db._read_ctx() as conn:
+        with store_holder(authority)._read_ctx() as conn:
             assert conn.execute('SELECT COUNT(*) FROM worker_receipts').fetchone()[0] == 0
             status = conn.execute('SELECT status FROM worker_executions').fetchone()[0]
         assert status == ('registered' if method == 'worker.adopt' else 'running')

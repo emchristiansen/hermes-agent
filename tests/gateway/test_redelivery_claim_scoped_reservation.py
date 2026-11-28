@@ -23,18 +23,30 @@ import pytest
 
 from gateway import session_managed_worker as managed
 from gateway.session_contract import SessionRef
-from gateway.session_worker_reservation import (_claim_execution_id, admission_worker_execution_ids,
-                                                owner_worker_subject, reserve_admission_worker)
-from hermes_state_runtime import (RuntimeStoreError, adopt_worker_execution, claim_session_input,
-                                  mutate_worker_execution)
-from tests.gateway.test_person_message_redelivery import _drained, _owner
+from gateway.session_worker_reservation import (admission_worker_execution_ids, owner_worker_subject,
+                                                reserve_admission_worker)
+from persistence.core.errors import AuthorityRefusal
+from persistence.sqlite.workers._admission_workers import claim_execution_id as _claim_execution_id
+from tests.fixtures.storage_holder import raw_holder
+from tests.fixtures.storage_seed import seed_messages, seed_session
+from tests.gateway.test_person_message_redelivery import _drained, _owner, _read_one, claim_session_input
 from tests.gateway.test_redelivery_worker_fence import (_claim_probe, _claimed_head, _end_child, _hello,
                                                         _inert_child, _reserve, _witness)
 from tests.gateway.test_unknown_automation_settles import _statuses
 
 
+def adopt_worker_execution(db, **kw):
+    """The worker's authenticated adoption (``worker_executions.adopt``)."""
+    return db.worker_executions.adopt(**kw)
+
+
+def mutate_worker_execution(db, **kw):
+    """The worker's receipt write (``worker_executions.persist_operation``)."""
+    return db.worker_executions.persist_operation(**kw)
+
+
 def _rows(db):
-    with db._read_ctx() as conn:
+    with raw_holder(db)._read_ctx() as conn:
         workers = [dict(r) for r in conn.execute(
             'SELECT execution_id, session_id, status, generation, owner_epoch, adoption_digest, last_sequence '
             'FROM worker_executions ORDER BY execution_id').fetchall()]
@@ -47,13 +59,13 @@ def _rows(db):
 def _refusal(call):
     try:
         call()
-    except RuntimeStoreError as exc:
+    except AuthorityRefusal as exc:
         return exc.reason
     return None
 
 
 def _secret(scope, principal):
-    from gateway.session_admission import admission_fingerprint
+    from persistence.authority.vocabulary import admission_fingerprint
     identity = {k: v for k, v in scope.items() if k != 'epoch'}
     return admission_fingerprint(canonical_target=scope['session_id'], payload=identity | {'principal': principal})
 
@@ -81,14 +93,14 @@ class _BenignWorker:
     def send(self, frame):
         if frame.get('type') == 'finish':
             scope = self.scope
-            mutate_worker_execution(self.authority.db, epoch=scope['epoch'], execution_id=scope['execution_id'],
+            mutate_worker_execution(self.authority.persistence, epoch=scope['epoch'], execution_id=scope['execution_id'],
                                     session_id=scope['session_id'], generation=scope['generation'], sequence=1,
                                     operation='execution.finish', payload={})
             self.child_exit = _end_child(self.child)
             self.frames.put_nowait({'type': 'finished'})
             return
         scope = frame['scope']
-        adopt_worker_execution(self.authority.db, epoch=scope['epoch'], execution_id=scope['execution_id'],
+        adopt_worker_execution(self.authority.persistence, epoch=scope['epoch'], execution_id=scope['execution_id'],
                                session_id=scope['session_id'], generation=scope['generation'],
                                adoption_secret=_secret(scope, owner_worker_subject()))
         self.frames.put_nowait({'type': 'ready', 'pid': scope['pid']})
@@ -119,10 +131,10 @@ async def _recovered_head(tmp_path, monkeypatch, executed):
     old = _inert_child()
     old_scope = _reserve(first, claimed, old, state='finished')
     old_exit = _end_child(old)
-    before = _rows(first.db)
+    before = _rows(first.persistence)
     second = await _owner(runner, 'owner-2')
     second._schedule = lambda ref: None
-    again = claim_session_input(second.db, epoch=second.epoch, session_id='s')
+    again = claim_session_input(second.persistence, epoch=second.epoch, session_id='s')
     assert again['admission_id'] == claimed['admission_id']
     return store, runner, first, second, claimed, again, follower_id, old_scope, old_exit, before
 
@@ -155,8 +167,8 @@ async def test_a_recovered_finished_head_completes_through_the_real_managed_call
         second.executing['s'] = again['generation']  # the drain's execution stamp for this claim
         answer = await managed.execute_managed(second, SessionRef('p', 's'), again, SimpleNamespace())
         pending = second.pending_results[head_id]
-        after_execute = _rows(second.db)
-        settled, _ = finish_result(second.db, epoch=second.epoch, row=again, response=answer, outcome='completed',
+        after_execute = _rows(second.persistence)
+        settled, _ = finish_result(second.persistence, epoch=second.epoch, row=again, response=answer, outcome='completed',
                                    result={'result': pending['result'], 'usage': pending['usage']})
         second.executing.pop('s', None)
         del second._schedule  # the real drain schedules FOLLOWER
@@ -166,7 +178,7 @@ async def test_a_recovered_finished_head_completes_through_the_real_managed_call
                         exit=pending['managed_exit']['exit']['status'],
                         returncode=pending['managed_exit']['exit']['returncode'],
                         settled=(settled['status'], settled['outcome']), executed=list(executed),
-                        head=_statuses(second.db)[head_id], follower=_statuses(second.db)[follower_id],
+                        head=_statuses(second.persistence)[head_id], follower=_statuses(second.persistence)[follower_id],
                         workers_before=before[0], workers_after=after_execute[0],
                         old_receipts_before=[r for r in before[1] if r['execution_id'] == old_scope['execution_id']],
                         old_receipts_after=[r for r in after_execute[1]
@@ -213,19 +225,19 @@ async def test_the_earlier_claims_late_writes_and_adoption_stay_refused(tmp_path
         old_secret = _secret(old_scope, claimed['principal_id'])
         refusals = dict(
             old_write_old_epoch=_refusal(lambda: mutate_worker_execution(
-                second.db, epoch=first.epoch, sequence=2, operation='execution.finish', payload={}, **old)),
+                second.persistence, epoch=first.epoch, sequence=2, operation='execution.finish', payload={}, **old)),
             old_write_new_epoch=_refusal(lambda: mutate_worker_execution(
-                second.db, epoch=second.epoch, sequence=2, operation='execution.finish', payload={}, **old)),
+                second.persistence, epoch=second.epoch, sequence=2, operation='execution.finish', payload={}, **old)),
             old_adopt_new_epoch=_refusal(lambda: adopt_worker_execution(
-                second.db, epoch=second.epoch, adoption_secret=old_secret, **old)),
+                second.persistence, epoch=second.epoch, adoption_secret=old_secret, **old)),
             new_adopt_old_epoch=_refusal(lambda: adopt_worker_execution(
-                second.db, epoch=first.epoch, execution_id=scope['execution_id'], session_id=scope['session_id'],
+                second.persistence, epoch=first.epoch, execution_id=scope['execution_id'], session_id=scope['session_id'],
                 generation=scope['generation'], adoption_secret=_secret(scope, again['principal_id']))))
         other = _inert_child()
         refusals['same_claim_second_reservation'] = _refusal(lambda: reserve_admission_worker(
             second, admission_id=again['admission_id'], process=other, principal_id=again['principal_id'],
             hello=_hello(other)))
-        after = _rows(second.db)
+        after = _rows(second.persistence)
         observed = dict(new_execution=scope['execution_id'], **refusals,
                         old_row_before=[w for w in before[0] if w['execution_id'] == old['execution_id']],
                         old_row_after=[w for w in after[0] if w['execution_id'] == old['execution_id']],
@@ -260,15 +272,16 @@ async def test_a_claim_that_reached_a_tool_or_could_still_act_gets_no_second_res
     executed = []
     store, runner, first, claimed, follower_id = await _claimed_head(tmp_path, monkeypatch, executed)
     head_id = claimed['admission_id']
-    db = first.db
+    db = first.persistence
     child = _inert_child()
     other = None
     try:
         if first_claim == 'tool_committed_then_finished':
             scope = _reserve(first, claimed, child, state='running')
-            db.append_message('s', 'assistant', None, tool_calls=[{'id': 'c1', 'type': 'function', 'function': {
-                'name': 'terminal', 'arguments': '{"command": "touch effect"}'}}])
-            db.append_message('s', 'tool', 'done', tool_call_id='c1', tool_name='terminal')
+            seed_messages(db, 's', {'role': 'assistant', 'content': None, 'tool_calls': [{
+                'id': 'c1', 'type': 'function', 'function': {'name': 'terminal',
+                                                             'arguments': '{"command": "touch effect"}'}}]},
+                          {'role': 'tool', 'content': 'done', 'tool_call_id': 'c1', 'tool_name': 'terminal'})
             mutate_worker_execution(db, epoch=first.epoch, execution_id=scope['execution_id'],
                                     session_id=scope['session_id'], generation=scope['generation'], sequence=1,
                                     operation='execution.finish', payload={})
@@ -279,13 +292,13 @@ async def test_a_claim_that_reached_a_tool_or_could_still_act_gets_no_second_res
         other = _inert_child()
         reservation = _refusal(lambda: reserve_admission_worker(
             second, admission_id=head_id, process=other, principal_id=claimed['principal_id'], hello=_hello(other)))
-        workers, receipts = _rows(second.db)
-        generation = second.db._read_one("SELECT runtime_generation FROM sessions WHERE id='s'")[0]
+        workers, receipts = _rows(second.persistence)
+        generation = _read_one(second.persistence, "SELECT runtime_generation FROM sessions WHERE id='s'")[0]
         claim = _claim_probe(second)
-        assert _rows(second.db) == (workers, receipts)
-        assert second.db._read_one("SELECT runtime_generation FROM sessions WHERE id='s'")[0] == generation
-        observed = dict(executed=list(executed), head=_statuses(second.db)[head_id],
-                        follower=_statuses(second.db)[follower_id], claim=claim,
+        assert _rows(second.persistence) == (workers, receipts)
+        assert _read_one(second.persistence, "SELECT runtime_generation FROM sessions WHERE id='s'")[0] == generation
+        observed = dict(executed=list(executed), head=_statuses(second.persistence)[head_id],
+                        follower=_statuses(second.persistence)[follower_id], claim=claim,
                         reservation=reservation, worker_ids=[w['execution_id'] for w in workers],
                         worker_states=[w['status'] for w in workers])
     finally:
@@ -310,8 +323,8 @@ async def test_recovery_readers_find_the_claim_scoped_row(tmp_path, monkeypatch)
     only the session/generation clause), so no redelivery is owed; reset's orphan discard leaves it, as
     any admission-linked execution; its outbox name is valid and distinct from generation 1's."""
     from agent.managed_worker import outbox_dir
-    from gateway.session_message_redelivery import _unresolved_execution
-    from hermes_state_runtime_workers import discard_orphan_workers_on_reset
+    from persistence.sqlite.authority._redelivery import unresolved_execution as _unresolved_execution
+    from persistence.sqlite.workers._runtime_workers import discard_orphan_workers_on_reset
     executed = []
     store, _runner, _first, second, claimed, again, _follower_id, old_scope, _old_exit, _before = \
         await _recovered_head(tmp_path, monkeypatch, executed)
@@ -320,7 +333,7 @@ async def test_recovery_readers_find_the_claim_scoped_row(tmp_path, monkeypatch)
     try:
         scope = reserve_admission_worker(second, admission_id=head_id, process=child,
                                          principal_id=again['principal_id'], hello=_hello(child))
-        second.db.create_session('moved', source='telegram')
+        seed_session(second.persistence, 'moved', 'telegram')
 
         def probe(conn):
             row = conn.execute('SELECT * FROM session_admissions WHERE admission_id=?', (head_id,)).fetchone()
@@ -334,7 +347,7 @@ async def test_recovery_readers_find_the_claim_scoped_row(tmp_path, monkeypatch)
                                  (scope['execution_id'],)).fetchone()[0]
             raise _Rollback(dict(in_place=in_place, moved=moved, after_reset=state))
         try:
-            second.db._execute_write(probe)
+            raw_holder(second.persistence)._execute_write(probe)
         except _Rollback as done:
             probed = done.value
         outboxes = [outbox_dir(tmp_path, old_scope['execution_id']).name, outbox_dir(tmp_path, scope['execution_id']).name]
@@ -371,8 +384,8 @@ def test_claim_execution_id_rules():
         conn.executemany('INSERT INTO worker_executions(execution_id,kind,status,generation) VALUES(?,?,?,?)', rows)
         try:
             return _claim_execution_id(conn, 'a1', generation)
-        except RuntimeStoreError as exc:
-            return 'RuntimeStoreError:' + exc.reason
+        except AuthorityRefusal as exc:
+            return 'AuthorityRefusal:' + exc.reason
     first, _ = admission_worker_execution_ids('a1', 0)
     observed = dict(
         none=case([], 1),
@@ -389,9 +402,9 @@ def test_claim_execution_id_rules():
     _witness('claim_execution_id_rules', **observed)
     assert observed == dict(
         none=first, terminal_g1=first + ':g2', terminal_g1_g2=first + ':g3',
-        same_generation='RuntimeStoreError:admission_conflict',
-        claim_same_generation='RuntimeStoreError:admission_conflict',
-        unknown_g1='RuntimeStoreError:admission_conflict', running_g1='RuntimeStoreError:admission_conflict',
-        registered_g2='RuntimeStoreError:admission_conflict',
-        unreadable_generation='RuntimeStoreError:admission_conflict',
+        same_generation='AuthorityRefusal:admission_conflict',
+        claim_same_generation='AuthorityRefusal:admission_conflict',
+        unknown_g1='AuthorityRefusal:admission_conflict', running_g1='AuthorityRefusal:admission_conflict',
+        registered_g2='AuthorityRefusal:admission_conflict',
+        unreadable_generation='AuthorityRefusal:admission_conflict',
         other_admission=first, child_row=first)

@@ -51,9 +51,9 @@ async def _gateway(monkeypatch):
 
 
 def _rows(authority, runner, key):
-    from hermes_state_runtime import list_session_admissions
+    from gateway.session_authority import admission_row
     owner = runner.session_store.peek_session_id(key)
-    return list_session_admissions(authority.db, session_id=owner, pending_only=False) if owner else []
+    return [admission_row(record) for record in authority.persistence.admissions.list(session_id=owner, pending_only=False)] if owner else []
 
 
 def _assert_native_automation_row(row, wake):

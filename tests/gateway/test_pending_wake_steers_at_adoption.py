@@ -168,20 +168,19 @@ async def test_a_retiring_owner_keeps_its_waiting_wakes_at_adoption(monkeypatch,
     from gateway.session_runtime_workers import track_turn_worker
     from gateway.wake import admit_internal_event
     from hermes_constants import get_hermes_home
-    from hermes_state import SessionDB
-    from hermes_state_runtime import begin_runtime_epoch
+    from persistence_assembly import open_persistence, profile_scope
 
     runner, adapter, _, source, _ = await _gateway(monkeypatch, authority=False)
     launch_home = get_hermes_home()
     home = launch_home / 'profiles' / 'secondary' if secondary else launch_home
     home.mkdir(parents=True, exist_ok=True)
-    dbs = [SessionDB(db_path=home / 'owner.db')]
-    owner = SessionAuthority(runner, profile_id=str(home), instance_id='owner', db=dbs[0],
-                             epoch=begin_runtime_epoch(dbs[0], instance_id='owner'))
+    dbs = [open_persistence(profile_scope(home=home))]
+    owner = SessionAuthority(runner, profile_id=str(home), instance_id='owner', persistence=dbs[0],
+                             epoch=dbs[0].runtime.begin_epoch(instance_id='owner'))
     if secondary:
-        dbs.append(SessionDB(db_path=launch_home / 'launch.db'))
+        dbs.append(open_persistence(profile_scope(home=launch_home)))
         runner.session_authority = SessionAuthority(runner, profile_id=str(launch_home), instance_id='launch',
-                                                    db=dbs[1], epoch=begin_runtime_epoch(dbs[1], instance_id='launch'))
+                                                    persistence=dbs[1], epoch=dbs[1].runtime.begin_epoch(instance_id='launch'))
     else:
         runner.session_authority = owner
     registry = SessionAuthorities(launch_home)

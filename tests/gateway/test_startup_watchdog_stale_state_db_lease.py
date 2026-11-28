@@ -1,6 +1,6 @@
-"""Regression for the observed stale state.db lease (D1b, run6005); uses only APIs present before the fix.
+"""Regression for the observed stale state.db lease (D1b, run6005).
 
-2026-11-07 gateway start: the last profile's ``SessionDB`` init claimed ``state_db_data_migrations``
+2026-11-07 gateway start: the last profile's store init (now the SQLite backend's ``StoreHolder``) claimed ``state_db_data_migrations``
 (600 s) at ~11:08:41Z and finished seconds later; at 11:13:26Z the watchdog logged "phase
 'state_db_data_migrations' holds a progress lease for another 315s — honoring it" with no state.db
 work in flight. Against X d27b53a5 this test fails the same way (the finished init's lease keeps the
@@ -51,28 +51,33 @@ def exit_capture(monkeypatch):
     return capture
 
 
+def _open_and_close(db_path) -> None:
+    """Open the profile store at ``db_path`` through the storage interface and close it: the last handle's close
+    releases the shared holder, so each call runs a fresh store init (init_schema + data migrations)."""
+    from persistence_assembly import open_persistence, profile_scope
+    open_persistence(profile_scope(home=db_path.parent), eager=True).close()
+
+
 def _messages(caplog) -> list[str]:
     return [r.getMessage() for r in caplog.records if r.name == "hermes_startup_watchdog"]
 
 
 class TestStateDbInitScoping:
     def test_finished_state_db_init_lease_is_not_honored_afterwards(self, exit_capture, caplog, tmp_path):
-        """The observed shape: a profile's SessionDB init (init_schema + data_migrations) finishes, then a
+        """The observed shape: a profile's store init (init_schema + data_migrations) finishes, then a
         later, unrelated startup step is still running when the deadline expires. Before the fix that step
         was covered by the finished DB's lease (up to 600 s) and the warning named ``state_db_*``; now no
         lease survives the init and the expiry is judged on CPU progress (frozen at zero here: it fires).
 
         Deterministic: the deadline is long while the store opens (opening scans /proc and can take more
         than a short timeout), then forced to expire once the open has returned."""
-        from hermes_state import SessionDB
-
         db_path = tmp_path / "profiles" / "theseus-probe" / "state.db"
         db_path.parent.mkdir(parents=True)
-        SessionDB(db_path=db_path).close()  # unarmed: creates the store (the second open runs data migrations)
+        _open_and_close(db_path)  # unarmed: creates the store (the second open runs data migrations)
 
         caplog.set_level(logging.INFO, logger="hermes_startup_watchdog")
         handle = arm_startup_watchdog(timeout_s=60.0)
-        SessionDB(db_path=db_path).close()
+        _open_and_close(db_path)
         assert not exit_capture.fired.is_set(), "precondition: the deadline did not expire during the open"
         stale = handle._lease_until - time.monotonic()
 
@@ -85,14 +90,12 @@ class TestStateDbInitScoping:
         assert stale <= 0, f"a finished state.db init still held a lease for {stale:.0f}s (last claim: {handle._lease_phase})"
 
     def test_state_db_init_steps_log_begin_end_naming_db_and_profile(self, caplog, tmp_path):
-        from hermes_state import SessionDB
-
         db_path = tmp_path / "profiles" / "theseus-probe" / "state.db"
         db_path.parent.mkdir(parents=True)
-        SessionDB(db_path=db_path).close()
+        _open_and_close(db_path)
         caplog.set_level(logging.INFO, logger="hermes_startup_watchdog")
         handle = arm_startup_watchdog(timeout_s=60.0)
-        SessionDB(db_path=db_path).close()
+        _open_and_close(db_path)
         messages = _messages(caplog)
         assert getattr(handle, "_lease_release_count", 0) == 2
         for phase in ("state_db_init_schema", "state_db_data_migrations"):

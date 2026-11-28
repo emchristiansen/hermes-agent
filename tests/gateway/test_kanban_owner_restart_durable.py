@@ -20,16 +20,33 @@ from gateway.config import GatewayConfig, Platform
 from gateway.session import SessionSource, SessionStore
 from gateway.session_authority import LiveSession, initialize_session_authority
 from gateway.session_contract import SessionActor, SessionRef
+from persistence_assembly import open_persistence, profile_scope
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_connect as kbc
 from hermes_cli import kanban_db_dispatch as kbd
-from hermes_state_keys import local_identity
-from hermes_state_runtime import OWNER_RESTART, admit_session_input, claim_session_input, get_session_admission
+from gateway.session_authority import admission_row
+from persistence.authority.vocabulary import OWNER_RESTART
+from tests.fixtures.storage_holder import policy_key, raw_holder
+from tests.fixtures.storage_seed import seed_session
 from tests.hermes_cli.test_kanban_owner_restart_result import _running
 from tests.waiting import async_wait_until
 
+
+def local_identity(profile_id, principal_id, request_id):
+    """A bound local session's id: ``"local-"`` plus the sha256 hex of the compact JSON array
+    ``[profile_id, principal_id, request_id]`` (``persistence.authority.bindings``)."""
+    import hashlib
+    identity = json.dumps([profile_id, principal_id, request_id], separators=(',', ':'))
+    return 'local-' + hashlib.sha256(identity.encode()).hexdigest()
+
+
 # The attempt's local session: its identity is derived from (profile, principal, request).
 SID = local_identity('p', 'kanban', 'attempt')
+
+
+def get_session_admission(store, *, admission_id):
+    """The admission row dict (``admission_row``) of *admission_id*, or None."""
+    return admission_row(store.admissions.get(admission_id=admission_id))
 
 
 class _OwnerDied(BaseException):
@@ -49,18 +66,22 @@ def card(tmp_path, monkeypatch):
     tid, task = _running(conn, 'card')
     board_db = conn.execute('PRAGMA database_list').fetchone()[2]
     params = {'board': 'default', 'task_id': tid, 'run_id': task.current_run_id, 'claim_lock': task.claim_lock}
+    persistence = open_persistence(profile_scope(home=tmp_path))
     store = SessionStore(tmp_path / 'sessions', GatewayConfig())
-    runner = SimpleNamespace(_session_db=store._db, session_store=store, _draining=False,
+    # production: the routing store and the authority share the profile's state.db
+    store._db = persistence
+    runner = SimpleNamespace(_session_db=persistence, session_store=store, _draining=False,
                              _adapter_for_source=lambda source: None)
-    store._db.create_session(SID, source='test')
-    from hermes_state_local import POLICY_PREFIX
+    seed_session(persistence, SID, 'test')
     context = {'board': 'default', 'task_id': tid, 'run_id': task.current_run_id, 'db': board_db}
-    store._db._execute_write(lambda c: c.execute('INSERT INTO state_meta(key,value) VALUES (?,?)', (
-        POLICY_PREFIX + SID, json.dumps({'session_id': SID, 'profile_id': 'p', 'principal_id': 'kanban', 'request_id': 'attempt',
-                                         'entry': {'session_id': SID}, 'policy': {'kanban_json': json.dumps(context)}}))))
+    raw_holder(persistence)._execute_write(lambda c: c.execute('INSERT INTO state_meta(key,value) VALUES (?,?)', (
+        policy_key(SID), json.dumps({'session_id': SID, 'profile_id': 'p', 'principal_id': 'kanban', 'request_id': 'attempt',
+                                     'route': SID, 'entry': {'session_id': SID},
+                                     'policy': {'kanban_json': json.dumps(context)}}))))
     yield store, runner, conn, params, board_db
     conn.close()
     store.close_all_db_handles()
+    persistence.close()
 
 
 async def _owner(runner, name):
@@ -71,13 +92,13 @@ async def _owner(runner, name):
 
 def _start_turn(authority, params):
     card = {key: params[key] for key in ('board', 'task_id', 'run_id')}
-    admit_session_input(authority.db, epoch=authority.epoch, principal_id='kanban', session_id=SID,
-                        request_id='attempt', payload={'text': 'work', 'kanban_card_v1': card})
-    return claim_session_input(authority.db, epoch=authority.epoch, session_id=SID)
+    authority.persistence.admissions.admit(epoch=authority.epoch, principal_id='kanban', session_id=SID,
+                                           request_id='attempt', payload={'text': 'work', 'kanban_card_v1': card})
+    return admission_row(authority.persistence.admissions.claim(epoch=authority.epoch, session_id=SID))
 
 
 def _bind_worker(authority, row):
-    authority.db._execute_write(lambda c: c.execute(
+    raw_holder(authority.persistence)._execute_write(lambda c: c.execute(
         "INSERT INTO worker_executions(execution_id,session_id,kind,owner_epoch,generation,status,adoption_digest) "
         "VALUES('execution',?,'compute',?,?,'registered','test')", (SID, authority.epoch, row['generation'])))
     return {'epoch': authority.epoch, 'generation': row['generation'], 'execution_id': 'execution'}
@@ -193,10 +214,10 @@ async def test_board_locked_at_boot_holds_the_receipt_until_the_drain_records_th
         from gateway import session_unattended_unknown as unattended
         publish, attempts = unattended.publish_owed_restart, []
 
-        def lock_released_after_first_failure(db, owed):
+        def lock_released_after_first_failure(store, owed):
             attempts.append(owed['admission_id'])
             try:
-                return publish(db, owed)
+                return publish(store, owed)
             except sqlite3.OperationalError:
                 lock.release()  # the competing writer finishes while the drain waits to retry
                 raise
@@ -279,10 +300,11 @@ def test_boot_schedules_a_session_whose_only_unknown_row_owes_a_restart(monkeypa
             'person': [{'status': 'unknown', 'outcome': None}],
             'mixed': [{'status': 'unknown', 'outcome': OWNER_RESTART}, {'status': 'unknown', 'outcome': None}]}
     scheduled = []
-    authority = SimpleNamespace(profile_id='p', db=None, _schedule=lambda ref: scheduled.append(ref.session_id))
+    admissions = SimpleNamespace(list=lambda session_id: [SimpleNamespace(**row) for row in rows[session_id]])
+    authority = SimpleNamespace(profile_id='p', persistence=SimpleNamespace(admissions=admissions),
+                                _schedule=lambda ref: scheduled.append(ref.session_id))
     monkeypatch.setattr(recovery, 'local_receipt_ids', lambda authority: list(rows))
     monkeypatch.setattr(recovery, 'restore_local_session', lambda authority, sid: SessionRef('p', sid))
-    monkeypatch.setattr(recovery, 'list_session_admissions', lambda db, session_id: rows[session_id])
     monkeypatch.setattr('gateway.session_viewer_close.rearm_persisted_closes', lambda authority: [])
     orphans = []
     monkeypatch.setattr('gateway.session_viewer_close.arm_startup_orphan_closes',

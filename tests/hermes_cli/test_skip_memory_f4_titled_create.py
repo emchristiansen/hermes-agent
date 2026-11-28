@@ -85,9 +85,9 @@ async def _owner(tmp_path, monkeypatch):
 
 def _frozen_policy(authority, session_id):
     """The policy the owner froze for the session (its committed receipt), not any client-side view of it."""
+    from gateway.session_persistence import authority_persistence
     from gateway.session_policy import restore_policy
-    from hermes_state_local import local_receipt
-    return restore_policy(local_receipt(authority.db, session_id)['policy'])
+    return restore_policy(authority_persistence(authority).bindings.receipt(session_id).policy)
 
 
 def _resolve_create_resume(title, skip_memory, viewer):
@@ -127,7 +127,6 @@ async def test_a_titled_create_if_missing_launch_freezes_its_typed_skip_memory_a
         assert _frozen_policy(authority, created_id).skip_memory_requested is skip_memory
     finally:
         await conn.close()
-        authority.db.close()
         store.close_all_db_handles()
 
 
@@ -145,5 +144,4 @@ async def test_an_ordinary_titled_session_still_refuses_a_skip_memory_resume(tmp
         assert _frozen_policy(authority, created_id).skip_memory_requested is False
     finally:
         await conn.close()
-        authority.db.close()
         store.close_all_db_handles()

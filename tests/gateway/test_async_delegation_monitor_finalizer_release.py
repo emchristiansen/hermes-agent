@@ -5,26 +5,35 @@ import time
 
 from tools import async_delegation as ad
 from tools import detached_writers as dw
-from gateway.run import GatewayRunner
-from gateway.run_shutdown import GatewayShutdownMixin
 from gateway import run_shutdown_budget as budget
-from tests.gateway.restart_test_helpers import make_restart_runner
+from tests.fixtures.storage_holder import raw_holder
+
+
+def _ledger_store():
+    """A handle on the delegation ledger's store, the profile store ``async_delegation._ledger`` opens."""
+    from persistence_assembly import open_persistence, profile_scope
+    return open_persistence(profile_scope())
 
 
 def _gate(db):
+    # Imported here, not at collection: ``gateway.run``'s class constants (``_VOICE_MODE_PATH``) bind the home that is
+    # active at import, which at collection is the session's real home.
+    from gateway.run_shutdown import GatewayShutdownMixin
+    from tests.gateway.restart_test_helpers import make_restart_runner
     runner, _ = make_restart_runner()
     runner._session_db = db
     ctx = GatewayShutdownMixin._StopContext(deferred_count=lambda: 0, started_at=time.monotonic())
     ctx.api_live = 0
     started = time.monotonic()
-    GatewayRunner._stop_quiesce_and_close_session_dbs(runner, 30, ctx)
+    GatewayShutdownMixin._stop_quiesce_and_close_session_dbs(runner, 30, ctx)
     return time.monotonic() - started
 
 
 def test_a_counted_monitor_finalizer_releases_the_close_once_its_completion_is_persisted(monkeypatch):
-    from hermes_state_registry import acquire, close_all
+    from persistence_assembly import close_all_stores
     ad._reset_for_tests(); dw._reset_for_tests(); budget._reset_maintenance_for_tests()
-    db = acquire(ad._db_path())
+    store = _ledger_store()
+    db = raw_holder(store)  # the registry's shared holder: the one the ledger writes through and the close gate closes
     worker_entered, release_worker, persist_entered, release_persist, persisted = [threading.Event() for _ in range(5)]
     original_persist = ad._persist_completion
 
@@ -69,6 +78,8 @@ def test_a_counted_monitor_finalizer_releases_the_close_once_its_completion_is_p
             ad._executor.shutdown(wait=True)
         if ad._monitor_thread is not None:
             ad._monitor_stop.set(); ad._monitor_thread.join(30)
-    state = db._read_one('SELECT state FROM async_delegations WHERE delegation_id=?', (h['delegation_id'],))[0]
-    db.close(); close_all(); ad._reset_for_tests(); dw._reset_for_tests(); budget._reset_maintenance_for_tests()
+    store.close()
+    with _ledger_store() as reader:
+        state = reader.coordination.get_delegation(delegation_id=h['delegation_id']).state
+    close_all_stores(); ad._reset_for_tests(); dw._reset_for_tests(); budget._reset_maintenance_for_tests()
     assert state == 'stalled'

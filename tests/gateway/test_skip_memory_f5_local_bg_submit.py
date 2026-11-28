@@ -18,6 +18,17 @@ import pytest
 
 from tests.waiting import async_wait_until
 
+
+@pytest.fixture(autouse=True)
+def _voice_modes_in_the_test_home(tmp_path, monkeypatch):
+    """``GatewayRunner._VOICE_MODE_PATH`` is bound from the process home when ``gateway.run`` is first imported; a file
+    collected earlier in the session that imports it at module level binds it outside this test's home, and every
+    ``GatewayRunner()`` here then trips the home I/O guard. Pin it under this test's own directory (local helper until
+    the shared gateway fixtures do it; see the tB log REQUEST)."""
+    from gateway.run import GatewayRunner
+    monkeypatch.setattr(GatewayRunner, '_VOICE_MODE_PATH', tmp_path / 'gateway_voice_mode.json')
+
+
 _INERT_RUNTIME = {'api_key': 'inert-test-key', 'provider': 'custom', 'base_url': 'http://127.0.0.1:9/v1',
                   'api_mode': 'chat_completions'}
 
@@ -58,9 +69,11 @@ async def _local_runner(tmp_path, monkeypatch, built):
     from gateway.config import GatewayConfig
     from gateway.run import GatewayRunner
     from gateway.session_authority import initialize_session_authority
-    from hermes_state import SessionDB
 
     monkeypatch.setenv('HERMES_HOME', str(tmp_path))
+    # gateway.run binds the active home at its first import (another collected file may have imported it first):
+    # the local session's profile env scope reads it (_gateway_config_home).
+    monkeypatch.setattr(run, '_hermes_home', tmp_path)
     monkeypatch.setattr(run, '_load_gateway_config', lambda: {'model': {'default': 'fixture'},
                                                               'platform_toolsets': {'cli': [], 'telegram': []}})
     monkeypatch.setattr('run_agent.AIAgent', _agent_recorder(built))
@@ -68,10 +81,20 @@ async def _local_runner(tmp_path, monkeypatch, built):
                         lambda policy, frozen, model, key, fallback=True: (dict(_INERT_RUNTIME), None))
     monkeypatch.setattr(run, '_resolve_runtime_agent_kwargs', lambda *a, **k: dict(_INERT_RUNTIME))
     runner = GatewayRunner(GatewayConfig(sessions_dir=tmp_path / 'sessions'))
-    db = SessionDB(tmp_path / 'state.db')
-    runner.session_store._db = runner._session_db = db
-    authority = await initialize_session_authority(runner, profile_id='default', instance_id='owner', db=db)
-    return runner, authority, db
+    # The runner's session store opens the profile's state.db under HERMES_HOME (tmp_path); the authority
+    # shares that storage interface handle.
+    authority = await initialize_session_authority(runner, profile_id='default', instance_id='owner')
+    return runner, authority, _Closer(runner)
+
+
+class _Closer:
+    """``close()`` releases every store handle the runner's session store opened."""
+
+    def __init__(self, runner):
+        self.runner = runner
+
+    def close(self):
+        self.runner.session_store.close_all_db_handles()
 
 
 async def _drain(runner):

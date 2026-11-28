@@ -5,10 +5,10 @@ config.yaml then became invalid YAML, and the administrator policy appeared. The
 last-known-good fallback returned the stale mapping without the CURRENT managed overlay (and
 cached it under the new managed signature), so real startup maintenance kept pruning: it deleted
 the session row and its transcript. Everything below goes through the real ``load_config``,
-``load_user_config_effective``, ``_run_state_db_auto_maintenance`` and ``SessionDB`` — nothing in
-the loader, maintenance or store is mocked.
+``load_user_config_effective``, the gateway's state.db maintenance pass
+(``gateway.run._housekeeping_state_db_maintenance``, which owns retention since the classic CLI's store became a
+client of the gateway) and a real store — nothing in the loader, maintenance or store is mocked.
 """
-import sqlite3
 import textwrap
 
 import pytest
@@ -63,27 +63,26 @@ def _auto_prune():
 def _maintain_witness(home):
     """Seed an eligible (backdated, ended) session + transcript, run the real maintenance, and
     report whether the row and the transcript survived."""
-    from hermes_cli.cli_auto_maintenance import _run_state_db_auto_maintenance
-    from hermes_state import SessionDB
+    from gateway.run import _housekeeping_state_db_maintenance
+    from persistence_assembly import open_persistence, profile_scope
+    from tests.fixtures.storage_holder import raw_holder
+    from tests.fixtures.storage_read import session_row
+    from tests.fixtures.storage_seed import seed_messages, seed_session
 
-    db = SessionDB(db_path=home / "state.db")
-    try:
-        db.create_session("old", source="cli")
-        db.append_message("old", role="user", content="synthetic retention witness")
-        db.end_session("old", "done")
-        # Latch the unrelated one-time repairs so only the retention gate decides.
-        db.set_meta("ghost_session_prune_v1", "1")
-        db.set_meta("orphaned_compression_finalize_v1", "1")
-        with sqlite3.connect(home / "state.db") as conn:
+    with open_persistence(profile_scope(home=home)) as db:
+        seed_session(db, "old", "cli")
+        seed_messages(db, "old", {"role": "user", "content": "synthetic retention witness"})
+        db.sessions.end("old", "done")
+
+        def backdate(conn):
             conn.execute("UPDATE sessions SET started_at=1, ended_at=1, last_activity_at=1")
             conn.execute("UPDATE messages SET timestamp=1")
+        raw_holder(db)._execute_write(backdate)
         (home / "sessions").mkdir(exist_ok=True)
         transcript = home / "sessions" / "old.jsonl"
         transcript.write_text('{"synthetic":true}\n')
-        _run_state_db_auto_maintenance(db)
-        return db.get_session("old") is not None, transcript.exists()
-    finally:
-        db.close()
+        _housekeeping_state_db_maintenance()
+        return session_row(db, "old") is not None, transcript.exists()
 
 
 def test_control_no_policy_maintenance_deletes(homes):

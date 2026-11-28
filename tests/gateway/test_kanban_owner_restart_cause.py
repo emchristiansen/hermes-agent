@@ -14,7 +14,9 @@ from types import SimpleNamespace
 import pytest
 
 from gateway.session_contract import SessionRef
-from hermes_state_runtime import OWNER_RESTART
+from persistence.authority.vocabulary import OWNER_RESTART
+from tests.fixtures.storage_holder import raw_holder
+from tests.fixtures.storage_seed import seed_session
 
 # A child that says hello, then answers its first frame with garbage: the owner loses it.
 CHILD = """import json, os, sys, psutil
@@ -33,18 +35,17 @@ def _lose_managed_worker(tmp_path, monkeypatch, *, ending_before, ending_during_
     """Run one card turn whose managed worker is lost; returns its fenced ``(status, outcome)``."""
     from gateway import session_managed_worker as managed
     from gateway import session_worker_reservation as reservation
-    from gateway.session_authority import LiveSession, SessionAuthority
+    from gateway.session_authority import LiveSession, SessionAuthority, admission_row
     from gateway.session_policy import build_policy
-    from hermes_state import SessionDB
-    from hermes_state_runtime import admit_session_input, begin_runtime_epoch, claim_session_input, get_session_admission
+    from persistence_assembly import open_persistence, profile_scope
 
     monkeypatch.setenv('HERMES_HOME', str(tmp_path))
-    db = SessionDB(db_path=tmp_path / 'state.db')
-    db.create_session('s', source='test')
+    db = open_persistence(profile_scope(home=tmp_path))
+    seed_session(db, 's', 'test')
     runner = SimpleNamespace(_draining=False, _cached_agent_for=lambda route: None,
                              _adapter_for_source=lambda source: None)
-    authority = SessionAuthority(runner, profile_id='owned', instance_id='i', db=db,
-                                 epoch=begin_runtime_epoch(db, instance_id='i'))
+    authority = SessionAuthority(runner, profile_id='owned', instance_id='i', persistence=db,
+                                 epoch=db.runtime.begin_epoch(instance_id='i'))
     authority.sessions['s'] = LiveSession(SimpleNamespace(platform=None, user_id='human', chat_id='c'), 'route')
     ref = SessionRef('owned', 's')
     monkeypatch.setattr(authority, '_schedule', lambda ref: None)
@@ -67,16 +68,18 @@ def _lose_managed_worker(tmp_path, monkeypatch, *, ending_before, ending_during_
     policy = build_policy({'cwd': str(tmp_path), 'model': 'm'}, {}, profile_terminal=False)
 
     async def scenario():
-        admit_session_input(db, epoch=authority.epoch, principal_id='human', session_id='s', request_id='turn',
+        db.admissions.admit(epoch=authority.epoch, principal_id='human', session_id='s', request_id='turn',
                             payload={'text': 'go', 'kanban_card_v1': {'board': 'b', 'task_id': 't', 'run_id': 1}})
-        row = claim_session_input(db, epoch=authority.epoch, session_id='s')
+        row = admission_row(db.admissions.claim(epoch=authority.epoch, session_id='s'))
         with pytest.raises(managed.ManagedExecutionUnknown):
             async with asyncio.timeout(30):
                 await managed.execute_managed(authority, ref, row, policy)
         return row['admission_id']
-    with db:
-        lost = get_session_admission(db, admission_id=asyncio.run(scenario()))
-    return lost['status'], lost['outcome']
+    try:
+        lost = db.admissions.get(admission_id=asyncio.run(scenario()))
+    finally:
+        db.close()
+    return lost.status, lost.outcome
 
 
 @pytest.mark.platforms('linux')
@@ -95,25 +98,26 @@ def test_stop_beginning_after_the_loss_is_found_carries_no_cause(tmp_path, monke
 
 
 def test_boot_marks_only_card_rows_the_predecessor_left_running(tmp_path, monkeypatch):
-    from hermes_state import SessionDB
-    from hermes_state_runtime import (admit_session_input, begin_runtime_epoch, claim_session_input,
-                                      get_session_admission, recover_session_inputs)
+    from persistence_assembly import open_persistence, profile_scope
     monkeypatch.setenv('HERMES_HOME', str(tmp_path))
-    db = SessionDB(db_path=tmp_path / 'state.db')
+    db = open_persistence(profile_scope(home=tmp_path))
     card = {'board': 'b', 'task_id': 't', 'run_id': 1}
     payloads = {'running': {'text': 'work', 'kanban_card_v1': card}, 'fenced': {'text': 'work', 'kanban_card_v1': card},
                 'person': {'text': 'hello'}}
     ids = {}
-    first = begin_runtime_epoch(db, instance_id='one')
+    first = db.runtime.begin_epoch(instance_id='one')
     for name, payload in payloads.items():
-        db.create_session(name, source='test')
-        ids[name] = admit_session_input(db, epoch=first, principal_id='kanban', session_id=name,
-                                        request_id=name, payload=payload)['admission_id']
-        claim_session_input(db, epoch=first, session_id=name)
+        seed_session(db, name, 'test')
+        ids[name] = db.admissions.admit(epoch=first, principal_id='kanban', session_id=name,
+                                        request_id=name, payload=payload)[0].admission_id
+        db.admissions.claim(epoch=first, session_id=name)
     # The predecessor itself fenced one row (a worker lost under it), then died with the others running.
-    db._execute_write(lambda conn: conn.execute("UPDATE session_admissions SET status='unknown' WHERE admission_id=?",
-                                                (ids['fenced'],)))
-    recover_session_inputs(db, epoch=begin_runtime_epoch(db, instance_id='two'))
-    fenced = {name: get_session_admission(db, admission_id=i) for name, i in ids.items()}
-    assert {name: (row['status'], row['outcome']) for name, row in fenced.items()} == {
+    raw_holder(db)._execute_write(lambda conn: conn.execute(
+        "UPDATE session_admissions SET status='unknown' WHERE admission_id=?", (ids['fenced'],)))
+    try:
+        db.admissions.recover(epoch=db.runtime.begin_epoch(instance_id='two'))
+        fenced = {name: db.admissions.get(admission_id=i) for name, i in ids.items()}
+    finally:
+        db.close()
+    assert {name: (row.status, row.outcome) for name, row in fenced.items()} == {
         'running': ('unknown', OWNER_RESTART), 'fenced': ('unknown', None), 'person': ('unknown', None)}

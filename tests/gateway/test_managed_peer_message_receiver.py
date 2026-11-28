@@ -35,7 +35,7 @@ from agent import managed_worker as worker
 from gateway.session_managed_worker import ManagedWorker, _control_frame
 from hermes_cli import kanban_db as kb
 from hermes_cli.kanban_db_connect import connect_closing
-from hermes_state_runtime import RuntimeStoreError
+from persistence.core.errors import AuthorityRefusal
 from tests.agent.test_steer import _bare_agent
 from tests.waiting import wait_until
 
@@ -321,7 +321,7 @@ def test_owner_leaves_a_lost_childs_attempt_unknown_and_an_unread_one_rejected(c
         if unread:
             assert await future == 'rejected'
         else:
-            with pytest.raises(RuntimeStoreError, match='peer_message_outcome_unknown'):
+            with pytest.raises(AuthorityRefusal, match='peer_message_outcome_unknown'):
                 await future
     asyncio.run(run())
 
@@ -331,7 +331,7 @@ def test_owner_raises_only_when_nothing_was_queued(card):
         managed = owner_worker(card)
         for index in range(managed.commands.maxsize):
             managed.commands.put_nowait({'type': 'filler', 'i': index})
-        with pytest.raises(RuntimeStoreError, match='worker_control_backpressure'):
+        with pytest.raises(AuthorityRefusal, match='worker_control_backpressure'):
             managed.peer_message(message(card), 1)
         assert managed.peer_messages == {}
     asyncio.run(run())

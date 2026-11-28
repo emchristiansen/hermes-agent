@@ -6,16 +6,32 @@ natural completion. Cancellation must not let the physical read escape ownership
 """
 import asyncio
 import contextlib
+from types import SimpleNamespace
 
 import pytest
 
 from gateway import session_busy_ingress, session_finite
-from gateway.run import GatewayRunner
 from gateway.session_authority import SessionAuthority
 from gateway.session_contract import SessionRef
 from tests.gateway.test_loop_offload_io import _owner
-from tests.gateway.test_notification_offload_ownership import _Park, _stop_ctx, _until
+from tests.gateway.test_notification_offload_ownership import GatewayRunner, _Park, _stop_ctx, _until
 from tests.gateway.test_prompt_queued_transfer import BufferedAgent
+
+
+def _busy_admission_read(monkeypatch):
+    """The busy pass's own admission read: it runs ``admissions.list`` through its ``owned_offload``, the same
+    repository read the drain's claim makes, so only the read this pass offloads is routed through the returned
+    ``(namespace, "read")`` target the park hooks."""
+    from persistence.sqlite.authority.admissions import SQLiteAdmissionRepository
+    reader = SimpleNamespace(read=lambda fn, *a, **kw: fn(*a, **kw))
+    real = session_busy_ingress.owned_offload
+
+    def offload(owner, fn, *a, **kw):
+        if getattr(fn, "__func__", None) is SQLiteAdmissionRepository.list:
+            return real(owner, lambda *x, **k: reader.read(fn, *x, **k), *a, **kw)
+        return real(owner, fn, *a, **kw)
+    monkeypatch.setattr(session_busy_ingress, "owned_offload", offload)
+    return reader, "read"
 
 
 @pytest.mark.asyncio
@@ -24,8 +40,9 @@ async def test_busy_reader_outlives_claim_but_not_its_physical_owner(tmp_path, m
     schedule = SessionAuthority._schedule
     runner, authority, _key, root = await _owner(tmp_path, monkeypatch)
     monkeypatch.setattr(SessionAuthority, "_schedule", schedule)
-    db, live = authority.db, authority.sessions[root]
-    park = _Park(monkeypatch, db, inside=False, target=(session_busy_ingress, "list_session_admissions"))
+    live = authority.sessions[root]
+    park = _Park(monkeypatch, authority.persistence, inside=False, target=_busy_admission_read(monkeypatch))
+    db = park.db
     finish = asyncio.Event()
     executed = []
 

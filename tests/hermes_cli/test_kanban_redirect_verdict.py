@@ -104,13 +104,13 @@ def test_delivered_and_queued_are_success(monkeypatch, reply):
 async def test_real_owner_verdict_timeout_is_ambiguous_exit_4(monkeypatch):
     """The owner's own timeout (a child verdict past ``CORRECTION_ACK_SECONDS``) as the RPC error it becomes."""
     from gateway import session_managed_worker as managed
-    from hermes_state_runtime import RuntimeStoreError
+    from persistence.core.errors import AuthorityRefusal
     from tests.gateway.test_managed_worker_correction_controls import ACTOR, REF, _authority
     monkeypatch.setattr(managed, 'CORRECTION_ACK_SECONDS', .2)
     worker = managed.ManagedWorker(SimpleNamespace(pid=0))
     worker.ready = True
     authority = _authority(worker)
-    with pytest.raises(RuntimeStoreError) as raised:
+    with pytest.raises(AuthorityRefusal) as raised:
         await managed.managed_correction(authority, ACTOR, REF, worker, 'redirect', 'A', 7)
     assert raised.value.reason == 'correction_outcome_unknown'
     _wire(monkeypatch, error=gc.GatewayRPCError(raised.value.reason))

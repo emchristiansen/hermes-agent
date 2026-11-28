@@ -3,7 +3,7 @@ adopt capability changes: the successor is where every message to the canonical 
 its title came from its first message, so the title-only "Bot Chat" gates skipped it and its
 pinned tools[] (with tools later deferred) stayed frozen.
 
-Real SessionDB, real gateway routing write, real prompt builder, real stale check and real
+A real storage interface store, real gateway routing write, real prompt builder, real stale check and real
 tool-definition builder; only the unrelated host-environment probe is suppressed."""
 
 from __future__ import annotations
@@ -21,7 +21,10 @@ from agent.codex_responses_adapter import _responses_tools
 from agent.conversation_loop import _restore_or_build_system_prompt
 from agent.system_prompt import build_system_prompt
 from hermes_constants import reset_hermes_home_override, set_hermes_home_override
-from hermes_state import SessionDB
+from persistence_assembly import open_persistence, profile_scope
+from tests.fixtures.storage_holder import session_repository_type
+from tests.fixtures.storage_read import session_row, transcript_rows
+from tests.fixtures.storage_seed import seed_messages, seed_session
 from tools import bot_mode_probe
 from tools.bot_mode_probe import stored_prompt_capability_stale
 from tools.mcp_tool_agent import tool_pin_version
@@ -78,7 +81,7 @@ def fleet(tmp_path, monkeypatch):
     monkeypatch.setattr("agent.prompt_builder.build_environment_hints", lambda: "")
     bot_mode_probe._reset_cache_for_tests()
     token = set_hermes_home_override(str(home))
-    db = SessionDB(db_path=home / "state.db")
+    db = open_persistence(profile_scope(home=home))
     try:
         yield SimpleNamespace(root=root, home=home, db=db)
     finally:
@@ -89,7 +92,7 @@ def fleet(tmp_path, monkeypatch):
 
 def _agent(db, sid, tools, builds):
     agent = SimpleNamespace(
-        session_id=sid, _session_db=db, _owns_session_db=True, _session_title_hint=None,
+        session_id=sid, _session_db=db, persistence=db, _owns_session_db=True, _session_title_hint=None,
         load_soul_identity=True, skip_context_files=True, valid_tool_names=set(_names(tools)),
         tools=deepcopy(tools), enabled_toolsets=None, disabled_toolsets=None,
         _environment_probe=False, _memory_store=None, _memory_manager=None, model="fixture-model",
@@ -112,38 +115,36 @@ def _route(db, sid, chat_id, *, platform="local", chat_type="dm", raw=None):
         "platform": platform, "chat_type": chat_type,
         "origin": {"chat_id": chat_id, "chat_type": chat_type, "platform": platform, "profile": PROFILE},
     })
-    db.save_gateway_routing_entry(f"agent:{PROFILE}:{platform}:{chat_type}:{chat_id}", entry)
+    db.routing.upsert_routing_entry(f"agent:{PROFILE}:{platform}:{chat_type}:{chat_id}", entry)
 
 
 def _legacy_successor(fleet, *, logical_title="Bot Chat"):
     """The live shape: a "Bot Chat" logical row, and a task-titled successor holding an unstamped
     prompt and a pin built before the deferral config existed. Returns (pre_tools, history)."""
     db = fleet.db
-    db.create_session(LOGICAL, "local", model="fixture-model", user_id="uid:1000",
-                      session_key=f"agent:{PROFILE}:local:dm:{LOGICAL}", profile_name=PROFILE)
-    db.set_session_title(LOGICAL, logical_title)
-    db.create_session(SUCCESSOR, "local", model="fixture-model", user_id="uid:1000",
-                      session_key=f"agent:{PROFILE}:local:dm:{LOGICAL}", profile_name=PROFILE)
-    db.set_session_title(SUCCESSOR, TASK_TITLE)
-    db.append_message(SUCCESSOR, "user", "Draft the notice.")
-    db.append_message(SUCCESSOR, "assistant", "Drafted.")
+    seed_session(db, LOGICAL, "local", title=logical_title, model="fixture-model", user_id="uid:1000",
+                 session_key=f"agent:{PROFILE}:local:dm:{LOGICAL}", profile_name=PROFILE)
+    seed_session(db, SUCCESSOR, "local", title=TASK_TITLE, model="fixture-model", user_id="uid:1000",
+                 session_key=f"agent:{PROFILE}:local:dm:{LOGICAL}", profile_name=PROFILE)
+    seed_messages(db, SUCCESSOR, {"role": "user", "content": "Draft the notice."},
+                  {"role": "assistant", "content": "Drafted."})
     pre_tools = _build_tools(fleet.home, [])
     builds = []
     first = _agent(db, SUCCESSOR, pre_tools, builds)
     _restore_or_build_system_prompt(first, None, [])  # first turn, before the route moved here
-    db.update_session_tool_names(SUCCESSOR, {"version": tool_pin_version(), "tools": pre_tools})
-    return pre_tools, db.get_messages(SUCCESSOR)
+    db.sessions.update_tool_pin(SUCCESSOR, {"version": tool_pin_version(), "tools": pre_tools})
+    return pre_tools, transcript_rows(db, SUCCESSOR)
 
 
 def test_routed_successor_adopts_capability_change_once_and_keeps_session(fleet):
     db, home = fleet.db, fleet.home
     pre_tools, history = _legacy_successor(fleet)
-    stored = db.get_session(SUCCESSOR)["system_prompt"]
+    stored = session_row(db, SUCCESSOR)["system_prompt"]
     assert "Capability epoch:" not in stored  # the live unstamped state
     assert set(DEFERRED) <= set(_names(pre_tools))
     _route(db, SUCCESSOR, LOGICAL)  # the canonical route's fresh reset now targets the successor
-    before = db.get_session(SUCCESSOR)
-    logical_before = db.get_session(LOGICAL)
+    before = session_row(db, SUCCESSOR)
+    logical_before = session_row(db, LOGICAL)
     saved_history = deepcopy(history)
 
     (home / "config.yaml").write_text(POST_CONFIG, encoding="utf-8")
@@ -157,11 +158,11 @@ def test_routed_successor_adopts_capability_change_once_and_keeps_session(fleet)
     from tools.bot_mode_dm import message_agent_tool_schema
     expected = fresh + [message_agent_tool_schema()]
 
-    rebuilt = db.get_session(SUCCESSOR)["system_prompt"]
+    rebuilt = session_row(db, SUCCESSOR)["system_prompt"]
     assert len(builds) == 1 and rebuilt == agent._cached_system_prompt
     assert "Capability epoch:" in rebuilt and not stored_prompt_capability_stale(rebuilt, home)
     assert "`@researcher`" in rebuilt  # the Bot Chat teammate protocol the successor had lost
-    pin = json.loads(db.get_session(SUCCESSOR)["tool_names"])
+    pin = json.loads(session_row(db, SUCCESSOR)["tool_names"])
     assert pin["tools"] == expected
     assert not set(DEFERRED) & set(_names(pin["tools"])) and "skill_manage" not in _names(pin["tools"])
     # The completed pin includes both config-built and canonical dynamic schemas.
@@ -172,16 +173,16 @@ def test_routed_successor_adopts_capability_change_once_and_keeps_session(fleet)
     again = _agent(db, SUCCESSOR, fresh, builds2)
     _restore_or_build_system_prompt(again, None, history)
     assert builds2 == [] and again._cached_system_prompt == rebuilt
-    assert db.get_session(SUCCESSOR)["system_prompt"] == rebuilt
-    assert json.loads(db.get_session(SUCCESSOR)["tool_names"])["tools"] == expected
+    assert session_row(db, SUCCESSOR)["system_prompt"] == rebuilt
+    assert json.loads(session_row(db, SUCCESSOR)["tool_names"])["tools"] == expected
 
     # Same physical session, history, title and logical row.
-    after = db.get_session(SUCCESSOR)
+    after = session_row(db, SUCCESSOR)
     for key in ("id", "source", "model", "user_id", "session_key", "profile_name",
                 "parent_session_id", "started_at", "ended_at", "message_count", "title"):
         assert after[key] == before[key], key
-    assert db.get_messages(SUCCESSOR) == saved_history
-    assert db.get_session(LOGICAL) == logical_before
+    assert transcript_rows(db, SUCCESSOR) == saved_history
+    assert session_row(db, LOGICAL) == logical_before
 
 
 @pytest.mark.parametrize("case", ["unrouted", "non_bot_chat_target", "telegram_origin", "entry_without_origin"])
@@ -196,7 +197,7 @@ def test_noncanonical_session_keeps_its_pin_and_prompt(fleet, case):
         _route(db, SUCCESSOR, LOGICAL, raw=json.dumps({"session_id": SUCCESSOR}))
     else:
         _route(db, SUCCESSOR, LOGICAL)
-    stored = db.get_session(SUCCESSOR)["system_prompt"]
+    stored = session_row(db, SUCCESSOR)["system_prompt"]
     predicate = getattr(bot_mode_probe, "session_is_canonical_bot_chat", None)  # absent on the unpatched control tree
     assert predicate is None or not predicate(db, SUCCESSOR, TASK_TITLE)
 
@@ -207,7 +208,7 @@ def test_noncanonical_session_keeps_its_pin_and_prompt(fleet, case):
     _restore_or_build_system_prompt(agent, None, history)
 
     assert builds == [] and agent._cached_system_prompt == stored
-    assert db.get_session(SUCCESSOR)["system_prompt"] == stored
+    assert session_row(db, SUCCESSOR)["system_prompt"] == stored
     assert "Capability epoch:" not in stored
     # Ordinary pin-freeze stability: the pinned, still-permitted tools stay in the request.
     assert set(DEFERRED) <= set(_names(agent.tools))
@@ -228,8 +229,7 @@ def test_predicate_fails_closed(fleet):
     assert session_is_canonical_bot_chat(Broken(), SUCCESSOR, TASK_TITLE) is False
 
     # A route whose chat id is the session itself is not a successor.
-    db.create_session(LOGICAL, "local", model="m", user_id="u", profile_name=PROFILE)
-    db.set_session_title(LOGICAL, "Notes")
+    seed_session(db, LOGICAL, "local", title="Notes", model="m", user_id="u", profile_name=PROFILE)
     _route(db, LOGICAL, LOGICAL)
     assert session_is_canonical_bot_chat(db, LOGICAL, "Notes") is False
 
@@ -251,7 +251,7 @@ def test_refreshed_pin_is_the_full_config_built_wire_array(fleet):
     history, fresh = _moved_route_post_config(fleet)
     agent = _agent(db, SUCCESSOR, fresh, [])
     _restore_or_build_system_prompt(agent, None, history)
-    pin = json.loads(db.get_session(SUCCESSOR)["tool_names"])
+    pin = json.loads(session_row(db, SUCCESSOR)["tool_names"])
     assert pin["version"] == tool_pin_version()
     from tools.bot_mode_dm import message_agent_tool_schema
     expected = fresh + [message_agent_tool_schema()]
@@ -269,9 +269,10 @@ def test_failed_persist_keeps_this_turn_and_refires_once_next_turn(fleet, monkey
     re-fires harmlessly; only the reverse (a fresh stamp over an old pin) would never retry."""
     db = fleet.db
     history, fresh = _moved_route_post_config(fleet)
-    stored = db.get_session(SUCCESSOR)["system_prompt"]
-    stored_pin = db.get_session(SUCCESSOR)["tool_names"]
-    real = SessionDB.update_system_prompt
+    stored = session_row(db, SUCCESSOR)["system_prompt"]
+    stored_pin = session_row(db, SUCCESSOR)["tool_names"]
+    repository = session_repository_type()
+    real = repository.update_system_prompt
     calls = {"n": 0}
 
     def flaky(self, sid, prompt):
@@ -280,25 +281,25 @@ def test_failed_persist_keeps_this_turn_and_refires_once_next_turn(fleet, monkey
             raise RuntimeError("database is locked")
         return real(self, sid, prompt)
 
-    monkeypatch.setattr(SessionDB, "update_system_prompt", flaky)
+    monkeypatch.setattr(repository, "update_system_prompt", flaky)
     builds1 = []
     first = _agent(db, SUCCESSOR, fresh, builds1)
     with caplog.at_level("WARNING"):
         _restore_or_build_system_prompt(first, None, history)
     assert len(builds1) == 1 and "Capability epoch:" in first._cached_system_prompt
-    assert db.get_session(SUCCESSOR)["system_prompt"] == stored
-    assert db.get_session(SUCCESSOR)["tool_names"] != stored_pin
-    assert _names(json.loads(db.get_session(SUCCESSOR)["tool_names"])["tools"]) == _names(first.tools)
+    assert session_row(db, SUCCESSOR)["system_prompt"] == stored
+    assert session_row(db, SUCCESSOR)["tool_names"] != stored_pin
+    assert _names(json.loads(session_row(db, SUCCESSOR)["tool_names"])["tools"]) == _names(first.tools)
     assert any("will re-fire next turn" in r.getMessage() for r in caplog.records)
 
     builds2 = []
     second = _agent(db, SUCCESSOR, fresh, builds2)
     _restore_or_build_system_prompt(second, None, history)
     assert len(builds2) == 1
-    persisted = db.get_session(SUCCESSOR)["system_prompt"]
+    persisted = session_row(db, SUCCESSOR)["system_prompt"]
     assert persisted == second._cached_system_prompt and "Capability epoch:" in persisted
     from tools.bot_mode_dm import message_agent_tool_schema
-    assert json.loads(db.get_session(SUCCESSOR)["tool_names"])["tools"] == fresh + [message_agent_tool_schema()]
+    assert json.loads(session_row(db, SUCCESSOR)["tool_names"])["tools"] == fresh + [message_agent_tool_schema()]
 
     builds3 = []
     third = _agent(db, SUCCESSOR, fresh, builds3)
@@ -318,7 +319,7 @@ def test_gateway_policy_turn_refreshes_through_the_real_rebuild(fleet):
     assert toolsets
     builds = []
     # The agent arrives holding the pre-HOME5 pin (a cached agent's frozen surface).
-    pinned = json.loads(db.get_session(SUCCESSOR)["tool_names"])["tools"]
+    pinned = json.loads(session_row(db, SUCCESSOR)["tool_names"])["tools"]
     agent = _agent(db, SUCCESSOR, pinned, builds)
     # A policy stub carrying only what this path reads (toolsets; source for the skills prompt variant).
     token = _ACTIVE_POLICY.set(SimpleNamespace(toolsets=tuple(toolsets), source="local"))
@@ -329,9 +330,9 @@ def test_gateway_policy_turn_refreshes_through_the_real_rebuild(fleet):
     assert len(builds) == 1
     live = _names(agent.tools)
     assert not set(DEFERRED) & set(live) and "skill_manage" not in live
-    persisted = _names(json.loads(db.get_session(SUCCESSOR)["tool_names"])["tools"])
+    persisted = _names(json.loads(session_row(db, SUCCESSOR)["tool_names"])["tools"])
     assert persisted == live
-    assert "Capability epoch:" in db.get_session(SUCCESSOR)["system_prompt"]
+    assert "Capability epoch:" in session_row(db, SUCCESSOR)["system_prompt"]
 
 
 @pytest.mark.parametrize("under_policy", [False, True])
@@ -344,10 +345,11 @@ def test_failed_pin_write_never_stamps_the_prompt_and_refires_next_fresh_agent(f
     from tools.registry import registry
     db = fleet.db
     history, fresh = _moved_route_post_config(fleet)
-    stored = db.get_session(SUCCESSOR)["system_prompt"]
-    stored_pin = db.get_session(SUCCESSOR)["tool_names"]
+    stored = session_row(db, SUCCESSOR)["system_prompt"]
+    stored_pin = session_row(db, SUCCESSOR)["tool_names"]
     pinned = json.loads(stored_pin)["tools"]
-    real = SessionDB.update_session_tool_names
+    repository = session_repository_type()
+    real = repository.update_tool_pin
     broken = {"on": True}
 
     def flaky(self, sid, pin):
@@ -355,7 +357,7 @@ def test_failed_pin_write_never_stamps_the_prompt_and_refires_next_fresh_agent(f
             raise RuntimeError("database is locked")
         return real(self, sid, pin)
 
-    monkeypatch.setattr(SessionDB, "update_session_tool_names", flaky)
+    monkeypatch.setattr(repository, "update_tool_pin", flaky)
     toolsets = sorted({getattr(e, "toolset", None) for e in registry.get_all_entries()} - {None})
     policy = SimpleNamespace(toolsets=tuple(toolsets), source="local") if under_policy else None
 
@@ -376,15 +378,15 @@ def test_failed_pin_write_never_stamps_the_prompt_and_refires_next_fresh_agent(f
     assert "Capability epoch:" in first._cached_system_prompt
     assert not set(DEFERRED) & set(_names(first.tools))
     # ...but the row keeps the stale prompt and the old pin together, and says why.
-    assert db.get_session(SUCCESSOR)["system_prompt"] == stored
-    assert db.get_session(SUCCESSOR)["tool_names"] == stored_pin
+    assert session_row(db, SUCCESSOR)["system_prompt"] == stored
+    assert session_row(db, SUCCESSOR)["tool_names"] == stored_pin
     assert any("the tools[] pin could not be persisted" in r.getMessage() for r in caplog.records)
 
     broken["on"] = False
     second, builds2 = turn(pinned if under_policy else fresh)  # the next fresh agent
     assert len(builds2) == 1
-    persisted_prompt = db.get_session(SUCCESSOR)["system_prompt"]
-    persisted_pin = _names(json.loads(db.get_session(SUCCESSOR)["tool_names"])["tools"])
+    persisted_prompt = session_row(db, SUCCESSOR)["system_prompt"]
+    persisted_pin = _names(json.loads(session_row(db, SUCCESSOR)["tool_names"])["tools"])
     assert "Capability epoch:" in persisted_prompt and persisted_prompt == second._cached_system_prompt
     assert persisted_pin == _names(second.tools)
     assert not set(DEFERRED) & set(persisted_pin) and "skill_manage" not in persisted_pin
@@ -408,7 +410,7 @@ def test_tool_builder_failure_prevents_capability_completion_and_retries(fleet, 
     import model_tools
     from gateway.session_policy import _ACTIVE_POLICY
     history, _fresh = _moved_route_post_config(fleet)
-    before = fleet.db.get_session(SUCCESSOR)
+    before = session_row(fleet.db, SUCCESSOR)
     previous_tools = json.loads(before["tool_names"])["tools"]
     real = model_tools.get_tool_definitions
 
@@ -421,7 +423,7 @@ def test_tool_builder_failure_prevents_capability_completion_and_retries(fleet, 
         first = _agent(fleet.db, SUCCESSOR, previous_tools, [])
         with pytest.raises(OSError, match="injected tool definition build failure"):
             _restore_or_build_system_prompt(first, None, history)
-        after = fleet.db.get_session(SUCCESSOR)
+        after = session_row(fleet.db, SUCCESSOR)
         assert after["system_prompt"] == before["system_prompt"]
         assert after["tool_names"] == before["tool_names"]
         assert first._cached_system_prompt is None
@@ -442,7 +444,7 @@ def test_canonical_message_authority_and_wire_survive_fresh_agent(fleet):
     from gateway.session_policy import _ACTIVE_POLICY
     from tools.bot_mode_dm import ensure_message_agent_tool, message_agent_authorized, message_agent_tool
     history, fresh = _moved_route_post_config(fleet)
-    saved_title = fleet.db.get_session_title(SUCCESSOR)
+    saved_title = fleet.db.sessions.get_title(SUCCESSOR)
     saved_history = deepcopy(history)
     token = _ACTIVE_POLICY.set(_real_local_policy(fleet.home))
     try:
@@ -460,8 +462,8 @@ def test_canonical_message_authority_and_wire_survive_fresh_agent(fleet):
         # It cannot dispatch a message.
         result = json.loads(message_agent_tool(agent=again))
         assert result["error"] == "message is required — compose what you want to say to that agent."
-        assert fleet.db.get_session_title(SUCCESSOR) == saved_title
-        assert fleet.db.get_messages(SUCCESSOR) == saved_history
+        assert fleet.db.sessions.get_title(SUCCESSOR) == saved_title
+        assert transcript_rows(fleet.db, SUCCESSOR) == saved_history
     finally:
         _ACTIVE_POLICY.reset(token)
 

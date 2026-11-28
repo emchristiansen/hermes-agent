@@ -2,10 +2,10 @@
 
 ``_admitted_by_authority`` (``run_admission``) and ``await_peer_receipt`` (``peer_wait_admission`` and
 ``_receipt``) read state.db on the loop's default executor. Cancelling their awaiter does not stop that
-thread, so the read must stay registered with the runner's deferred-worker owner, the one the SessionDB
+thread, so the read must stay registered with the runner's deferred-worker owner, the one the store
 close gate counts: shutdown must leave the database open while the read is live, the read must finish
 on the open handle (no reopen of a closed writer), and the ownership must retire once the thread has
-really finished. Real SessionDB, real runner accounting, the real close gate and the real ``stop()``;
+really finished. Real state.db store, real runner accounting, the real close gate and the real ``stop()``;
 the reader is the real function, paused just before it runs (derived from reviewer t_00ab1243/run5486's
 probes ``test_review_reader_lifetime.py`` / ``test_review_reader_full_stop.py``).
 """
@@ -18,9 +18,8 @@ from unittest.mock import patch
 
 import pytest
 
-from gateway.run import GatewayRunner
 from tests.gateway.test_loop_offload_io import _owner, _seed
-from tests.gateway.test_notification_offload_ownership import _Park, _awaiting, _stop_ctx, _until
+from tests.gateway.test_notification_offload_ownership import GatewayRunner, _Park, _awaiting, _stop_ctx, _until
 
 SITES = ("recognized-admission", "peer-wait-admission", "peer-receipt")
 
@@ -32,14 +31,14 @@ def _start(site, runner, authority, key, root, tmp_path, monkeypatch, *, timeout
     from gateway.platforms import api_server_runs as runs
     from gateway import session_bot
     if site == "recognized-admission":
-        park = _Park(monkeypatch, authority.db, inside=False, target=(ar, "run_admission"))
+        park = _Park(monkeypatch, authority.persistence, inside=False, target=(ar, "run_admission"))
         adapter = SimpleNamespace(gateway_runner=runner, _run_admission_aliases={})
         return park, asyncio.create_task(runs._admitted_by_authority(adapter, "absent-run"))
     row = _seed(authority, root, key, "peer-" + site, {"text": "peer"}, terminal=False)
     record = {"status": "queued", "admission_id": row["admission_id"], "session_id": root,
               "delivery_id": "peer-" + site, "profile_home": str(tmp_path), "message": "peer"}
     target = (session_bot, "peer_wait_admission") if site == "peer-wait-admission" else (bot, "_receipt")
-    park = _Park(monkeypatch, authority.db, inside=False, target=target)
+    park = _Park(monkeypatch, authority.persistence, inside=False, target=target)
     return park, asyncio.create_task(bot.await_peer_receipt(authority, record, timeout))
 
 
@@ -57,7 +56,7 @@ async def _cancel_while_parked(park, task, runner):
 async def _release(park, runner, authority, obs, entry):
     """After the shutdown *entry* ran: record whether it closed under the live read, release the read,
     record its completion, reopen events and the ownership afterwards. Prints the per-case marker."""
-    obs.update(entry=entry, open_after_entry=authority.db.__dict__.get("_conn") is not None,
+    obs.update(entry=entry, open_after_entry=park.db.__dict__.get("_conn") is not None,
                closes_while_live=[c for c in park.closes if c["reader_live"]])
     park.release.set()
     obs["reader_finished"] = await _until(park.done.is_set)
@@ -146,9 +145,8 @@ async def test_api_reader_runs_off_loop_in_callers_context_and_retires(tmp_path,
     _PROBE.set("caller-scope")
     if site == "recognized-admission":
         adapter = SimpleNamespace(gateway_runner=runner, _run_admission_aliases={})
-        from hermes_state_runtime import admit_session_input
-        admit_session_input(authority.db, epoch=authority.epoch, principal_id="api", session_id=root,
-                            request_id="admitted-run", payload={"text": "x"})
+        authority.persistence.admissions.admit(epoch=authority.epoch, principal_id="api", session_id=root,
+                                               request_id="admitted-run", payload={"text": "x"})
         assert await runs._admitted_by_authority(adapter, "admitted-run") is True
         assert await runs._admitted_by_authority(adapter, "absent-run") is False
     else:

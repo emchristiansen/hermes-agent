@@ -13,8 +13,20 @@ import os
 import sys
 import threading
 
+from persistence_assembly import store_location
+from tests.fixtures.storage_seed import seed_session
 from tests.gateway.test_hosted_group_members import _gateway
 import pytest
+
+
+@pytest.fixture(autouse=True)
+def _voice_modes_in_the_test_home(tmp_path, monkeypatch):
+    """``GatewayRunner._VOICE_MODE_PATH`` is bound from the process home when ``gateway.run`` is first imported; a file
+    collected earlier in the session that imports it at module level binds it outside this test's home, and every
+    ``GatewayRunner()`` here then trips the home I/O guard. Pin it under this test's own directory (local helper until
+    the shared gateway fixtures do it; see the tB log REQUEST)."""
+    from gateway.run import GatewayRunner
+    monkeypatch.setattr(GatewayRunner, '_VOICE_MODE_PATH', tmp_path / 'gateway_voice_mode.json')
 
 
 def _anchor(fn, needle):
@@ -67,7 +79,7 @@ def test_cancelled_retirement_cannot_fence_a_successfully_reserved_successor(tmp
             home = homes['alpha']
             old = runner.session_authorities.for_home(home)
             writer = threading.Thread(target=release_title.wait, name='auto-title', daemon=True)
-            tg._UPGRADE_STORES[writer] = str(old.db.db_path)
+            tg._UPGRADE_STORES[writer] = str(store_location(old.persistence.scope))
             tg.start_title_upgrade(writer)
             release_title.set()
             writer.join(5)
@@ -111,10 +123,11 @@ def test_cancelled_retirement_cannot_fence_a_successfully_reserved_successor(tmp
                     return 'Successor model title witness'
                 monkeypatch.setattr(gen, 'generate_title', title_model)
                 from gateway.session_authorities import owner_scope
-                successor.db.create_session('successor-title-probe', source='test')
+                seed_session(successor.persistence, 'successor-title-probe', 'test')
                 with owner_scope(successor):
-                    new_title = gen.maybe_auto_title(successor.db, 'successor-title-probe',
-                                                    'Investigate cancelled profile retirement')
+                    new_title = gen.maybe_auto_title(successor.persistence, 'successor-title-probe',
+                                                    'Investigate cancelled profile retirement',
+                                                    persistence=successor.persistence)
                 assert new_title is not None
                 if new_title.ident is not None:
                     new_title.join(5)
@@ -131,7 +144,7 @@ def test_cancelled_retirement_cannot_fence_a_successfully_reserved_successor(tmp
                 assert observed['reserved'] and not observed['fenced_after_serve'], observed
                 assert not observed['fenced_after_cancelled_worker'], observed
                 assert observed['successor_title_started'] and observed['successor_title_ran'], observed
-                assert successor.db.get_session_title('successor-title-probe') == 'Successor model title witness', observed
+                assert successor.persistence.sessions.get_title('successor-title-probe') == 'Successor model title witness', observed
             call(scenario())
     finally:
         release_title.set()

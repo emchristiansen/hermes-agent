@@ -24,18 +24,36 @@ from gateway.config import Platform
 from gateway.session import SessionSource
 from gateway.session_authority import LiveSession
 from gateway.session_contract import SessionRef
-from hermes_state_runtime import admit_session_input, claim_session_input, get_session_admission
+from gateway.session_authority import admission_row
+from persistence.sqlite.authority.admissions import SQLiteAdmissionRepository
+from tests.fixtures.storage_holder import raw_holder
+from tests.fixtures.storage_seed import seed_messages, seed_session
+from tests.gateway.test_person_message_redelivery import _read_one
 from tests.gateway.test_unknown_automation_settles import _runner
 
 
-def _cut_after_fence(monkeypatch):
-    """The boot's fence commits, then the boot fails (before its redelivery step)."""
-    real = sa.recover_session_inputs
+def admit_session_input(db, *, epoch, principal_id, session_id, request_id, payload):
+    record, _created = db.admissions.admit(epoch=epoch, principal_id=principal_id, session_id=session_id,
+                                           request_id=request_id, payload=payload)
+    return admission_row(record)
 
-    def committed_then_cut(*args, **kwargs):
-        real(*args, **kwargs)
+
+def claim_session_input(db, *, epoch, session_id):
+    return admission_row(db.admissions.claim(epoch=epoch, session_id=session_id) or None)
+
+
+def get_session_admission(db, *, admission_id):
+    return admission_row(db.admissions.get(admission_id=admission_id))
+
+
+def _cut_after_fence(monkeypatch):
+    """The boot's fence (``admissions.recover``) commits, then the boot fails (before its redelivery step)."""
+    real = SQLiteAdmissionRepository.recover
+
+    def committed_then_cut(self, *args, **kwargs):
+        real(self, *args, **kwargs)
         raise OSError('boot interrupted after the durable recovery fence')
-    monkeypatch.setattr(sa, 'recover_session_inputs', committed_then_cut)
+    monkeypatch.setattr(SQLiteAdmissionRepository, 'recover', committed_then_cut)
     return real
 
 
@@ -47,9 +65,10 @@ async def _lost_head(runner, db, *, tool_step):
     follow = admit_session_input(db, epoch=first.epoch, principal_id='person', session_id='s',
                                  request_id='follow', payload={'text': 'FOLLOW'})
     claim_session_input(db, epoch=first.epoch, session_id='s')
-    db.append_message('s', 'user', 'HEAD')
+    seed_messages(db, 's', {'role': 'user', 'content': 'HEAD'})
     if tool_step:
-        db.append_message('s', 'tool', 'an already-recorded effect', tool_call_id='call-1', tool_name='terminal')
+        seed_messages(db, 's', {'role': 'tool', 'content': 'an already-recorded effect', 'tool_call_id': 'call-1',
+                                'tool_name': 'terminal'})
     return head, follow  # the first owner dies here, its turn in flight
 
 
@@ -64,16 +83,16 @@ async def test_a_lost_no_tool_turn_runs_again_even_after_a_boot_cut_short_after_
     from gateway.session_message_redelivery import REDELIVER_PREFIX
     executed = []
     store, runner = _runner(tmp_path, monkeypatch, executed)
-    db = store._db
+    db = store.persistence
     try:
-        db.create_session('s', source='telegram')
+        seed_session(db, 's', 'telegram')
         head, follow = await _lost_head(runner, db, tool_step=tool_step)
         if cut:
             real = _cut_after_fence(monkeypatch)
             with pytest.raises(OSError, match='boot interrupted'):
                 await sa.initialize_session_authority(runner, profile_id='p', instance_id='cut-boot')
             assert get_session_admission(db, admission_id=head['admission_id'])['status'] == 'unknown'
-            monkeypatch.setattr(sa, 'recover_session_inputs', real)
+            monkeypatch.setattr(SQLiteAdmissionRepository, 'recover', real)
         boot = await sa.initialize_session_authority(runner, profile_id='p', instance_id='next-boot')
         retained = get_session_admission(db, admission_id=head['admission_id'])
         boot.sessions['s'] = LiveSession(SessionSource(platform=Platform.TELEGRAM, chat_id='c'), 's')
@@ -84,7 +103,7 @@ async def test_a_lost_no_tool_turn_runs_again_even_after_a_boot_cut_short_after_
             assert statuses == ['unknown', 'terminal'] and executed == ['FOLLOW']
             assert get_session_admission(db, admission_id=head['admission_id']) == retained
             assert retained['status'] == 'unknown' and retained['outcome'] is None
-            assert db._read_one('SELECT 1 FROM state_meta WHERE key=?',
+            assert _read_one(db, 'SELECT 1 FROM state_meta WHERE key=?',
                                 (REDELIVER_PREFIX + head['admission_id'],)) is None
             assert get_session_admission(db, admission_id=follow['admission_id'])['outcome'] == 'completed'
         else:
@@ -101,28 +120,27 @@ async def test_an_owed_lost_turn_the_owner_no_longer_owes_is_never_replayed(tmp_
     follower then runs."""
     import json
     from gateway.session_message_redelivery import REDELIVER_PREFIX
-    from hermes_state_runtime import begin_runtime_epoch, resolve_unknown_session_input
     executed = []
     store, runner = _runner(tmp_path, monkeypatch, executed)
-    db = store._db
+    db = store.persistence
     try:
-        db.create_session('s', source='telegram')
+        seed_session(db, 's', 'telegram')
         head, follow = await _lost_head(runner, db, tool_step=False)
         real = _cut_after_fence(monkeypatch)
         with pytest.raises(OSError, match='boot interrupted'):
             await sa.initialize_session_authority(runner, profile_id='p', instance_id='cut-boot')
-        monkeypatch.setattr(sa, 'recover_session_inputs', real)
+        monkeypatch.setattr(SQLiteAdmissionRepository, 'recover', real)
         lost = get_session_admission(db, admission_id=head['admission_id'])
         key = REDELIVER_PREFIX + head['admission_id']
-        assert json.loads(db._read_one('SELECT value FROM state_meta WHERE key=?', (key,))[0])['status'] == 'unknown'
+        assert json.loads(_read_one(db, 'SELECT value FROM state_meta WHERE key=?', (key,))[0])['status'] == 'unknown'
         if disposition == 'operator-resolved':
-            resolve_unknown_session_input(db, epoch=begin_runtime_epoch(db, instance_id='operator'),
+            db.admissions.resolve_unknown(epoch=db.runtime.begin_epoch(instance_id='operator'),
                                           admission_id=head['admission_id'], generation=lost['generation'])
         else:
-            db._execute_write(lambda conn: conn.execute('UPDATE state_meta SET value=? WHERE key=?', (json.dumps(
+            raw_holder(db)._execute_write(lambda conn: conn.execute('UPDATE state_meta SET value=? WHERE key=?', (json.dumps(
                 {'epoch': lost['owner_epoch'], 'generation': lost['generation'] + 1, 'status': 'unknown'}), key)))
         boot = await sa.initialize_session_authority(runner, profile_id='p', instance_id='next-boot')
-        assert db._read_one('SELECT 1 FROM state_meta WHERE key=?', (key,)) is None  # the stale marker is dropped
+        assert _read_one(db, 'SELECT 1 FROM state_meta WHERE key=?', (key,)) is None  # the stale marker is dropped
         retained = get_session_admission(db, admission_id=head['admission_id'])
         boot.sessions['s'] = LiveSession(SessionSource(platform=Platform.TELEGRAM, chat_id='c'), 's')
         boot._schedule(SessionRef('p', 's'))
@@ -134,7 +152,7 @@ async def test_an_owed_lost_turn_the_owner_no_longer_owes_is_never_replayed(tmp_
             assert statuses == ['unknown', 'terminal'] and executed == ['FOLLOW']
             assert get_session_admission(db, admission_id=head['admission_id']) == retained == lost
             assert retained['outcome'] is None
-            assert db._read_one('SELECT 1 FROM state_meta WHERE key=?', (key,)) is None
+            assert _read_one(db, 'SELECT 1 FROM state_meta WHERE key=?', (key,)) is None
             assert get_session_admission(db, admission_id=follow['admission_id'])['outcome'] == 'completed'
     finally:
         store.close_all_db_handles()
@@ -147,8 +165,8 @@ async def _stop_before_spawn_with_media(tmp_path, monkeypatch, executed):
     from gateway.session_managed_worker import _stopped_before_spawn
     from gateway.session_settlement_recovery import settle_and_deliver
     store, runner = _runner(tmp_path, monkeypatch, executed)
-    db = store._db
-    db.create_session('s', source='telegram')
+    db = store.persistence
+    seed_session(db, 's', 'telegram')
     first = await sa.initialize_session_authority(runner, profile_id='p', instance_id='first')
     live = first.sessions['s'] = LiveSession(SessionSource(platform=Platform.TELEGRAM, chat_id='m'), 's')
     source = tmp_path / 'photo.png'
@@ -173,17 +191,16 @@ async def _settled_alias(db, tmp_path):
     """A second person's message carrying the same PNG (same name and bytes, so the same retained file),
     settled ``completed`` (owes nothing)."""
     from gateway.session_ingress_media import capture_native_media
-    from hermes_state_runtime import begin_runtime_epoch, settle_session_input
     (tmp_path / 'again').mkdir()
     copy = tmp_path / 'again' / 'photo.png'
     copy.write_bytes((tmp_path / 'photo.png').read_bytes())
-    epoch = begin_runtime_epoch(db, instance_id='alias-owner')
-    db.create_session('alias', source='telegram')
+    epoch = db.runtime.begin_epoch(instance_id='alias-owner')
+    seed_session(db, 'alias', 'telegram')
     admission = admit_session_input(db, epoch=epoch, principal_id='person', session_id='alias', request_id='again',
                                     payload={'text': 'again', 'attachments_v1': {
                                         'media': capture_native_media([copy]), 'media_types': ['image/png']}})
     row = claim_session_input(db, epoch=epoch, session_id='alias')
-    settle_session_input(db, epoch=epoch, admission_id=admission['admission_id'], generation=row['generation'],
+    db.admissions.settle(epoch=epoch, admission_id=admission['admission_id'], generation=row['generation'],
                          outcome='completed')
     return admission
 
@@ -194,7 +211,7 @@ async def test_an_owed_redelivery_keeps_its_attachment_until_the_next_owner_runs
     from gateway.session_message_redelivery import REDELIVER_PREFIX
     executed, seen = [], []
     store, runner, admission, reference, digest = await _stop_before_spawn_with_media(tmp_path, monkeypatch, executed)
-    db = store._db
+    db = store.persistence
     answer = runner._handle_message
 
     async def record_media(event):
@@ -204,7 +221,7 @@ async def test_an_owed_redelivery_keeps_its_attachment_until_the_next_owner_runs
     try:
         current = get_session_admission(db, admission_id=admission['admission_id'])
         assert (current['status'], current['outcome']) == ('terminal', 'interrupted')
-        assert db._read_one('SELECT 1 FROM state_meta WHERE key=?', (REDELIVER_PREFIX + admission['admission_id'],))
+        assert _read_one(db, 'SELECT 1 FROM state_meta WHERE key=?', (REDELIVER_PREFIX + admission['admission_id'],))
         assert Path(reference['path']).exists(), 'the settlement collector deleted input owed to a redelivery'
         # Every other collector of terminal inputs holds it too: a repeat release and the age sweep.
         assert release_admission_media(db, admission['admission_id']) == 0
@@ -232,7 +249,7 @@ async def test_an_ordinary_terminal_turn_that_owes_no_redelivery_still_releases_
     ordinary collection deletes them."""
     from gateway.session_ingress_media import release_admission_media
     store, _ = _runner(tmp_path, monkeypatch, [])
-    db = store._db
+    db = store.persistence
     try:
         (tmp_path / 'photo.png').write_bytes(b'\x89PNG\r\n\x1a\ninert image fixture')
         admission = await _settled_alias(db, tmp_path)

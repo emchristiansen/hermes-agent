@@ -14,6 +14,7 @@ from tests.gateway import test_worker_receipt_loop_isolation as receipt_tests
 from tests.gateway.test_worker_admission_reservation import hello
 
 runtime = receipt_tests.runtime
+store_holder = receipt_tests.store_holder
 
 
 async def prepare(authority, row):
@@ -52,13 +53,14 @@ async def test_worker_dispatch_reads_off_loop(runtime, monkeypatch, session_stat
             authority.sessions.pop(scope['session_id'])
         loop_thread = threading.get_ident()
         reads = []
-        original = authority.db._read_ctx
+        db = store_holder(authority)
+        original = db._read_ctx
         @contextmanager
         def record(**kwargs):
             reads.append(threading.get_ident())
             with original(**kwargs) as conn:
                 yield conn
-        monkeypatch.setattr(authority.db, '_read_ctx', record)
+        monkeypatch.setattr(db, '_read_ctx', record)
         reply = await connection.dispatch({'id': 3, 'method': 'worker.persist', 'params': scope | {
             'sequence': 1, 'operation': 'session.sidecars', 'payload': {'patch': {'_usage_anchor': {'value': 1}}}}})
         assert 'result' in reply, reply
@@ -86,9 +88,10 @@ async def test_blocked_worker_dispatch_keeps_loop_available(runtime, monkeypatch
         reading = asyncio.Event()
         def unavailable():
             loop.call_soon_threadsafe(reading.set)
-        monkeypatch.setattr(authority.db, '_checkout_read_conn', unavailable)
+        db = store_holder(authority)
+        monkeypatch.setattr(db, '_checkout_read_conn', unavailable)
         def hold():
-            with authority.db._lock:
+            with db._lock:
                 locked.set()
                 if not release.wait(5):
                     timed_out.set()
@@ -113,15 +116,16 @@ async def test_blocked_worker_dispatch_keeps_loop_available(runtime, monkeypatch
 
 @pytest.mark.asyncio
 async def test_receipt_rechecks_retirement_after_admission_read(runtime, monkeypatch):
-    from gateway import session_authority
     authority, row = runtime
     loop = asyncio.get_running_loop()
-    original = session_authority.get_session_admission
+    # The receipt's ledger read: the store's admissions repository (``admissions.get``, off the loop).
+    admissions = authority.persistence.admissions
+    original = admissions.get
     def read(*args, **kwargs):
         result = original(*args, **kwargs)
         loop.call_soon_threadsafe(setattr, authority, 'retired', True)
         return result
-    monkeypatch.setattr(session_authority, 'get_session_admission', read)
+    monkeypatch.setattr(admissions, 'get', read)
     connection = AuthorityConnection(authority, object(), {'user_id': 'human'})
     reply = await connection.dispatch({'id': 5, 'method': 'prompt.receipt', 'params': {
         'session_id': 'owned', 'admission_id': row['admission_id']}})
@@ -143,7 +147,7 @@ async def test_cold_worker_refusals_preserve_receipts(runtime, monkeypatch, sess
             scope = await child_scope(authority, connection, scope)
         else:
             authority.sessions.pop(scope['session_id'])
-        with authority.db._read_ctx() as conn:
+        with store_holder(authority)._read_ctx() as conn:
             before = conn.execute('SELECT COUNT(*) FROM worker_receipts').fetchone()[0]
         if fault == 'retired':
             original = session_worker._verify
@@ -160,7 +164,7 @@ async def test_cold_worker_refusals_preserve_receipts(runtime, monkeypatch, sess
         reply = await connection.dispatch({'id': 6, 'method': 'worker.persist', 'params': scope | {
             'sequence': 1, 'operation': 'session.sidecars', 'payload': {'patch': {'_usage_anchor': {'value': 3}}}}})
         assert reply['error']['message'] == reason, reply
-        with authority.db._read_ctx() as conn:
+        with store_holder(authority)._read_ctx() as conn:
             assert conn.execute('SELECT COUNT(*) FROM worker_receipts').fetchone()[0] == before
     finally:
         process.stdin.close()

@@ -114,7 +114,7 @@ async def test_a_confirmation_never_admits_the_run_that_reused_its_key(tmp_path,
         for each in adapters:
             each._response_store.close()
             await each._run_idempotency_store.aclose()
-        fx.authority.db.close()
+        fx.authority.persistence.close()
         fx.sessions.close_all_db_handles()
     b_id = replacement[0]["run_id"]
     assert first.status == 202 and [(r["run_id"], r["admitted"]) for r in rows_a] == [(a_id, 0)]

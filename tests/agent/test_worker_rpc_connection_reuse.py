@@ -245,11 +245,11 @@ def test_a_receipt_held_inside_the_owners_write_patience_is_still_received(owner
     """Regression for the 2026-11-04 managed-worker interruptions: owners committed every receipt,
     but answered past the worker's fixed 20 s budget, so each worker failed sticky
     ``worker_receipt_timeout`` on a lost ACK. The owner's receipt write alone may wait out
-    ``SessionDB._TRANSCRIPT_WRITE_PATIENCE_S``; a reply held 21 s is inside it and must arrive."""
+    the store holder's ``_TRANSCRIPT_WRITE_PATIENCE_S``; a reply held 21 s is inside it and must arrive."""
     from agent.runtime_session_store import WorkerRPC
-    from hermes_state import SessionDB
+    from tests.fixtures.storage_holder import holder_type
     held = 21.0
-    assert held < SessionDB._TRANSCRIPT_WRITE_PATIENCE_S
+    assert held < holder_type()._TRANSCRIPT_WRITE_PATIENCE_S
     rpc = WorkerRPC(tmp_path)
     assert rpc('worker.persist')['n'] == 1
     started = time.monotonic()

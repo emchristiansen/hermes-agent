@@ -10,8 +10,8 @@ correction, a generation the session never had, another session's generation and
 ``session:control`` are refused.
 
 Real authority, SQLite store, board and AuthorityConnection dispatch; the worker is a fixture. The
-session's frozen policy is written as the bare record the owner reads (``policy.kanban_json``), once the
-claim has ended, not as a full local lineage receipt.
+session's frozen policy is written as the smallest creation receipt the owner reads (``bindings.receipt``,
+``policy.kanban_json``), once the claim has ended, not as a full local lineage receipt.
 """
 import asyncio
 import json
@@ -21,9 +21,10 @@ import pytest
 
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_connect as kbc
-from hermes_state_local import POLICY_PREFIX
-from hermes_state_runtime import claim_session_input, list_session_admissions, settle_session_input
+from tests.fixtures.storage_holder import policy_key, raw_holder
+from tests.fixtures.storage_seed import seed_session, settle_claim
 from tests.gateway.test_prompt_queued_controls import _call, _connection
+from tests.gateway.fixtures.storage_handles import close_storage_handles  # noqa: F401 (closes _authority's handles)
 from tests.gateway.test_session_authority_cancel_settlement import _authority, _submit
 
 
@@ -43,9 +44,26 @@ def _card_session(tmp_path, monkeypatch):
     return db, authority, board, tid, worker
 
 
+def _card_receipt(session_id, kanban_json):
+    """The smallest creation receipt the owner's ``bindings.receipt`` decodes (its identity fields), carrying only the
+    card's frozen ``policy.kanban_json``: not a full local lineage receipt."""
+    return json.dumps({'profile_id': 'owned', 'principal_id': 'human', 'request_id': 'fixture-' + session_id,
+                       'session_id': session_id, 'route': 'route', 'entry': {},
+                       'policy': {'kanban_json': kanban_json}})
+
+
 def _freeze_card_policy(db, worker):
-    db._execute_write(lambda conn: conn.execute('INSERT INTO state_meta(key,value) VALUES(?,?)', (
-        POLICY_PREFIX + 's', json.dumps({'policy': {'kanban_json': worker.policy.kanban_json}}))))
+    raw_holder(db)._execute_write(lambda conn: conn.execute('INSERT INTO state_meta(key,value) VALUES(?,?)', (
+        policy_key('s'), _card_receipt('s', worker.policy.kanban_json))))
+
+
+def _claim(db, authority):
+    return db.admissions.claim(epoch=authority.epoch, session_id='s')
+
+
+def _request_ids(authority):
+    """The session's admitted request ids, read on the authority's own handle (open until the test ends)."""
+    return [r.request_id for r in authority.persistence.admissions.list(session_id='s', pending_only=False)]
 
 
 def _kept(board, tid):
@@ -60,29 +78,28 @@ async def test_a_retried_card_correction_after_its_claim_ended_is_kept_on_the_ta
     with db:
         await _submit(authority, 'original-head')
         await _submit(authority, 'next-attempt')
-        row = claim_session_input(db, epoch=authority.epoch, session_id='s')
-        authority.executing['s'] = row['generation']
+        row = _claim(db, authority)
+        authority.executing['s'] = row.generation
         authority._managed_workers = {'s': worker}
         conn = _connection(authority)
-        first = await _call(conn, 'session.steer', text='TASK_BOUND_RETRY', execution_generation=row['generation'])
+        first = await _call(conn, 'session.steer', text='TASK_BOUND_RETRY', execution_generation=row.generation)
         assert first['result']['kept'] == 'task_comment', first
-        settle_session_input(db, epoch=authority.epoch, admission_id=row['admission_id'],
-                             generation=row['generation'], outcome='completed')
+        settle_claim(db, row)
         authority.executing.pop('s')
         authority._managed_workers.clear()
         if claim == 'replaced':
-            authority.executing['s'] = claim_session_input(db, epoch=authority.epoch, session_id='s')['generation']
+            authority.executing['s'] = _claim(db, authority).generation
         _freeze_card_policy(db, worker)
         for verb in ('session.steer', 'session.redirect'):
-            retry = await _call(conn, verb, text='TASK_BOUND_RETRY', execution_generation=row['generation'])
-            assert retry['result'] == {'text': 'TASK_BOUND_RETRY', 'execution_generation': row['generation'],
+            retry = await _call(conn, verb, text='TASK_BOUND_RETRY', execution_generation=row.generation)
+            assert retry['result'] == {'text': 'TASK_BOUND_RETRY', 'execution_generation': row.generation,
                                        'authority_epoch': authority.epoch, 'status': 'rejected',
                                        'delivered': False, 'kept': 'task_comment'}, retry
     assert len(_kept(board, tid)) == 3  # the first keep and both retries: duplicates, never a loss
     ended = [body for body in _kept(board, tid) if 'received after the turn it named had ended' in body]
     assert len(ended) == 2 and all('it was not sent to that turn' in body for body in ended)
     assert 'TASK_BOUND_RETRY' in kb.build_worker_context(board, tid)
-    assert [r['request_id'] for r in list_session_admissions(db, session_id='s', pending_only=False)] == [
+    assert _request_ids(authority) == [
         'original-head', 'next-attempt']
 
 
@@ -92,12 +109,11 @@ async def test_any_other_stale_correction_is_still_refused(tmp_path, monkeypatch
     db, authority, board, tid, worker = _card_session(tmp_path, monkeypatch)
     with db:
         await _submit(authority, 'original-head')
-        row = claim_session_input(db, epoch=authority.epoch, session_id='s')
-        settle_session_input(db, epoch=authority.epoch, admission_id=row['admission_id'],
-                             generation=row['generation'], outcome='completed')
+        row = _claim(db, authority)
+        settle_claim(db, row)
         if case != 'not-a-card-session':
             _freeze_card_policy(db, worker)
-        generation = row['generation'] + (0 if case == 'not-a-card-session' else 7)
+        generation = row.generation + (0 if case == 'not-a-card-session' else 7)
         reply = await _call(_connection(authority), 'session.steer', text='TASK_BOUND_RETRY',
                             execution_generation=generation)
     assert reply['error']['data']['reason'] == 'stale_generation', reply
@@ -114,17 +130,16 @@ async def test_a_generation_of_another_session_is_refused_for_this_card_session(
     other_run = kb.claim_task(board, other).current_run_id
     with db:
         await _submit(authority, 'original-head')
-        row = claim_session_input(db, epoch=authority.epoch, session_id='s')
-        settle_session_input(db, epoch=authority.epoch, admission_id=row['admission_id'],
-                             generation=row['generation'], outcome='completed')
-        db.create_session('s2', source='test')
+        row = _claim(db, authority)
+        settle_claim(db, row)
+        seed_session(db, 's2', 'test')
         authority.sessions['s2'] = LiveSession(authority.sessions['s'].source, 'route-2')
         _freeze_card_policy(db, worker)
-        db._execute_write(lambda conn: conn.execute('INSERT INTO state_meta(key,value) VALUES(?,?)', (
-            POLICY_PREFIX + 's2', json.dumps({'policy': {'kanban_json': json.dumps(
-                {'db': str(tmp_path / 'board.sqlite'), 'task_id': other, 'run_id': other_run})}}))))
+        raw_holder(db)._execute_write(lambda conn: conn.execute('INSERT INTO state_meta(key,value) VALUES(?,?)', (
+            policy_key('s2'), _card_receipt('s2', json.dumps(
+                {'db': str(tmp_path / 'board.sqlite'), 'task_id': other, 'run_id': other_run})))))
         reply = await _call(_connection(authority), 'session.steer', session_id='s2', text='TASK_BOUND_RETRY',
-                            execution_generation=row['generation'])
+                            execution_generation=row.generation)
     assert reply['error']['data']['reason'] == 'stale_generation', reply
     assert _kept(board, tid) == [] and _kept(board, other) == []
 
@@ -135,12 +150,11 @@ async def test_a_correction_without_session_control_is_refused_before_anything_i
     db, authority, board, tid, worker = _card_session(tmp_path, monkeypatch)
     with db:
         await _submit(authority, 'original-head')
-        row = claim_session_input(db, epoch=authority.epoch, session_id='s')
-        settle_session_input(db, epoch=authority.epoch, admission_id=row['admission_id'],
-                             generation=row['generation'], outcome='completed')
+        row = _claim(db, authority)
+        settle_claim(db, row)
         _freeze_card_policy(db, worker)
         reader = AuthorityConnection(authority, object(), {'user_id': 'human', 'capabilities': ['session:read', 'session:submit']})
-        reply = await _call(reader, 'session.steer', text='TASK_BOUND_RETRY', execution_generation=row['generation'])
+        reply = await _call(reader, 'session.steer', text='TASK_BOUND_RETRY', execution_generation=row.generation)
     assert reply['error']['data']['reason'] == 'permission_denied', reply
     assert _kept(board, tid) == []
 
@@ -155,14 +169,13 @@ async def test_a_retried_card_correction_after_the_board_claim_was_replaced(tmp_
     old_run = json.loads(worker.policy.kanban_json)['run_id']
     with db:
         await _submit(authority, 'original-head')
-        row = claim_session_input(db, epoch=authority.epoch, session_id='s')
-        authority.executing['s'] = row['generation']
+        row = _claim(db, authority)
+        authority.executing['s'] = row.generation
         authority._managed_workers = {'s': worker}
         conn = _connection(authority)
-        first = await _call(conn, 'session.steer', text='TASK_BOUND_RETRY', execution_generation=row['generation'])
+        first = await _call(conn, 'session.steer', text='TASK_BOUND_RETRY', execution_generation=row.generation)
         assert first['result']['kept'] == 'task_comment', first
-        settle_session_input(db, epoch=authority.epoch, admission_id=row['admission_id'],
-                             generation=row['generation'], outcome='completed')
+        settle_claim(db, row)
         authority.executing.pop('s')
         authority._managed_workers.clear()
         board.execute("UPDATE tasks SET status = 'ready', claim_lock = NULL WHERE id = ?", (tid,))
@@ -170,13 +183,13 @@ async def test_a_retried_card_correction_after_the_board_claim_was_replaced(tmp_
         new_run = kb.claim_task(board, tid).current_run_id
         assert new_run != old_run
         _freeze_card_policy(db, worker)
-        retry = await _call(conn, 'session.steer', text='TASK_BOUND_RETRY', execution_generation=row['generation'])
+        retry = await _call(conn, 'session.steer', text='TASK_BOUND_RETRY', execution_generation=row.generation)
     assert retry['result']['kept'] == 'task_comment', retry
     floor = json.loads(kb._latest_event(board, tid, 'claimed', new_run)['payload'])['comment_floor']
     retried = [c for c in kb.list_comments(board, tid) if 'received after the turn it named had ended' in c.body]
     assert len(retried) == 1 and retried[0].id > floor and f'run {old_run}' in retried[0].body
     assert 'TASK_BOUND_RETRY' in kb.build_worker_context(board, tid)
-    assert [r['request_id'] for r in list_session_admissions(db, session_id='s', pending_only=False)] == ['original-head']
+    assert _request_ids(authority) == ['original-head']
 
 
 @pytest.mark.asyncio
@@ -204,11 +217,11 @@ async def test_a_card_correction_before_its_worker_attaches_is_kept_not_handed_b
         assert reply == {'text': 'TASK_BOUND_RETRY', 'execution_generation': generation,
                          'authority_epoch': authority.epoch, 'status': 'rejected', 'delivered': False,
                          'kept': 'task_comment'}, reply
-        # The bare fixture record is no full local lineage receipt; the finishing turn reads one.
-        db._execute_write(lambda conn: conn.execute('DELETE FROM state_meta WHERE key=?', (POLICY_PREFIX + 's',)))
+        # The fixture receipt is no full local lineage receipt; the finishing turn reads one.
+        raw_holder(db)._execute_write(lambda conn: conn.execute('DELETE FROM state_meta WHERE key=?', (policy_key('s'),)))
         release.set()
         await asyncio.wait_for(authority.sessions['s'].task, 5)
     floor = json.loads(kb._latest_event(board, tid, 'claimed', run)['payload'])['comment_floor']
     kept = [c for c in kb.list_comments(board, tid) if 'TASK_BOUND_RETRY' in c.body]
     assert len(kept) == 1 and kept[0].id > floor and f'run {run} while it was running' in kept[0].body
-    assert [r['request_id'] for r in list_session_admissions(db, session_id='s', pending_only=False)] == ['building']
+    assert _request_ids(authority) == ['building']

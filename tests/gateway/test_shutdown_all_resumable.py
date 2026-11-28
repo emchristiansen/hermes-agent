@@ -12,10 +12,10 @@ from gateway import run_shutdown_budget as budget
 
 
 def test_the_stop_steps_resumable_call_fences_interrupts_and_marks(monkeypatch):
-    from hermes_state_registry import acquire, close_all
+    from persistence_assembly import close_all_stores as close_all, open_persistence
     import tools.delegate_tool_resumable as resumable
     ad._reset_for_tests(); dw._reset_for_tests(); budget._reset_maintenance_for_tests()
-    db = acquire(ad._db_path())
+    db = open_persistence(ad._scope(), eager=True)  # the delegation ledger's store (was acquire(ad._db_path()))
     entered, release, interrupted = threading.Event(), threading.Event(), []
     marked = []
     real_note = resumable.note_gateway_shutdown

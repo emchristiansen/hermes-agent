@@ -53,8 +53,8 @@ def test_ignore_rules_and_safe_mode_imply_skip_memory(tmp_path, params):
 
 @pytest.mark.parametrize('bad', ['true', 1, None])
 def test_skip_memory_must_be_a_boolean(tmp_path, bad):
-    from hermes_state_runtime import RuntimeStoreError
-    with pytest.raises(RuntimeStoreError, match='invalid_params'):
+    from persistence.core.errors import AuthorityRefusal
+    with pytest.raises(AuthorityRefusal, match='invalid_params'):
         _policy(tmp_path, skip_memory=bad)
 
 
@@ -141,7 +141,7 @@ def test_side_agent_follows_the_session(tmp_path, monkeypatch, params, skip, mar
     monkeypatch.setattr(gateway.run, '_checkpoint_agent_kwargs', lambda cfg: {})
     monkeypatch.setattr('run_agent.AIAgent', recorder)
     real = _policy(tmp_path, **params)
-    agent = session_tui_side._side_agent(SimpleNamespace(runner=SimpleNamespace(), db=None), _SidePolicy(real),
+    agent = session_tui_side._side_agent(SimpleNamespace(runner=SimpleNamespace(), persistence=None), _SidePolicy(real),
                                          SimpleNamespace(route='r'), 'bg_1')
     assert captured['skip_memory'] is skip
     assert captured['load_soul_identity'] is (not real.ignore_rules)
@@ -509,7 +509,8 @@ def _fork_kwargs(site, policy, checkpoint_required, monkeypatch):
     monkeypatch.setattr('hermes_cli.config.load_config', lambda: _cfg(checkpoint_required))
     monkeypatch.setattr('gateway.session_policy.policy_for_source', lambda runner, source: policy)
     monkeypatch.setattr('run_agent.AIAgent', recorder)
-    host = SimpleNamespace(_session_db=SimpleNamespace(get_session=_get_session))
+    # The runner's storage interface handle (``runner.persistence``): no stored session row for 's'.
+    host = SimpleNamespace(persistence=SimpleNamespace(aio=SimpleNamespace(sessions=SimpleNamespace(get=_get_session))))
     source = SimpleNamespace(platform='local', chat_id='c')
     if site == 'hygiene':
         from gateway.run_turn_hygiene import GatewayTurnHygieneMixin

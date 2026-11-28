@@ -1,9 +1,9 @@
-"""A stop never closes the shared SessionDB under a timed-out nested child conversation (A3-E5-03).
+"""A stop never closes the shared store under a timed-out nested child conversation (A3-E5-03).
 
 ``_ChildRun.await_child`` returns a timeout result while the child's conversation is still running on
 its own worker and defers ``child.close()`` to that worker's exit. The delegation unit (or gateway turn)
 around it then finishes and stops being counted, while the conversation and the deferred close still
-write through the shared SessionDB. Both are now detached writers the stop's quiesce waits for. These
+write through the shared store. Both are now detached writers the stop's quiesce waits for. These
 run the real async dispatch → ``_run_single_child`` → await/timeout → AIAgent conversation → deferred
 close → gateway stop; only the model call is held and a 5s inactivity cap is configured.
 """
@@ -20,7 +20,8 @@ from unittest.mock import patch
 import pytest
 
 from tests.gateway.restart_test_helpers import make_restart_runner
-from tests.gateway.test_shutdown_async_delegation_writers import _make_agent, _probe_tools_only
+from tests.gateway.test_shutdown_async_delegation_writers import (_integrity_check, _make_agent, _observe_store,
+                                                                    _probe_tools_only, _shared_holder)
 from tools import async_delegation as ad
 from tools import detached_writers
 
@@ -47,7 +48,7 @@ def _wait_for(predicate, timeout):
 
 async def _stop_after_nested_timeout(monkeypatch, tmp_path, *, release_at_quiesce):
     from gateway.run import GatewayRunner
-    from hermes_state_registry import close_all
+    from persistence_assembly import close_all_stores as close_all
     from tools import delegate_tool as dt
     from tools import delegate_tool_child_run as cr
     child, db = _make_agent(monkeypatch, tmp_path)
@@ -56,16 +57,15 @@ async def _stop_after_nested_timeout(monkeypatch, tmp_path, *, release_at_quiesc
     child._subagent_id = None
     entered, release, child_closed = threading.Event(), threading.Event(), threading.Event()
     writes, closes, outer_results, nested = [], [], [], []
-    real_write, real_close, real_child_close = db._execute_write, db.close, child.close
+    real_child_close = child.close
+    shared = _shared_holder(db)
     real_defer = cr._defer_close_after_timeout
 
-    def observed_write(fn, *a, **kw):
+    def observed_write(_holder):
         writes.append({"after_close": bool(closes), "thread": threading.current_thread().name})
-        return real_write(fn, *a, **kw)
 
-    def observed_close(*a, **kw):
+    def observed_close(_holder):
         closes.append({"child_closed": child_closed.is_set()})
-        return real_close(*a, **kw)
 
     def observed_child_close(*a, **kw):
         try:
@@ -73,20 +73,19 @@ async def _stop_after_nested_timeout(monkeypatch, tmp_path, *, release_at_quiesc
         finally:
             child_closed.set()
 
-    def observed_defer(ch, future):
+    def observed_defer(ch, future, **kw):  # keyword-only ``cleanup``
         nested.append(future)
-        return real_defer(ch, future)
+        return real_defer(ch, future, **kw)
 
     def model(_kwargs):
         entered.set()
         assert release.wait(30), "scheduling bound exceeded"
         raise InterruptedError("the timed-out child acknowledges its stop")
 
-    monkeypatch.setattr(db, "_execute_write", observed_write)
-    monkeypatch.setattr(db, "close", observed_close)
+    _observe_store(monkeypatch, tmp_path / "state.db", observed_write, observed_close)
     monkeypatch.setattr(child, "close", observed_child_close)
     monkeypatch.setattr(cr, "_defer_close_after_timeout", observed_defer)
-    monkeypatch.setattr(dt, "_get_child_timeout", lambda: 5.0)
+    monkeypatch.setattr(cr, "_get_child_timeout", lambda: 5.0)  # bound from delegate_tool_config at import
     monkeypatch.setattr(cr._ChildRun, "seed_workspace", lambda self: None)
     child._interruptible_api_call = model
 
@@ -126,7 +125,7 @@ async def _stop_after_nested_timeout(monkeypatch, tmp_path, *, release_at_quiesc
             runner._restart_drain_timeout = 0.0
             runner._session_db = db
             await runner.stop()
-            at_stop = {"connection_closed": db._conn is None, "child_closed": child_closed.is_set(),
+            at_stop = {"connection_closed": shared._conn is None, "child_closed": child_closed.is_set(),
                        "nested_done": nested[0].done() if nested else None}
         finally:
             release.set()
@@ -138,7 +137,7 @@ async def _stop_after_nested_timeout(monkeypatch, tmp_path, *, release_at_quiesc
     observation = {"before": before, "at_stop": at_stop, "closes": closes,
                    "detached_live_after": detached_writers.join(30),
                    "post_close_writes": [w for w in writes if w["after_close"]],
-                   "integrity_check": db._read_one("PRAGMA integrity_check")[0]}
+                   "integrity_check": _integrity_check(tmp_path / "state.db")}
     db.close()
     close_all()
     return observation

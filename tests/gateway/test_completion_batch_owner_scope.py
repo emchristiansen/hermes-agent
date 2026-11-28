@@ -114,7 +114,7 @@ async def test_multiplex_completion_batch_lost_ack_plus_fresh(tmp_path, monkeypa
     from agent.secret_scope import get_secret
     from tools.terminal_scope import terminal_env
     from gateway.session_authorities import active_authority
-    from hermes_state_runtime import list_session_admissions
+    from gateway.session_authority import admission_row
     from tests.waiting import async_wait_until
     _root, homes, runner, adapters = await _multiplex(tmp_path, monkeypatch)
     real = session_automation.completion_admission
@@ -154,7 +154,8 @@ async def test_multiplex_completion_batch_lost_ack_plus_fresh(tmp_path, monkeypa
         else:
             outcome = await exercise()
         fresh_admitted = await _admitted_in(runner, alpha, fresh)
-        rows = list_session_admissions(authority.db, session_id=root_sid, pending_only=False)
+        rows = [admission_row(record) for record in
+                authority.persistence.admissions.list(session_id=root_sid, pending_only=False)]
         evidence = {'ambient': ambient, 'outcome': outcome, 'observed': observed, 'fresh_admitted': fresh_admitted,
                     'payload_texts': [r['payload'].get('text') for r in rows],
                     'fresh_marked_delivered':

@@ -16,6 +16,11 @@ import hermes_yaml as yaml
 import pytest
 
 from agent import home_guidance as hg
+from persistence.conversation.messages import ConversationRequest
+from tests.fixtures.storage_holder import holder_type
+from tests.fixtures.storage_read import conversation, session_row, transcript_rows
+from tests.fixtures.storage_seed import seed_messages, seed_session
+from tests.gateway.fixtures.storage_handles import close_storage_handles, storage_handle
 
 CORE_A = "# Home core A\n\nFixture rule A: cite the original artifact.\n"
 CORE_B = "# Home core B\n\nFixture rule B: a later edition.\n"
@@ -1250,7 +1255,7 @@ def test_a_cache_parity_fork_keeps_the_decision_of_the_prompt_it_shares(home, de
 
 
 # ── A stored conversation's decision is adopted before any pre-turn build (HG-LIFECYCLE-1) ─────────────────────────────
-# Real SessionDB, real ACP SessionManager restore and slash commands, real turn preparation and child construction. The
+# A real storage interface store, real ACP SessionManager restore and slash commands, real turn preparation and child construction. The
 # pre-turn /compress has two messages, so the compressor aborts without progress and without any model call; sockets are
 # refused to prove it.
 
@@ -1305,7 +1310,7 @@ def _stored_session(home, db, session_id, decision, **kw):
     """A persisted conversation (prompt + two messages) recorded with *decision*; then the inputs change to file B."""
     settings, change = STORED[decision]
     _config(home.hermes, **settings)
-    agent = _agent(session_id=session_id, session_db=db, **kw)
+    agent = _agent(session_id=session_id, persistence=db, **kw)
     try:
         sent = _turn(agent, [])
         history = [{"role": "user", "content": "hello"}, {"role": "assistant", "content": "old reply"}]
@@ -1321,7 +1326,7 @@ def _stored_session(home, db, session_id, decision, **kw):
 
 
 def _stored_decision(db, session_id):
-    return hg.persisted_state(db.get_session(session_id)["system_prompt"])
+    return hg.persisted_state(session_row(db, session_id)["system_prompt"])
 
 
 def _acp_restore(db, session_id, **kw):
@@ -1329,7 +1334,7 @@ def _acp_restore(db, session_id, **kw):
     from acp_adapter.session import SessionManager
 
     def factory():
-        agent = _agent(platform="acp", session_id=session_id, session_db=db, **kw)
+        agent = _agent(platform="acp", session_id=session_id, persistence=db, **kw)
         agent.compression_enabled = False
         return agent
     manager = SessionManager(db=db, agent_factory=factory)
@@ -1346,8 +1351,7 @@ def test_a_cold_acp_restore_keeps_its_recorded_decision_through_a_pre_turn_compr
     """An ACP conversation restored from the database keeps its recorded decision — carried, none or unavailable — even
     when ``/compress`` runs before its first turn; the parent's prompt and its unprofiled child agree."""
     from acp_adapter.commands import SlashCommandsMixin
-    from hermes_state import SessionDB
-    db = SessionDB(tmp_path / "state.db")
+    db = storage_handle(tmp_path)
     try:
         recorded = _stored_session(home, db, "acp-stored", decision, platform="acp")
         host, state = _acp_restore(db, "acp-stored")
@@ -1370,11 +1374,10 @@ def test_a_runtime_mismatch_rebuild_after_a_pre_turn_compress_keeps_the_recorded
     """The same restore with another model: the first turn rebuilds instead of reusing the stored bytes, and the rebuild
     and the child still carry the recorded decision."""
     from acp_adapter.commands import SlashCommandsMixin
-    from hermes_state import SessionDB
-    db = SessionDB(tmp_path / "state.db")
+    db = storage_handle(tmp_path)
     try:
         recorded = _stored_session(home, db, "acp-stored", decision, platform="acp")
-        stored = db.get_session("acp-stored")["system_prompt"]
+        stored = session_row(db, "acp-stored")["system_prompt"]
         host, state = _acp_restore(db, "acp-stored", model="anthropic/claude-opus-4.6")
         try:
             SlashCommandsMixin._cmd_compress(host, "", state)
@@ -1391,8 +1394,7 @@ def test_acp_reset_after_a_cold_restore_decides_afresh_and_keeps_freezing(home, 
     """Adoption belongs to the restored conversation only: ``/reset`` then a pre-turn ``/compress`` (nothing to compress)
     and a turn decide from the current file B, never the session row's A; the new edition then stays frozen."""
     from acp_adapter.commands import SlashCommandsMixin
-    from hermes_state import SessionDB
-    db = SessionDB(tmp_path / "state.db")
+    db = storage_handle(tmp_path)
     try:
         recorded = _stored_session(home, db, "acp-stored", "carried", platform="acp")
         host, state = _acp_restore(db, "acp-stored")
@@ -1422,22 +1424,21 @@ def test_a_cli_switch_adopts_the_target_decision_before_a_pre_turn_compress(home
     the manual-compression core before the first turn. The target's decision holds before, during and after."""
     from agent.conversation_compression_manual import compress_now, parse_compress_args
     from hermes_cli.cli_session_switch import _sync_agent_to_session
-    from hermes_state import SessionDB
-    db = SessionDB(tmp_path / "state.db")
+    db = storage_handle(tmp_path)
     try:
         recorded = _stored_session(home, db, "stored", decision)
         target = "stored"
         if command == "branch":
             target = "stored-branch"
-            db.create_session(session_id=target, source="cli", parent_session_id="stored",
-                              system_prompt=db.get_session("stored")["system_prompt"])
-        agent = _agent(session_id="live", session_db=db)
+            seed_session(db, target, "cli", parent_session_id="stored",
+                         system_prompt=session_row(db, "stored")["system_prompt"])
+        agent = _agent(session_id="live", persistence=db)
         try:
             _turn(agent, [])
             history = [{"role": "user", "content": "hello"}, {"role": "assistant", "content": "old reply"}]
             if command == "branch":
-                agent._session_db.append_message(target, "user", "hello")
-                agent._session_db.append_message(target, "assistant", "old reply")
+                seed_messages(db, target, {"role": "user", "content": "hello"},
+                              {"role": "assistant", "content": "old reply"})
             cli = SimpleNamespace(agent=agent, conversation_history=history)
             _sync_agent_to_session(cli, target, parent_session_id="live", reason=command)
             assert hg.frozen(agent) == _stored_decision(db, target)
@@ -1458,8 +1459,7 @@ def test_adopting_the_stored_prompt_replaces_a_decision_made_before_it(home, tmp
     whose record replaces B for the parent, the recorded state and the child — never A sent with B delegated."""
     from acp_adapter.commands import SlashCommandsMixin
     from acp_adapter.session import SessionManager
-    from hermes_state import SessionDB
-    db = SessionDB(tmp_path / "state.db")
+    db = storage_handle(tmp_path)
     try:
         recorded = _stored_session(home, db, "acp-stored", decision, platform="acp")
         agent = _agent(platform="acp", session_id="acp-stored")
@@ -1468,7 +1468,7 @@ def test_adopting_the_stored_prompt_replaces_a_decision_made_before_it(home, tmp
         state = manager.get_session("acp-stored")
         state.cwd = ""
         try:
-            agent._session_db = db
+            agent._session_db = agent.persistence = db
             SlashCommandsMixin._cmd_compress(SimpleNamespace(session_manager=manager), "", state)
             assert decision == "none" or "Fixture rule B" in repr(hg.frozen(agent))  # decided before adoption
             sent = _turn(agent, state.history)
@@ -1493,23 +1493,22 @@ def test_acp_reset_stays_a_new_conversation_across_a_reconnect(home, tmp_path, n
     so the new conversation decides from the current file B, for the parent and its unprofiled child; it then stays
     frozen."""
     from acp_adapter.commands import SlashCommandsMixin
-    from hermes_state import SessionDB
-    db = SessionDB(tmp_path / "state.db")
+    db = storage_handle(tmp_path)
     try:
         _stored_session(home, db, "acp-stored", decision, platform="acp")
-        stored = db.get_session("acp-stored")["system_prompt"]
+        stored = session_row(db, "acp-stored")["system_prompt"]
         host, state = _acp_restore(db, "acp-stored")
         agent = state.agent
         try:
             assert SlashCommandsMixin._cmd_reset(host, "", state) == "Conversation history cleared."
-            assert state.history == [] and db.get_messages_as_conversation("acp-stored") == []
-            assert stored and db.get_session("acp-stored")["system_prompt"] is None  # the ended prompt is dropped
+            assert state.history == [] and conversation(db, "acp-stored") == []
+            assert stored and session_row(db, "acp-stored")["system_prompt"] is None  # the ended prompt is dropped
             if reconnect:
                 agent.close()
                 from acp_adapter.session import SessionManager
 
                 def factory():
-                    created = _agent(platform="acp", session_id="acp-stored", session_db=db)
+                    created = _agent(platform="acp", session_id="acp-stored", persistence=db)
                     created.compression_enabled = False
                     return created
                 host = SimpleNamespace(session_manager=SessionManager(db=db, agent_factory=factory))
@@ -1540,10 +1539,9 @@ def test_a_review_fork_shares_its_parent_decision_only_on_the_same_model(home, t
     builds a fresh model-specific prompt, so it reads the current file (B). Only credential/runtime resolution is
     substituted."""
     from agent.background_review import build_cache_parity_fork
-    from hermes_state import SessionDB
-    db = SessionDB(tmp_path / "state.db")
+    db = storage_handle(tmp_path)
     _config(home.hermes, agent__home_guidance_file=SOURCE)
-    parent = _agent(session_id="parent", session_db=db)
+    parent = _agent(session_id="parent", persistence=db)
     try:
         parent_decision = _guidance(_turn(parent, []))
         home.core.write_text(CORE_B, encoding="utf-8")
@@ -1573,11 +1571,14 @@ def test_a_review_fork_shares_its_parent_decision_only_on_the_same_model(home, t
 
 
 def _undo_all(surface, agent, db, history, monkeypatch):
-    """The real CLI ``undo_last`` or TUI rewind-to-zero over the whole two-message history."""
+    """The real CLI ``undo_last`` or TUI rewind-to-zero over the whole two-message history. The classic CLI's store is
+    its ``GatewaySessionStore`` on a connection to the profile's gateway owner (the agent writes the owner's store
+    *db*, as the gateway's own agent does); the TUI's is the storage interface handle *db*."""
     if surface == "cli undo":
         from hermes_cli.cli_session_mixin import CLISessionMixin
         cli = CLISessionMixin.__new__(CLISessionMixin)
-        cli.agent, cli._session_db, cli.session_id, cli.conversation_history = agent, db, agent.session_id, history
+        cli.agent, cli._session_db, cli.session_id, cli.conversation_history = (
+            agent, agent._cli_store, agent.session_id, history)
         assert cli.undo_last(1, prefill=False) == 1 and cli.conversation_history == []
     else:
         from tui_gateway import server
@@ -1587,6 +1588,13 @@ def _undo_all(surface, agent, db, history, monkeypatch):
         assert installed == [] and count == 2
 
 
+# The CLI case's gateway owner opens the profile's own store, ``HERMES_HOME/state.db``; this fixture's HERMES_HOME is
+# ``$HOME/.hermes`` under a temporary ``HOME``, which the live-system guard reads as the real root. The guard fixture
+# applies the mark only to a store module already loaded, so the module loads it first.
+holder_type()
+
+
+@pytest.mark.live_system_guard_bypass
 @pytest.mark.parametrize("reconnect", [False, True])
 @pytest.mark.parametrize("surface", ["cli undo", "tui rewind"])
 @pytest.mark.parametrize("decision", sorted(STORED))
@@ -1595,28 +1603,41 @@ def test_undoing_every_turn_keeps_the_conversation_and_its_decision(home, tmp_pa
     """After undoing every turn — and after a reconnect that builds a new agent for the same session, as the TUI factory
     does — the next turn and its unprofiled child carry the conversation's recorded decision (carried, none or
     unavailable), not the current file B; the decision then stays frozen across a rebuild."""
-    from hermes_state import SessionDB
+    from tests.fixtures.gateway_owner import GatewayOwner
     settings, change = STORED[decision]
     _config(home.hermes, **settings)
-    db = SessionDB(tmp_path / "state.db")
-    agent = _agent(session_id="undo-session", session_db=db)
+    owner = None
+    if surface == "cli undo":  # the classic CLI: its store is a client of the profile's gateway owner
+        owner = GatewayOwner(home.hermes, monkeypatch)
+        db, client = owner.persistence, owner.client()
+        session_id = client.create()  # the CLI's ``session.create``; the owner writes the row
+
+        def make():
+            built = _agent(session_id=session_id, persistence=db)
+            built._cli_store = client
+            return built
+    else:
+        db = storage_handle(tmp_path)
+        make = lambda: _agent(session_id="undo-session", persistence=db)  # noqa: E731
+    agent = make()
     agent.compression_enabled = False
     try:
         recorded = _guidance(_turn(agent, []))
         assert (recorded == []) == (decision == "none")
-        db.append_message(agent.session_id, "assistant", "old reply")  # the turn already stored the user message
-        history = db.get_messages_as_conversation(agent.session_id, repair_alternation=True)
+        # the turn already stored the user message
+        seed_messages(db, agent.session_id, {"role": "assistant", "content": "old reply"})
+        history = conversation(db, agent.session_id, ConversationRequest(repair_alternation=True))
         assert [m["role"] for m in history] == ["user", "assistant"]
         change(home)
         _undo_all(surface, agent, db, history, monkeypatch)
-        row = db.get_session(agent.session_id)
-        assert db.get_resume_message_count(agent.session_id, tip_only=True) == 0
+        row = session_row(db, agent.session_id)
+        assert transcript_rows(db, agent.session_id) == []  # no active row left at the tip
         assert row["system_prompt"] and row["ended_at"] is None
         if reconnect:
             agent.close()
-            agent = _agent(session_id="undo-session", session_db=db)
+            agent = make()
             agent.compression_enabled = False
-        model_history, _display = db.get_resume_conversations(agent.session_id)
+        model_history = [m.as_openai_message() for m in db.messages.read_resume_conversations(agent.session_id).model]
         assert model_history == []
         sent = _guidance(_turn(agent, model_history))
         assert sent == recorded and _child_guidance(agent) == _child_expectation(home, decision, recorded)
@@ -1625,7 +1646,8 @@ def test_undoing_every_turn_keeps_the_conversation_and_its_decision(home, tmp_pa
         assert _guidance(_prompt(agent)) == recorded and _child_guidance(agent) == _child_expectation(home, decision, recorded)
     finally:
         agent.close()
-        db.close()
+        if owner is not None:
+            owner.close()
 
 
 def test_acp_reset_reports_a_failed_clear_of_the_ended_prompt(home, tmp_path, no_network, monkeypatch, caplog):
@@ -1634,21 +1656,20 @@ def test_acp_reset_reports_a_failed_clear_of_the_ended_prompt(home, tmp_path, no
     session was durably reset."""
     import logging
     from acp_adapter.commands import SlashCommandsMixin
-    from hermes_state import SessionDB
-    db = SessionDB(tmp_path / "state.db")
+    db = storage_handle(tmp_path)
     try:
         _stored_session(home, db, "acp-stored", "carried", platform="acp")
-        stored = db.get_session("acp-stored")["system_prompt"]
+        stored = session_row(db, "acp-stored")["system_prompt"]
         host, state = _acp_restore(db, "acp-stored")
         try:
-            def refuse(session_id):
+            def refuse(self, session_id):
                 raise RuntimeError("database is locked")
-            monkeypatch.setattr(db, "end_conversation_in_place", refuse)
+            monkeypatch.setattr(type(db.messages), "end_conversation_in_place", refuse)
             with caplog.at_level(logging.WARNING, logger="acp_adapter.server"):
                 result = SlashCommandsMixin._cmd_reset(host, "", state)
             assert result == "Conversation history was not cleared: agent session state reset failed; see logs."
             assert "ACP session state reset failed for acp-stored" in caplog.text and "database is locked" in caplog.text
-            assert db.get_session("acp-stored")["system_prompt"] == stored
+            assert session_row(db, "acp-stored")["system_prompt"] == stored
         finally:
             state.agent.close()
     finally:

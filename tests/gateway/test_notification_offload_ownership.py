@@ -1,7 +1,7 @@
 """Off-loop notification state.db work stays owned until its thread finishes (W2 vs the shutdown close).
 
 The stop cancels completion-batch flushes and the notification watchers. Cancelling a coroutine that
-awaits ``asyncio.to_thread`` does not stop its default-executor thread, and nothing the SessionDB close
+awaits ``asyncio.to_thread`` does not stop its default-executor thread, and nothing the store close
 gate counts saw that thread. The close then ran under a live completion-admission read, and the read
 reopened the closed writer and recreated the WAL the close had just ended (#94736, int-r2 to_thread probe).
 ``owned_offload`` keeps the executor future registered as a deferred worker (the owner the close gate
@@ -20,10 +20,17 @@ from pathlib import Path
 
 import pytest
 
-import hermes_state_runtime
-from gateway.run import GatewayRunner
 from gateway.run_shutdown import GatewayShutdownMixin
+
+# The close gate itself (``GatewayRunner._stop_quiesce_and_close_session_dbs``). ``gateway.run`` is imported only
+# inside a test: at collection its class constants (``_VOICE_MODE_PATH``) would bind the session's real home.
+GatewayRunner = GatewayShutdownMixin
+from persistence.sqlite.authority import _admission_store
+from tests.fixtures.storage_holder import raw_holder
 from tests.gateway.test_loop_offload_io import _identity, _native, _owner, _seed
+
+# The admission reader's store read: ``admissions.list`` runs this backend function on the store's holder.
+_ADMISSION_READ = (_admission_store, "list_session_admissions")
 
 
 async def _until(pred, timeout=30.0):
@@ -43,11 +50,12 @@ def _stop_ctx(runner):
 
 
 class _Park:
-    """Parks a real state.db reader (default: ``list_session_admissions_containing``, the admission
-    reader's DB read) before it starts or inside its real ``_read_ctx``; records the closes and any
-    reopen of the closed writer."""
+    """Parks a real state.db reader (default: the admission ledger read ``admissions.list`` runs) before it starts
+    or inside its real ``_read_ctx``; records the closes and any reopen of the closed writer. *store* is the
+    authority's storage interface handle; the hooks sit on its backend holder, the object the close closes."""
 
-    def __init__(self, monkeypatch, db, *, inside, target=(hermes_state_runtime, "list_session_admissions_containing")):
+    def __init__(self, monkeypatch, store, *, inside, target=_ADMISSION_READ):
+        db = raw_holder(store)
         self.db, self.inside = db, inside
         self.parked, self.release, self.done = threading.Event(), threading.Event(), threading.Event()
         self.events, self.closes = [], []
@@ -111,8 +119,8 @@ async def _batch(runner, authority, key, root):
 @pytest.mark.parametrize("inside", [False, True], ids=["before-read", "inside-read"])
 async def test_cancelled_flush_reader_keeps_session_db_open_until_it_finishes(tmp_path, monkeypatch, inside):
     runner, authority, key, root = await _owner(tmp_path, monkeypatch)
-    db = authority.db
-    park = _Park(monkeypatch, db, inside=inside)
+    park = _Park(monkeypatch, authority.persistence, inside=inside)
+    db = park.db
     waiter = await _batch(runner, authority, key, root)
     try:
         assert await _until(park.parked.is_set)
@@ -143,8 +151,8 @@ async def test_full_stop_never_closes_under_a_cancelled_flush_reader(tmp_path, m
     import gateway.run as gw
     caplog.set_level(logging.INFO)
     runner, authority, key, root = await _owner(tmp_path, monkeypatch)
-    db = authority.db
-    park = _Park(monkeypatch, db, inside=inside)
+    park = _Park(monkeypatch, authority.persistence, inside=inside)
+    db = park.db
     waiter = await _batch(runner, authority, key, root)
     monkeypatch.setattr(gw, "_hermes_home", tmp_path)
     runner.adapters = {}
@@ -169,8 +177,8 @@ async def test_full_stop_never_closes_under_a_cancelled_flush_reader(tmp_path, m
 @pytest.mark.asyncio
 async def test_finished_reader_does_not_hold_the_close(tmp_path, monkeypatch):
     runner, authority, key, root = await _owner(tmp_path, monkeypatch)
-    db = authority.db
-    park = _Park(monkeypatch, db, inside=False)
+    park = _Park(monkeypatch, authority.persistence, inside=False)
+    db = park.db
     park.release.set()  # the read runs straight through
     waiter = await _batch(runner, authority, key, root)
     assert await asyncio.wait_for(waiter, 30) is True
@@ -212,8 +220,8 @@ SITES = {"_deliver_async_delegation_group_scoped": _site_group,
 @pytest.mark.parametrize("site", sorted(SITES))
 async def test_completion_admission_site_stays_owned_when_its_caller_is_cancelled(tmp_path, monkeypatch, site):
     runner, authority, key, root = await _owner(tmp_path, monkeypatch)
-    db = authority.db
-    park = _Park(monkeypatch, db, inside=False)
+    park = _Park(monkeypatch, authority.persistence, inside=False)
+    db = park.db
     task = asyncio.ensure_future(SITES[site](runner, key, root))
     try:
         assert await _until(park.parked.is_set), "the admission read never ran"
@@ -272,7 +280,7 @@ async def test_process_watcher_admission_recheck_keeps_session_db_open_when_canc
     monkeypatch.setattr(pr_module, "process_registry", _FakeRegistry([exited] * 20, consumed=False))
     monkeypatch.setattr(rn, "_MAX_COMPLETION_INJECTION_ATTEMPTS", 1)
     runner._enqueue_process_completion_notification = AsyncMock(return_value=False)  # refused: recheck
-    park = _Park(monkeypatch, authority.db, inside=inside)
+    park = _Park(monkeypatch, authority.persistence, inside=inside)
     watcher = {"session_id": "proc_watch_own", "check_interval": 0, "notify_on_complete": True,
                "session_key": key, "platform": "discord", "chat_id": "42"}
     task = asyncio.ensure_future(runner._run_process_watcher(watcher))
@@ -291,8 +299,8 @@ async def test_heartbeat_ledger_reads_keep_session_db_open_when_cancelled(tmp_pa
     admission ledger (the process-notice path the stopped watchers run)."""
     from gateway import session_automation
     runner, authority, key, _root = await _owner(tmp_path, monkeypatch)
-    target = ("_process_completed" if site == "prepare_heartbeat" else "list_session_admissions")
-    park = _Park(monkeypatch, authority.db, inside=True, target=(session_automation, target))
+    target = ((session_automation, "_process_completed") if site == "prepare_heartbeat" else _ADMISSION_READ)
+    park = _Park(monkeypatch, authority.persistence, inside=True, target=target)
     event = {"type": "heartbeat" if site == "prepare_heartbeat" else "completion", "session_id": "proc_tick_own",
              "started_at": 1.0, "session_key": key, "event_id": "tick-own", "output": "still running"}
     task = asyncio.ensure_future(getattr(session_automation, site)(runner, event))
@@ -306,14 +314,15 @@ async def test_heartbeat_ledger_reads_keep_session_db_open_when_cancelled(tmp_pa
 
 @pytest.mark.asyncio
 async def test_delegation_delivery_write_keeps_session_db_open_when_cancelled(tmp_path, monkeypatch):
-    """wake.persist_delegation_delivery: the delivery-row write into the gateway's own SessionDB (the store
+    """wake.persist_delegation_delivery: the delivery-row write into the gateway's own state.db (the store
     an api_server adapter selects through its runner) runs after a skipped close, never after a real one."""
     from types import SimpleNamespace
     from gateway import wake
     runner, authority, key, root = await _owner(tmp_path, monkeypatch)
-    db = authority.db
-    park = _Park(monkeypatch, db, inside=False, target=(db, "append_delegation_delivery"))
-    adapter = SimpleNamespace(gateway_runner=runner, _ensure_session_db=lambda: db)
+    from persistence.sqlite.conversation.messages import SQLiteMessageRepository
+    store = authority.persistence
+    park = _Park(monkeypatch, store, inside=False, target=(SQLiteMessageRepository, "append_delegation_delivery"))
+    adapter = SimpleNamespace(gateway_runner=runner, _ensure_store=lambda: store, _store_beside=lambda db: db)
     evt = {"type": "async_delegation", "delegation_id": "deleg-own", "session_key": key}
     task = asyncio.ensure_future(wake.persist_delegation_delivery(adapter, text="[delegation done]",
                                                                   session_id=root, evt=evt))
@@ -340,7 +349,7 @@ async def test_in_flight_owned_read_is_reported_as_active_work_only_while_it_run
     monkeypatch.setattr(gw, "_write_runtime_status_quiet", lambda **kw: statuses.append(kw.get("active_agents")))
     runner._running, runner._draining, runner._idle_exit_last_activity = True, False, 0.0
     baseline = runner._active_work_count()
-    park = _Park(monkeypatch, authority.db, inside=True)
+    park = _Park(monkeypatch, authority.persistence, inside=True)
     task = asyncio.ensure_future(_site_completion(runner, key, root))
     try:
         assert await _until(park.parked.is_set)
@@ -465,7 +474,7 @@ EXPECTED_SITES = {  # module -> enclosing function -> owner expression per owned
     },
     "gateway/session_automation.py": {  # authority admission-ledger reads/writes
         "prepare_heartbeat": ["runner", "runner", "runner"], "withdraw_process_ticks": ["runner"],
-        "move_route_wakes": ["runner"], "_fold_queued_kanban_wakes": ["authority.runner"],
+        "move_route_wakes": ["runner"], "_fold_queued_kanban_wake": ["authority.runner"],
         "_admit_folded_completion": ["authority.runner"],  # the completion fold's tail read
     },
     "gateway/wake.py": {  # API adapter SessionDB open, continuation resolve, delivery-row write

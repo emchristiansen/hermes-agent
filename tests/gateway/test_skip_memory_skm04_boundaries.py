@@ -57,8 +57,8 @@ def _view(name, **kw):
 @pytest.mark.parametrize('skip, loads', [(True, []), (False, ['hindsight', 'hindsight'])], ids=['skip-memory', 'ordinary'])
 def test_the_typed_launch_preload_loads_the_provider_only_for_an_ordinary_session(provider, skip, loads):
     from gateway.session_policy import render_launch_skills
-    from hermes_state_runtime import RuntimeStoreError
-    with pytest.raises(RuntimeStoreError, match='unknown_skill'):  # the missing skill is still refused
+    from persistence.core.errors import AuthorityRefusal
+    with pytest.raises(AuthorityRefusal, match='unknown_skill'):  # the missing skill is still refused
         render_launch_skills({'skip_memory': skip, 'skills': [SKILL]}, 'launch-1')
     assert provider.loads == loads and provider.st.memory_provider_loads_suppressed.get() is False
     # The launched session's later model-facing read is bound by the same opt-out.
@@ -90,14 +90,14 @@ def test_an_ordinary_session_still_loads_the_provider_even_after_a_suppressed_on
     sharing a live parent's id) declares nothing (SKM-05); only a launch declares an id ordinary again."""
     from agent.system_prompt import _auto_load_parts
     from gateway.session_policy import render_launch_skills
-    from hermes_state_runtime import RuntimeStoreError
+    from persistence.core.errors import AuthorityRefusal
     _auto_load_parts(_agent('sess-x', True, tmp_path))
     _view(SKILL, task_id='other-session')
     assert provider.loads == ['hindsight']  # default behaviour for a session that did not opt out
     _auto_load_parts(_agent('sess-x', False, tmp_path))  # an unmarked producer for the same id
     _view(SKILL, task_id='sess-x')
     assert provider.loads == ['hindsight']
-    with pytest.raises(RuntimeStoreError, match='unknown_skill'):
+    with pytest.raises(AuthorityRefusal, match='unknown_skill'):
         render_launch_skills({'skip_memory': False, 'skills': [SKILL]}, 'sess-x')  # a new ordinary launch
     assert provider.loads == ['hindsight'] * 3  # the ordinary launch preload looks the provider up
     _view(SKILL, task_id='sess-x')

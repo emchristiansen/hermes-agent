@@ -309,7 +309,7 @@ async def _send(authority, worker, verb, text):
 @pytest.mark.asyncio
 async def test_owner_keeps_each_correction_before_any_ack_and_never_strands_a_waiter():
     from gateway.session_managed_worker import ManagedWorker
-    from hermes_state_runtime import RuntimeStoreError
+    from persistence.core.errors import AuthorityRefusal
     worker = ManagedWorker(SimpleNamespace(pid=0))
     authority = _authority(worker)
     # Before the child is ready it can only latch the text: answered at once, after the durable keep.
@@ -334,7 +334,7 @@ async def test_owner_keeps_each_correction_before_any_ack_and_never_strands_a_wa
     assert await third == {'status': 'queued', 'admission_id': worker.kept[written[2]['id']].admission_id,
                            'text': 'A', 'execution_generation': 7, 'authority_epoch': 1}
     worker.abandon_corrections(unread=False)  # the child was lost with A unanswered
-    with pytest.raises(RuntimeStoreError, match='correction_outcome_unknown'):
+    with pytest.raises(AuthorityRefusal, match='correction_outcome_unknown'):
         await first  # unknown here, yet A's kept row delivers it anyway
     assert not worker.corrections
 
@@ -344,11 +344,11 @@ async def test_a_correction_that_cannot_be_kept_is_an_error_and_holds_no_later_o
     """A failed durable keep is never acknowledged (nothing reaches the child). The next correction
     proceeds on its own, and the resend of the failed one is kept and delivered."""
     from gateway.session_managed_worker import ManagedWorker
-    from hermes_state_runtime import RuntimeStoreError
+    from persistence.core.errors import AuthorityRefusal
     worker = ManagedWorker(SimpleNamespace(pid=0))
     worker.ready = True
     authority = _authority(worker, fail_first=1)
-    with pytest.raises(RuntimeStoreError, match='correction_not_kept'):
+    with pytest.raises(AuthorityRefusal, match='correction_not_kept'):
         await (await _send(authority, worker, 'steer', 'A'))
     assert worker.commands.empty() and not worker.corrections and authority.kept == []
     later, resent = await _send(authority, worker, 'steer', 'B'), await _send(authority, worker, 'steer', 'A')
@@ -395,12 +395,12 @@ async def test_unanswered_correction_is_unknown_within_the_bound_and_the_next_on
     the next one at most ``CORRECTION_ACK_SECONDS``, then is reported unknown (resend it; its kept
     copy is delivered anyway)."""
     from gateway import session_managed_worker as managed
-    from hermes_state_runtime import RuntimeStoreError
+    from persistence.core.errors import AuthorityRefusal
     monkeypatch.setattr(managed, 'CORRECTION_ACK_SECONDS', .2)
     worker = managed.ManagedWorker(SimpleNamespace(pid=0))
     worker.ready = True
     authority = _authority(worker)
-    with pytest.raises(RuntimeStoreError, match='correction_outcome_unknown'):
+    with pytest.raises(AuthorityRefusal, match='correction_outcome_unknown'):
         await (await _send(authority, worker, 'redirect', 'A'))
     later = await _send(authority, worker, 'redirect', 'B')
     await async_wait_until(lambda: worker.commands.qsize() == 2, what='B sent')

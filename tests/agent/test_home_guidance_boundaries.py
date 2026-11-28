@@ -21,7 +21,13 @@ import hermes_yaml as yaml
 import pytest
 
 from agent import home_guidance as hg
+from persistence.conversation.messages import (
+    ConversationRequest, NewMessage, ReplaceMode, TranscriptRead, TranscriptView)
 from tests.agent.test_home_guidance import CORE_B, SOURCE, _agent, _expected_block, _prompt, _restore
+from tests.fixtures.storage_holder import raw_holder
+from tests.fixtures.storage_read import conversation, session_row, transcript_rows
+from tests.fixtures.storage_seed import seed_messages, seed_session, seed_usage
+from tests.gateway.fixtures.storage_handles import close_storage_handles, storage_handle
 
 pytest_plugins = ["tests.agent.test_home_guidance"]  # its ``home`` fixture
 
@@ -377,8 +383,51 @@ def test_a_bound_bypass_worker_renders_its_captured_setting_not_a_later_pin(home
 
 
 def _real_db(tmp_path):
-    from hermes_state import SessionDB
-    return SessionDB(tmp_path / "state.db")
+    """A real store on *tmp_path* (the storage interface handle), closed after the test."""
+    return storage_handle(tmp_path)
+
+
+def _conv(db, session_id, *, include_compacted=False, **read):
+    """The session's replay messages (OpenAI-format dicts); ``include_compacted`` reads the deduped display history,
+    ``read`` the other ``ConversationRequest`` fields."""
+    view = TranscriptView.DISPLAY if include_compacted else TranscriptView.ACTIVE
+    return conversation(db, session_id, ConversationRequest(view=view, **read))
+
+
+def _rows(db, session_id, *, include_inactive=False):
+    """The session's stored rows as dicts: the live ones, or every row (``include_inactive``)."""
+    return transcript_rows(db, session_id, TranscriptRead(view=TranscriptView.ALL if include_inactive
+                                                          else TranscriptView.ACTIVE))
+
+
+def _create(db, session_id, source, **fields):
+    """A session row (``seed_session``: ``NewSession`` fields, ``origin_json`` text)."""
+    return seed_session(db, session_id, source, **fields)
+
+
+def _append(db, session_id, role, content, **fields):
+    """One stored message row through ``messages.append``."""
+    return seed_messages(db, session_id, {"role": role, "content": content, **fields})[0]
+
+
+def _compact(db, session_id, messages, tail_count=0):
+    """In-place compaction of the live transcript into *messages* (``messages.compact``, as the agent commits it)."""
+    from agent.conversation_compression_archive import commit_compaction
+    commit_compaction(None, db, session_id, messages, tail_count=tail_count)
+
+
+def _replace(db, session_id, messages):
+    """A destructive rewrite of the whole transcript (``messages.replace_transcript``): every row re-inserted."""
+    db.messages.replace_transcript(session_id, [NewMessage.from_live(m) for m in messages], ReplaceMode.DESTRUCTIVE)
+
+
+def _set_prompt(db, session_id, prompt):
+    db.sessions.update_system_prompt(session_id, prompt)
+
+
+def _model_call(db, session_id):
+    """One accounted model call (the real per-call usage write)."""
+    seed_usage(db, session_id, input_tokens=12, output_tokens=3, api_call_count=1, source="claude-code")
 
 
 def _unavailable_only(prompt):
@@ -392,7 +441,7 @@ def _unavailable_only(prompt):
 @pytest.mark.parametrize("decision", ["carried", "none", "unavailable"])
 def test_a_continuing_acp_conversation_without_its_stored_prompt_takes_up_nothing(home, tmp_path, no_network, decision,
                                                                                 missing, compress_first):
-    """Real SessionDB -> ACP cold restore -> optional pre-turn ``/compress`` -> normal turn: two persisted messages
+    """A real store -> ACP cold restore -> optional pre-turn ``/compress`` -> normal turn: two persisted messages
     and a NULL or empty stored prompt (the database API's own write), then the inputs change to file B. The turn
     carries an explicit notice, not B, records it, keeps it across a rebuild, and its unprofiled child inherits it."""
     from acp_adapter.commands import SlashCommandsMixin
@@ -400,8 +449,8 @@ def test_a_continuing_acp_conversation_without_its_stored_prompt_takes_up_nothin
     db = _real_db(tmp_path)
     try:
         _stored_session(home, db, "acp-missing", decision, platform="acp")
-        db.update_system_prompt("acp-missing", missing)
-        assert db.get_session("acp-missing")["system_prompt"] == missing
+        _set_prompt(db, "acp-missing", missing)
+        assert session_row(db, "acp-missing")["system_prompt"] == missing
         host, state = _acp_restore(db, "acp-missing")
         agent = state.agent
         try:
@@ -426,16 +475,16 @@ def _decided_then_prompt_lost(home, db, session_id):
     """A conversation a real first build decided for (prompt and tools[] pin stored, a reply persisted), then its
     stored prompt is cleared as ``hermes sessions repair`` clears it; returns the transcript."""
     from tests.agent.test_home_guidance import _turn
-    agent = _agent(session_id=session_id, session_db=db)
+    agent = _agent(session_id=session_id, persistence=db)
     try:
         _turn(agent, [])
         agent._persist_session([{"role": "user", "content": "hello"},
                                 {"role": "assistant", "content": "old reply"}], [])
     finally:
         agent.close()
-    assert db.get_session(session_id)["system_prompt"]
-    db.update_system_prompt(session_id, None)
-    return db.get_messages_as_conversation(session_id)
+    assert session_row(db, session_id)["system_prompt"]
+    _set_prompt(db, session_id, None)
+    return _conv(db, session_id)
 
 
 def test_a_turn_time_read_of_a_decided_row_without_its_prompt_is_unavailable(home, tmp_path, no_network):
@@ -450,18 +499,18 @@ def test_a_turn_time_read_of_a_decided_row_without_its_prompt_is_unavailable(hom
         home.core.write_text(CORE_B, encoding="utf-8")
         fresh = _agent(session_id="turn-null")  # built without the database: nothing adopted yet
         try:
-            fresh._session_db = db
+            fresh._session_db = fresh.persistence = db
             _restore_or_build_system_prompt(fresh, None, history)
             assert isinstance(hg.frozen(fresh), hg.Unavailable) and "Fixture rule" not in fresh._cached_system_prompt
-            assert hg.persisted_state(db.get_session("turn-null")["system_prompt"]) == hg.frozen(fresh)  # now recorded
+            assert hg.persisted_state(session_row(db, "turn-null")["system_prompt"]) == hg.frozen(fresh)  # now recorded
         finally:
             fresh.close()
-        db.update_system_prompt("turn-null", None)  # missing again for the next agent
+        _set_prompt(db, "turn-null", None)  # missing again for the next agent
         own = _agent(session_id="turn-null")
         try:
             decided = hg.frozen(own) if _prompt(own) else None
             assert isinstance(decided, hg.Carried) and "Fixture rule B" in decided.block
-            own._session_db = db
+            own._session_db = own.persistence = db
             own._invalidate_system_prompt()  # a compaction rebuild while the stored prompt is missing
             _restore_or_build_system_prompt(own, None, history)
             assert hg.frozen(own) == decided and own._cached_system_prompt.count(decided.block) == 1
@@ -495,13 +544,13 @@ def test_a_row_no_build_decided_for_is_a_new_conversation(home, tmp_path, no_net
     db = _real_db(tmp_path)
     try:
         messages, origin = SEEDED[seeded]
-        db.create_session(session_id="seeded", source="cli", **({"origin_json": json.dumps(origin)} if origin else {}))
+        _create(db, session_id="seeded", source="cli", **({"origin_json": json.dumps(origin)} if origin else {}))
         for role, content in messages:
-            db.append_message("seeded", role, content)
-        agent = _agent(session_id="seeded", session_db=db)
+            _append(db, "seeded", role, content)
+        agent = _agent(session_id="seeded", persistence=db)
         try:
             assert hg.frozen(agent) is None and "_home_guidance_persisted" not in agent.__dict__
-            history = db.get_messages_as_conversation("seeded")
+            history = _conv(db, "seeded")
             sent = _turn(agent, history[:-1] if seeded == "first message stored before its agent" else history)
             assert sent.count(_expected_block(home.core)) == 1 and isinstance(hg.frozen(agent), hg.Carried)
         finally:
@@ -527,14 +576,14 @@ def test_an_acp_fork_keeps_its_parents_decision(home, tmp_path, no_network, monk
         monkeypatch.setattr(acp_session.uuid, "uuid4", lambda: uuid.UUID(fork_id))
 
         def factory():  # the production factory builds the agent for the session id it is given
-            agent = _agent(platform="acp", session_id=fork_id, session_db=db)
+            agent = _agent(platform="acp", session_id=fork_id, persistence=db)
             agent.compression_enabled = False
             return agent
         manager = SessionManager(db=db, agent_factory=factory)
         manager._sessions[parent.session_id] = parent
         fork = manager.fork_session(parent.session_id)
         try:
-            assert fork is not None and fork.session_id == fork_id and db.get_session(fork_id)["system_prompt"]
+            assert fork is not None and fork.session_id == fork_id and session_row(db, fork_id)["system_prompt"]
             restored = SessionManager(db=db, agent_factory=factory).get_session(fork.session_id)  # a cold restore
             try:
                 assert restored is not None and len(restored.history) == len(fork.history)
@@ -598,18 +647,18 @@ def test_where_nothing_is_configured_a_conversation_without_its_stored_prompt_ca
     soul.write_text("Role.\n", encoding="utf-8")
     db = _real_db(tmp_path)
     try:
-        agent = _agent(session_id="unconfigured", session_db=db)
+        agent = _agent(session_id="unconfigured", persistence=db)
         try:
             _turn(agent, [])
             agent._persist_session([{"role": "user", "content": "hello"},
                                     {"role": "assistant", "content": "old reply"}], [])
         finally:
             agent.close()
-        db.update_system_prompt("unconfigured", None)
+        _set_prompt(db, "unconfigured", None)
         soul.write_text(f"Role.\n\n{SOUL_B}\n", encoding="utf-8")
-        resumed = _agent(session_id="unconfigured", session_db=db)
+        resumed = _agent(session_id="unconfigured", persistence=db)
         try:
-            history = db.get_messages_as_conversation("unconfigured")
+            history = _conv(db, "unconfigured")
             assert history and hg.frozen(resumed) is None
             sent = _turn(resumed, history)
             assert "workstation_guidance" not in sent and "Role." in sent
@@ -630,9 +679,9 @@ def test_a_new_session_and_one_without_messages_decide_from_the_current_inputs(h
     _write_config(home, home_guidance_file=SOURCE)
     db = _real_db(tmp_path)
     try:
-        db.create_session(session_id="empty-row", source="cli")
+        _create(db, session_id="empty-row", source="cli")
         for session_id in ("genuinely-new", "empty-row"):
-            agent = _agent(session_id=session_id, session_db=db)
+            agent = _agent(session_id=session_id, persistence=db)
             try:
                 sent = _turn(agent, [])
                 assert sent.count(_expected_block(home.core)) == 1 and isinstance(hg.frozen(agent), hg.Carried)
@@ -664,29 +713,30 @@ def _import(db, producer, tmp_path):
         from gateway.session_contract import SessionActor, SessionRef
         from gateway.session_mutations import mutate_session
         from hermes_cli.foreign_sessions import import_foreign_session
-        from hermes_state_runtime import begin_runtime_epoch
         foreign = tmp_path / "claude.jsonl"
         foreign.write_text("".join(json.dumps({"type": role, "message": {
             "role": role, "content": text if role == "user" else [{"type": "text", "text": text}]}}) + "\n"
             for role, text in FOREIGN), encoding="utf-8")
         authority = SessionAuthority(SimpleNamespace(_draining=False), profile_id="p", instance_id="owner",
-                                     db=db, epoch=begin_runtime_epoch(db, instance_id="owner"))
+                                     epoch=db.runtime.begin_epoch(instance_id="owner"), persistence=db)
         actor = SessionActor("owner", "p", frozenset({"session:read", "session:control", "session:create"}), "cli")
 
         def call(method, **params):
             from hermes_cli.gateway_client import GatewayClientError
-            from hermes_state_runtime import RuntimeStoreError
+            from persistence.core.errors import AuthorityRefusal
             try:
                 return asyncio.run(mutate_session(authority, actor, SessionRef("p", params["session_id"]), params))
-            except (RuntimeStoreError, ValueError) as exc:  # a refusal crosses the wire as a bounded code
+            except (AuthorityRefusal, ValueError) as exc:  # a refusal crosses the wire as a bounded code
                 raise GatewayClientError(getattr(exc, "reason", "invalid_params")) from exc
         store = SimpleNamespace(call=call)
         with pytest.MonkeyPatch.context() as patch:
             patch.setattr("hermes_cli.gateway_session_store.session_store", lambda: store)
             return import_foreign_session("claude", foreign)
-    return db.import_foreign_history({"tool": "codex", "path": str(tmp_path / "x.jsonl"), "foreign_session_id": "f-1"},
-                                     [{"role": role, "content": text} for role, text in FOREIGN],
-                                     title="imported", cwd=None, profile=None)["session_id"]
+    from persistence.housekeeping.maintenance import ForeignOrigin, ForeignTurn
+    return db.maintenance.import_foreign_history(
+        ForeignOrigin(tool="codex", path=str(tmp_path / "x.jsonl"), foreign_session_id="f-1"),
+        [ForeignTurn(role=role, content=text) for role, text in FOREIGN],
+        title="imported", cwd=None, profile="default").session_id
 
 
 def _next_turn(db, session_id, entry):
@@ -695,16 +745,16 @@ def _next_turn(db, session_id, entry):
     given the history as a resumed client holds it: without row ids)."""
     from agent.conversation_loop import _restore_or_build_system_prompt
     from tests.agent.test_home_guidance import _turn
-    history = db.get_messages_as_conversation(session_id)
+    history = _conv(db, session_id)
     if entry == "construction":
-        agent = _agent(session_id=session_id, session_db=db)
+        agent = _agent(session_id=session_id, persistence=db)
         try:
             return _turn(agent, history), hg.frozen(agent)
         finally:
             agent.close()
     agent = _agent(session_id=session_id)
     try:
-        agent._session_db = db
+        agent._session_db = agent.persistence = db
         _restore_or_build_system_prompt(agent, None, history)
         return agent._cached_system_prompt, hg.frozen(agent)
     finally:
@@ -715,46 +765,46 @@ def _continued_in_hermes(home, db, session_id):
     """A first Hermes turn on an import: it takes up the configured file A and persists its reply. Returns A's block."""
     from tests.agent.test_home_guidance import _turn
     block_a = _expected_block(home.core)
-    first = _agent(session_id=session_id, session_db=db)
+    first = _agent(session_id=session_id, persistence=db)
     try:
-        history = db.get_messages_as_conversation(session_id)
+        history = _conv(db, session_id)
         assert _turn(first, history).count(block_a) == 1
         first._persist_session(history + [{"role": "user", "content": "Hermes turn"},
                                           {"role": "assistant", "content": "Hermes reply"}], [])
     finally:
         first.close()
-    assert db.get_session(session_id)["system_prompt"]
+    assert session_row(db, session_id)["system_prompt"]
     return block_a
 
 
 def _imported_from(db, session_id):
     """The session's ``imported_from`` record as home guidance reads it (a CLI import keeps it beside the row)."""
-    return json.loads(hg.foreign_import_view(db, db.get_session(session_id))["origin_json"])["imported_from"]
+    return json.loads(hg.foreign_import_view(db, session_row(db, session_id))["origin_json"])["imported_from"]
 
 
 def _as_recorded_before_the_boundary(db, session_id):
     """The session's import provenance as an import from before the boundary was recorded wrote it."""
-    from hermes_state_portability import FOREIGN_IMPORT_META_PREFIX, FOREIGN_IMPORT_THROUGH
+    from persistence.housekeeping.maintenance import FOREIGN_IMPORT_META_PREFIX, FOREIGN_IMPORT_THROUGH
     origin = {"imported_from": _imported_from(db, session_id)}
     del origin["imported_from"][FOREIGN_IMPORT_THROUGH]
-    if db.get_session(session_id)["origin_json"]:
-        db._execute_write(lambda conn: conn.execute("UPDATE sessions SET origin_json = ? WHERE id = ?",
-                                                    (json.dumps(origin), session_id)))
+    if session_row(db, session_id)["origin_json"]:
+        raw_holder(db)._execute_write(lambda conn: conn.execute("UPDATE sessions SET origin_json = ? WHERE id = ?",
+                                                                (json.dumps(origin), session_id)))
     else:
-        db.set_meta(FOREIGN_IMPORT_META_PREFIX + session_id, json.dumps(origin["imported_from"]))
+        db.state_meta.set(FOREIGN_IMPORT_META_PREFIX + session_id, json.dumps(origin["imported_from"]))
 
 
 @pytest.mark.parametrize("entry", ["construction", "turn"])
 @pytest.mark.parametrize("producer", ["cli", "desktop"])
 def test_an_imports_first_turn_takes_up_the_current_file(home, tmp_path, no_network, producer, entry):
-    """Real import -> SessionDB -> first Hermes turn: the producer records its last message row as the boundary, and
+    """Real import -> the store -> first Hermes turn: the producer records its last message row as the boundary, and
     the first turn, with no reply after it, takes up the current file (B, configured after the import)."""
-    from hermes_state_portability import FOREIGN_IMPORT_THROUGH
+    from persistence.housekeeping.maintenance import FOREIGN_IMPORT_THROUGH
     _write_config(home, home_guidance_file=SOURCE)
     db = _real_db(tmp_path)
     try:
         session_id = _import(db, producer, tmp_path)
-        row, rows = db.get_session(session_id), db.get_messages(session_id)
+        row, rows = session_row(db, session_id), _rows(db, session_id)
         assert _imported_from(db, session_id)[FOREIGN_IMPORT_THROUGH] == max(r["id"] for r in rows)
         assert not row["system_prompt"] and len(rows) == len(FOREIGN)
         home.core.write_text(CORE_B, encoding="utf-8")
@@ -778,7 +828,7 @@ def test_an_import_continued_in_hermes_keeps_its_decision(home, tmp_path, no_net
         block_a = _continued_in_hermes(home, db, session_id)
         home.core.write_text(CORE_B, encoding="utf-8")
         if prompt != "intact":
-            db.update_system_prompt(session_id, prompt)
+            _set_prompt(db, session_id, prompt)
         sent, decided = _next_turn(db, session_id, entry)
         assert "Fixture rule B" not in sent
         if prompt == "intact":
@@ -803,15 +853,15 @@ def test_a_rewritten_or_compacted_import_still_shows_its_hermes_turn(home, tmp_p
     try:
         session_id = _import(db, "cli", tmp_path)
         _continued_in_hermes(home, db, session_id)
-        kept = [{"role": m["role"], "content": m["content"]} for m in db.get_messages_as_conversation(session_id)]
+        kept = [{"role": m["role"], "content": m["content"]} for m in _conv(db, session_id)]
         if change == "rewrite":
-            db.replace_messages(session_id, kept)
+            _replace(db, session_id, kept)
         else:
-            db.archive_and_compact(session_id, [{"role": "user", "content": "[summary of the imported conversation]"},
+            _compact(db, session_id, [{"role": "user", "content": "[summary of the imported conversation]"},
                                                 *kept[-2:]], tail_count=2)
-        assert [m["content"] for m in db.get_messages_as_conversation(session_id)][-1] == "Hermes reply"
+        assert [m["content"] for m in _conv(db, session_id)][-1] == "Hermes reply"
         home.core.write_text(CORE_B, encoding="utf-8")
-        db.update_system_prompt(session_id, None)
+        _set_prompt(db, session_id, None)
         sent, decided = _next_turn(db, session_id, entry)
         assert "Fixture rule B" not in sent and _unavailable_only(sent) and isinstance(decided, hg.Unavailable)
     finally:
@@ -833,9 +883,9 @@ def test_an_import_recorded_before_its_boundary(home, tmp_path, no_network, hist
         _as_recorded_before_the_boundary(db, session_id)
         if history != "unused":
             _continued_in_hermes(home, db, session_id)
-            db.update_system_prompt(session_id, None)
+            _set_prompt(db, session_id, None)
         if history == "used":
-            db.update_token_counts(session_id, input_tokens=12, output_tokens=3, api_call_count=1, source="claude-code")
+            _model_call(db, session_id)
         home.core.write_text(CORE_B, encoding="utf-8")
         sent, decided = _next_turn(db, session_id, entry)
         if history == "used":
@@ -848,9 +898,9 @@ def test_an_import_recorded_before_its_boundary(home, tmp_path, no_network, hist
 
 def _filler(db, count):
     """Other conversations' rows in *db*, so its next message ids are well above 1."""
-    db.create_session(session_id="filler", source="cli")
+    _create(db, session_id="filler", source="cli")
     for i in range(count):
-        db.append_message("filler", "user" if i % 2 == 0 else "assistant", f"filler {i}")
+        _append(db, "filler", "user" if i % 2 == 0 else "assistant", f"filler {i}")
 
 
 @pytest.mark.parametrize("entry", ["construction", "turn"])
@@ -861,23 +911,25 @@ def test_an_import_moved_to_another_store_keeps_its_boundary(home, tmp_path, no_
     boundary with them. A used import moved from a busy store into an empty one, then prompt loss and file B: its
     Hermes reply is still after the boundary, so the turn carries a notice. An unused import moved into a busy store
     still takes up the current file on its first turn. An intact prompt keeps A."""
-    from hermes_state import SessionDB
-    from hermes_state_portability import FOREIGN_IMPORT_THROUGH
+    from persistence.housekeeping.maintenance import FOREIGN_IMPORT_THROUGH
+    from persistence_assembly import open_profile_repair
     _write_config(home, home_guidance_file=SOURCE)
     source = _real_db(tmp_path)
     (tmp_path / "target").mkdir()
-    target = SessionDB(tmp_path / "target" / "state.db")
+    target = storage_handle(tmp_path / "target")
     try:
         _filler(source if case != "unused" else target, 40)
         session_id = _import(source, "desktop", tmp_path)
         block_a = _continued_in_hermes(home, source, session_id) if case != "unused" else None
         if case == "used-prompt-lost":
-            source.update_system_prompt(session_id, None)
-        payload = source.export_session_for_move(session_id)
-        assert target.import_moved_session(payload, profile_name="default") == "imported"
-        assert source.delete_moved_session(session_id)
-        moved_rows = target.get_messages(session_id)
-        through = json.loads(target.get_session(session_id)["origin_json"])["imported_from"][FOREIGN_IMPORT_THROUGH]
+            _set_prompt(source, session_id, None)
+        source_admin = open_profile_repair(source.scope, read_only=False)
+        target_admin = open_profile_repair(target.scope, read_only=False)
+        payload = source_admin.export_session_for_move(session_id)
+        assert target_admin.import_moved_session(payload, profile_name="default") == "imported"
+        assert source_admin.delete_moved_session(session_id)
+        moved_rows = _rows(target, session_id)
+        through = json.loads(session_row(target, session_id)["origin_json"])["imported_from"][FOREIGN_IMPORT_THROUGH]
         assert [r["content"] for r in moved_rows if r["id"] <= through] == [text for _role, text in FOREIGN]
         home.core.write_text(CORE_B, encoding="utf-8")
         sent, decided = _next_turn(target, session_id, entry)
@@ -929,35 +981,38 @@ def _gateway_transcript(home, kind):
     from gateway.session import AsyncSessionStore, SessionStore
     from agent.turn_failure_copy import FAILED_TURN_NOTICE, PARTIAL_FAILED_TURN_NOTICE
     store = SessionStore(home.hermes / "sessions", GatewayConfig())
-    db, session_id = store._db, "gateway-first"
-    db.create_session(session_id, source="telegram")
-    db.append_message(session_id, "user", "first request")
+    db, session_id = store.persistence, "gateway-first"
+    _create(db, session_id, source="telegram")
+    _append(db, session_id, "user", "first request")
     if kind == "reply":
-        db.append_message(session_id, "assistant", "a real model reply")
+        _append(db, session_id, "assistant", "a real model reply")
     else:
         if kind == "partial":
-            db.append_message(session_id, "assistant", None, tool_calls=[
+            _append(db, session_id, "assistant", None, tool_calls=[
                 {"id": "c1", "type": "function", "function": {"name": "terminal", "arguments": "{}"}}])
-            db.append_message(session_id, "tool", "ran", tool_call_id="c1", tool_name="terminal")
+            _append(db, session_id, "tool", "ran", tool_call_id="c1", tool_name="terminal")
         notice = PARTIAL_FAILED_TURN_NOTICE if kind == "partial" else FAILED_TURN_NOTICE
         runner = SimpleNamespace(async_session_store=AsyncSessionStore(store))
         asyncio.run(GatewayTurnPersistenceMixin._hmwa_close_failed_turn(runner, session_id, notice))
     return store, session_id
 
 
+# The gateway store opens the profile in scope, ``HERMES_HOME/state.db``; the ``home`` fixture's HERMES_HOME is
+# ``$HOME/.hermes`` under a temporary ``HOME``, which the live-system guard reads as the real root.
+@pytest.mark.live_system_guard_bypass
 @pytest.mark.parametrize("entry", ["construction", "turn"])
 @pytest.mark.parametrize("kind", ["failed", "partial", "reply"])
 def test_a_failed_first_turns_notice_does_not_consume_the_decision(home, no_network, kind, entry):
-    """Real gateway closer -> SessionDB -> constructor or turn-time read: after a turn that failed before any agent
+    """Real gateway closer -> the store -> constructor or turn-time read: after a turn that failed before any agent
     was built, the next real turn takes up the configured file. After a tool ran, or a real reply, the conversation is
     under way and its missing prompt carries an explicit notice."""
     from agent.turn_failure_copy import FAILED_TURN_DISPLAY_KIND
     _write_config(home, home_guidance_file=SOURCE)
     store, session_id = _gateway_transcript(home, kind)
-    db = store._db
+    db = store.persistence
     try:
-        rows = db.get_messages(session_id)
-        assert db.get_session(session_id)["system_prompt"] is None
+        rows = _rows(db, session_id)
+        assert session_row(db, session_id)["system_prompt"] is None
         if kind != "reply":
             assert rows[-1]["role"] == "assistant" and rows[-1]["display_kind"] == FAILED_TURN_DISPLAY_KIND
         sent, decided = _next_turn(db, session_id, entry)
@@ -1009,18 +1064,18 @@ def test_delivery_mirrors_into_a_fresh_session_leave_its_first_turn_to_decide(ho
     briefs and outgoing messages, alone or together, show no decision, so the first turn takes up the configured file
     A and records it. The rows replay to the model unchanged; only their provenance is recorded (display metadata)."""
     store = _mirror_store(home, monkeypatch)
-    db, session_id = store._db, "mirror-first-turn"
+    db, session_id = store.persistence, "mirror-first-turn"
     try:
-        db.create_session(session_id, source="telegram")
+        _create(db, session_id, source="telegram")
         _mirror(session_id, MIRRORS[rows])
-        stored = db.get_messages_as_conversation(session_id)
+        stored = _conv(db, session_id)
         assert [(m["role"], m["content"]) for m in stored] == [(role, text) for role, text, _label in MIRRORS[rows]]
-        row = db.get_session(session_id)
+        row = session_row(db, session_id)
         assert row["system_prompt"] is None and not row["api_call_count"]
-        db.append_message(session_id, "user", "First actual request to this agent")
+        _append(db, session_id, "user", "First actual request to this agent")
         sent, decided = _next_turn(db, session_id, entry)
         assert sent.count(_expected_block(home.core)) == 1 and isinstance(decided, hg.Carried)
-        assert hg.persisted_state(db.get_session(session_id)["system_prompt"]) == decided
+        assert hg.persisted_state(session_row(db, session_id)["system_prompt"]) == decided
         from agent.message_metadata import DELIVERY_MIRROR, PERSISTENCE_ONLY_MESSAGE_FIELDS
         assert [m["display_metadata"] for m in stored] == [{DELIVERY_MIRROR: label} for *_rt, label in MIRRORS[rows]]
         assert "display_metadata" in PERSISTENCE_ONLY_MESSAGE_FIELDS  # stripped from every request
@@ -1036,10 +1091,10 @@ def test_delivery_mirrors_never_hide_a_real_reply(home, no_network, monkeypatch,
     under way, so the next turn carries an explicit notice, never B."""
     from tests.agent.test_home_guidance import _turn
     store = _mirror_store(home, monkeypatch)
-    db, session_id = store._db, "mirror-after-reply"
+    db, session_id = store.persistence, "mirror-after-reply"
     try:
-        db.create_session(session_id, source="telegram")
-        first = _agent(session_id=session_id, session_db=db)
+        _create(db, session_id, source="telegram")
+        first = _agent(session_id=session_id, persistence=db)
         try:
             assert _turn(first, []).count(_expected_block(home.core)) == 1
             turn = [{"role": "user", "content": "question"}]
@@ -1053,7 +1108,7 @@ def test_delivery_mirrors_never_hide_a_real_reply(home, no_network, monkeypatch,
         finally:
             first.close()
         _mirror(session_id, MIRRORS["brief-then-outgoing"])
-        db.update_system_prompt(session_id, None)
+        _set_prompt(db, session_id, None)
         home.core.write_text(CORE_B, encoding="utf-8")
         sent, decided = _next_turn(db, session_id, entry)
         assert "Fixture rule B" not in sent and _unavailable_only(sent) and isinstance(decided, hg.Unavailable)
@@ -1079,7 +1134,7 @@ def test_a_legacy_crlf_soul_edition_renders_once_on_rebuild(home, tmp_path, no_n
     _write_config(home)
     db = _real_db(tmp_path)
     try:
-        first = _agent(session_id="crlf", session_db=db)
+        first = _agent(session_id="crlf", persistence=db)
         try:
             sent = _turn(first, [])
             first._persist_session([{"role": "user", "content": "hello"},
@@ -1087,14 +1142,14 @@ def test_a_legacy_crlf_soul_edition_renders_once_on_rebuild(home, tmp_path, no_n
         finally:
             first.close()
         assert sent.count("LEGACY SOUL EDITION A") == 1 and hg.persisted_state(sent) is None  # fidelity rule kept
-        db.update_system_prompt("crlf", _without_record(sent))
+        _set_prompt(db, "crlf", _without_record(sent))
         if later == "changed":
             for path in soul:
                 path.write_bytes(("Role.\r\n\r\n" + SOUL_B.replace("\n", "\r\n")).encode("utf-8"))
-        resumed = _agent(session_id="crlf", session_db=db)
+        resumed = _agent(session_id="crlf", persistence=db)
         try:
             assert hg.frozen(resumed) == hg.Carried(LEGACY_A, "soul")
-            _turn(resumed, db.get_messages_as_conversation("crlf"))
+            _turn(resumed, _conv(db, "crlf"))
             resumed._invalidate_system_prompt()
             rebuilt = _prompt(resumed)
             assert rebuilt.count("LEGACY SOUL EDITION A") == 1 and hg.persisted_state(rebuilt) == hg.frozen(resumed)
@@ -1111,6 +1166,10 @@ def test_a_legacy_crlf_soul_edition_renders_once_on_rebuild(home, tmp_path, no_n
 # ── A gateway compression rotation continues the conversation (R4-OPUS-06) ──────────────────────────────────────────
 
 
+# The gateway store opens the profile in scope, ``HERMES_HOME/state.db``; the ``home`` fixture's HERMES_HOME is
+# ``$HOME/.hermes`` under a temporary ``HOME``, which the live-system guard reads as the real root.
+@pytest.mark.live_system_guard_bypass
+@pytest.mark.usefixtures("authority_cwd_in_tmp")  # the owner's symbolic profile_id is a relative home
 @pytest.mark.parametrize("in_place", [False, True], ids=["rotation", "in-place"])
 def test_a_gateway_compression_keeps_the_conversations_decision(home, tmp_path, no_network, monkeypatch, in_place):
     """Real gateway session -> a first build records A -> the canonical compression transaction
@@ -1119,46 +1178,47 @@ def test_a_gateway_compression_keeps_the_conversations_decision(home, tmp_path, 
     generation once and leaves the parent's prompt and transcript alone, so the turn keeps A. A new conversation
     takes up B."""
     import asyncio
-    from hermes_state_mutation_compress import compress_in_transaction
-    from hermes_state_mutation_prepared import local_snapshot
+    from persistence.sqlite.authority._mutation_publish import compress_in_transaction
+    from persistence.sqlite.authority._runtime_picks import local_snapshot
     from tests.agent.test_home_guidance import _turn
     from tests.gateway.test_resume_latest_local_cli import _call, _owner
     store, authority, owner = _owner(home.hermes, monkeypatch)
     _write_config(home, home_guidance_file=SOURCE)  # _owner wrote its own config
-    db = authority.db
+    db = authority.persistence
+    holder = raw_holder(db)  # the canonical compression transaction runs on the SQLite backend's own write
     try:
         created = asyncio.run(_call(owner, "session.create", request_id="rotation", source="cli", cwd=str(tmp_path),
                                     toolsets=[], model="m"))
         session_id = created["session_id"]
-        target = db._execute_write(lambda conn: local_snapshot(db, conn, session_id)["target"])
-        db.create_session(target, source="cli")
+        target = holder._execute_write(lambda conn: local_snapshot(holder, conn, session_id)["target"])
+        _create(db, target, source="cli")
         block_a = _expected_block(home.core)
-        decided = _agent(session_id=target, session_db=db)
+        decided = _agent(session_id=target, persistence=db)
         try:
             assert _turn(decided, []).count(block_a) == 1
             decided._persist_session([{"role": "user", "content": "question"},
                                       {"role": "assistant", "content": "reply"}], [])
         finally:
             decided.close()
-        recorded = db.get_session(target)["system_prompt"]
+        recorded = session_row(db, target)["system_prompt"]
         assert hg.persisted_state(recorded) == hg.Carried(block_a, "file")
-        parent_messages = db.get_messages_as_conversation(target)
-        generation = db._execute_write(lambda conn: conn.execute(
+        parent_messages = _conv(db, target)
+        generation = holder._execute_write(lambda conn: conn.execute(
             "SELECT runtime_generation FROM sessions WHERE id=?", (session_id,)).fetchone()[0])
 
         def write(conn):
-            prepared = {"snapshot": local_snapshot(db, conn, session_id), "in_place": in_place,
+            prepared = {"snapshot": local_snapshot(holder, conn, session_id), "in_place": in_place,
                         "messages": [{"role": "user", "content": "[summary of the conversation]"},
                                      {"role": "assistant", "content": "reply"}]}
-            return compress_in_transaction(db, conn, session_id, {}, prepared)
-        _affected, receipt = db._execute_write(write)
+            return compress_in_transaction(holder, conn, session_id, {}, prepared)
+        _affected, receipt = holder._execute_write(write)
         child = receipt["target_session_id"]
         assert (child == target) is in_place and receipt["previous_target_session_id"] == target
         assert receipt["execution_generation"] == generation + 1
-        assert db.get_session(child)["system_prompt"] == recorded
+        assert session_row(db, child)["system_prompt"] == recorded
         if not in_place:
-            assert db.get_session(target)["system_prompt"] == recorded
-            assert db.get_messages_as_conversation(target) == parent_messages
+            assert session_row(db, target)["system_prompt"] == recorded
+            assert _conv(db, target) == parent_messages
         home.core.write_text(CORE_B, encoding="utf-8")
         sent, frozen = _next_turn(db, child, "construction")
         assert sent.count(block_a) == 1 and "Fixture rule B" not in sent and frozen == hg.Carried(block_a, "file")
@@ -1181,15 +1241,15 @@ def _decided_with_a_long_reply(home, db, imported, tmp_path, session_id):
     if imported:
         session_id = _import(db, "cli" if imported == "cli" else "desktop", tmp_path)
     else:
-        db.create_session(session_id, source="cli")
+        _create(db, session_id, source="cli")
     block_a = _continued_in_hermes(home, db, session_id)
-    db.append_message(session_id, "user", "give the long result")
-    db.append_message(session_id, "assistant", "oversized answer " * 1000)
+    _append(db, session_id, "user", "give the long result")
+    _append(db, session_id, "assistant", "oversized answer " * 1000)
     return session_id, block_a
 
 
 def _replies(db, session_id, **read):
-    return [m for m in db.get_messages_as_conversation(session_id, **read) if m["role"] == "assistant"]
+    return [m for m in _conv(db, session_id, **read) if m["role"] == "assistant"]
 
 
 @pytest.mark.parametrize("entry", ["construction", "turn"])
@@ -1209,11 +1269,11 @@ def test_a_compaction_that_keeps_no_reply_live_still_continues_the_conversation(
         compacted = [{"role": "user", "content": "[summary] " + "retained earlier facts " * 60},
                      {"role": "user", "content": "continue the same task"}]
         assert _ensure_compressed_keeps_last_assistant_reply(
-            db.get_messages_as_conversation(session_id), compacted, session_id=session_id) is None
-        db.archive_and_compact(session_id, compacted, tail_count=1)
+            _conv(db, session_id), compacted, session_id=session_id) is None
+        _compact(db, session_id, compacted, tail_count=1)
         assert not _replies(db, session_id) and _replies(db, session_id, include_compacted=True)
         if prompt == "lost":
-            db.update_system_prompt(session_id, None)
+            _set_prompt(db, session_id, None)
         home.core.write_text(CORE_B, encoding="utf-8")
         sent, decided = _next_turn(db, session_id, entry)
         assert "Fixture rule B" not in sent
@@ -1238,9 +1298,9 @@ def test_a_committed_reply_less_compression_then_a_cold_restore_continues(home, 
     db = _real_db(tmp_path)
     try:
         session_id, block_a = _decided_with_a_long_reply(home, db, imported, tmp_path, "full-compress")
-        live = db.get_messages_as_conversation(session_id, include_row_ids=True)
+        live = _conv(db, session_id, include_row_ids=True)
         live.append({"role": "user", "content": "continue the same task"})
-        agent = _agent(session_id=session_id, session_db=db)
+        agent = _agent(session_id=session_id, persistence=db)
         try:
             assert _turn(agent, live).count(block_a) == 1
             engine = agent.context_compressor
@@ -1257,7 +1317,7 @@ def test_a_committed_reply_less_compression_then_a_cold_restore_continues(home, 
             agent.close()
         assert not _replies(db, session_id) and _replies(db, session_id, include_compacted=True)
         if prompt == "lost":
-            db.update_system_prompt(session_id, None)
+            _set_prompt(db, session_id, None)
         home.core.write_text(CORE_B, encoding="utf-8")
         sent, decided = _next_turn(db, session_id, "construction")
         assert "Fixture rule B" not in sent
@@ -1286,32 +1346,32 @@ def test_acp_reset_ends_the_conversation_rows_but_not_the_session(home, tmp_path
     session_id = "acp-live"
 
     def factory():
-        created = _agent(platform="acp", session_id=session_id, session_db=db)
+        created = _agent(platform="acp", session_id=session_id, persistence=db)
         created.compression_enabled = False
         return created
     try:
         agent = factory()
         assert _turn(agent, []).count(_expected_block(home.core)) == 1
         agent._persist_session([{"role": "user", "content": "hello"}, {"role": "assistant", "content": "old reply"}], [])
-        db.update_token_counts(session_id, input_tokens=12, output_tokens=3, api_call_count=1, source="claude-code")
+        _model_call(db, session_id)
         if compacted:
-            db.archive_and_compact(session_id, [{"role": "user", "content": "[summary] earlier"}])
+            _compact(db, session_id, [{"role": "user", "content": "[summary] earlier"}])
         manager = SessionManager(db=db, agent_factory=factory)
         if owner == "live":
             assert agent._session_db_created
             state = SimpleNamespace(agent=agent, session_id=session_id, cwd="", model=None,
-                                    history=db.get_messages_as_conversation(session_id))
+                                    history=_conv(db, session_id))
             manager._sessions[session_id] = state
         else:
             agent.close()
             state = manager.get_session(session_id)
-        on_disk = len(db.get_messages(session_id, include_inactive=True))
-        usage = {k: db.get_session(session_id)[k] for k in ("api_call_count", "input_tokens", "output_tokens")}
+        on_disk = len(_rows(db, session_id, include_inactive=True))
+        usage = {k: session_row(db, session_id)[k] for k in ("api_call_count", "input_tokens", "output_tokens")}
         assert SlashCommandsMixin._cmd_reset(SimpleNamespace(session_manager=manager), "", state) \
             == "Conversation history cleared."
-        assert db.get_messages_as_conversation(session_id, include_compacted=True) == [] and state.history == []
-        assert len(db.get_messages(session_id, include_inactive=True)) == on_disk
-        row = db.get_session(session_id)
+        assert _conv(db, session_id, include_compacted=True) == [] and state.history == []
+        assert len(_rows(db, session_id, include_inactive=True)) == on_disk
+        row = session_row(db, session_id)
         assert row["system_prompt"] is None and row["message_count"] == 0
         assert {k: row[k] for k in usage} == usage == {"api_call_count": 1, "input_tokens": 12, "output_tokens": 3}
         home.core.write_text(CORE_B, encoding="utf-8")
@@ -1339,8 +1399,9 @@ def test_a_hermes_turn_after_a_cli_import_is_never_inside_its_boundary(home, tmp
     always counts: after prompt loss and file B the next turn carries a notice."""
     import sqlite3
     from contextlib import closing
-    import hermes_state_portability as portability
-    from hermes_state_portability import FOREIGN_IMPORT_THROUGH
+    from persistence.housekeeping.maintenance import FOREIGN_IMPORT_THROUGH
+    from persistence.sqlite.housekeeping import _portability as portability
+    from persistence_assembly import store_location
     _write_config(home, home_guidance_file=SOURCE)
     db = _real_db(tmp_path)
     try:
@@ -1348,7 +1409,7 @@ def test_a_hermes_turn_after_a_cli_import_is_never_inside_its_boundary(home, tmp
         record = portability.record_foreign_import_meta
 
         def record_foreign_import_meta(conn, session_id, origin):
-            with closing(sqlite3.connect(db.db_path)) as other:  # another client's view mid-import
+            with closing(sqlite3.connect(store_location(db.scope))) as other:  # another client's view mid-import
                 seen.append((conn.in_transaction,
                              other.execute("SELECT COUNT(*) FROM sessions WHERE id = ?", (session_id,)).fetchone()[0]))
             return record(conn, session_id, origin)
@@ -1357,12 +1418,12 @@ def test_a_hermes_turn_after_a_cli_import_is_never_inside_its_boundary(home, tmp
         assert seen == [(True, 0)]  # recorded inside the import's own uncommitted transaction
         _continued_in_hermes(home, db, session_id)
         through = _imported_from(db, session_id)[FOREIGN_IMPORT_THROUGH]
-        rows = db.get_messages(session_id)
+        rows = _rows(db, session_id)
         imported = [r["id"] for r in rows if (r["role"], r["content"]) in FOREIGN]
         hermes = [r["id"] for r in rows if r["id"] not in imported]  # the turn's own user row too
         assert len(imported) == len(FOREIGN) and "Hermes reply" in [r["content"] for r in rows]
         assert through == imported[-1] and all(h > through for h in hermes)
-        db.update_system_prompt(session_id, None)
+        _set_prompt(db, session_id, None)
         home.core.write_text(CORE_B, encoding="utf-8")
         sent, decided = _next_turn(db, session_id, entry)
         assert "Fixture rule B" not in sent and _unavailable_only(sent) and isinstance(decided, hg.Unavailable)
@@ -1375,7 +1436,7 @@ def test_a_reimport_keeps_each_imports_own_boundary(home, tmp_path, no_network, 
     """Control: importing the same foreign session again. The CLI imports a new copy whose boundary is its own last
     row, and its first turn takes up the current file; the desktop finds the earlier import and leaves it alone, so the
     Hermes turn written on it in between stays after its boundary."""
-    from hermes_state_portability import FOREIGN_IMPORT_THROUGH
+    from persistence.housekeeping.maintenance import FOREIGN_IMPORT_THROUGH
 
     def through(session_id):
         return _imported_from(db, session_id)[FOREIGN_IMPORT_THROUGH]
@@ -1390,11 +1451,11 @@ def test_a_reimport_keeps_each_imports_own_boundary(home, tmp_path, no_network, 
         assert through(first) == first_through
         if producer == "desktop":
             assert again == first
-            db.update_system_prompt(first, None)
+            _set_prompt(db, first, None)
             sent, decided = _next_turn(db, first, "construction")
             assert "Fixture rule B" not in sent and isinstance(decided, hg.Unavailable)
         else:
-            assert again != first and through(again) == max(r["id"] for r in db.get_messages(again))
+            assert again != first and through(again) == max(r["id"] for r in _rows(db, again))
             sent, decided = _next_turn(db, again, "construction")
             assert sent.count(_expected_block(home.core)) == 1 and isinstance(decided, hg.Carried)
     finally:
@@ -1474,29 +1535,30 @@ def test_a_mirror_then_a_failed_first_turn_leaves_the_decision_open(home, no_net
     import asyncio
     from gateway.run_turn_persistence import GatewayTurnPersistenceMixin
     from gateway.session import AsyncSessionStore
-    from gateway.session_results import close_discarded_turn
+    from persistence.sqlite.authority._admission_owner import close_discarded_turn
     from agent.turn_failure_copy import AUTOMATION_INTERRUPTED_NOTICE, FAILED_TURN_NOTICE
     store = _mirror_store(home, monkeypatch)
-    db = store._db
+    db = store.persistence
     session_id = "mirror-then-failed"
     try:
-        db.create_session(session_id, source="telegram")
-        db.append_message(session_id, "user", "first request")
+        _create(db, session_id, source="telegram")
+        _append(db, session_id, "user", "first request")
         _mirror(session_id, MIRRORS["outgoing"])
         if closer == "gateway-closer":
             runner = SimpleNamespace(async_session_store=AsyncSessionStore(store))
             asyncio.run(GatewayTurnPersistenceMixin._hmwa_close_failed_turn(runner, session_id, FAILED_TURN_NOTICE))
-            assert db.get_messages(session_id)[-1]["display_metadata"] == {"delivery_mirror": "cli"}  # no notice
+            assert _rows(db, session_id)[-1]["display_metadata"] == {"delivery_mirror": "cli"}  # no notice
         else:
-            assert db._execute_write(lambda conn: close_discarded_turn(
-                db, conn, {"target_session_id": session_id}, AUTOMATION_INTERRUPTED_NOTICE))
-            assert db.get_messages(session_id)[-1]["display_kind"] == "failed_turn"
+            holder = raw_holder(db)  # the unattended owner's closer runs on the backend's own write
+            assert holder._execute_write(lambda conn: close_discarded_turn(
+                holder, conn, {"target_session_id": session_id}, AUTOMATION_INTERRUPTED_NOTICE))
+            assert _rows(db, session_id)[-1]["display_kind"] == "failed_turn"
         live = store.load_transcript(session_id)
         assert [m["role"] for m in live] == ["user", "assistant"]
-        assert not hg.continues_without_prompt(db.get_session(session_id), live)  # the gateway's turn history
+        assert not hg.continues_without_prompt(session_row(db, session_id), live)  # the gateway's turn history
         if carried == "compacted":
-            db.archive_and_compact(session_id, [{"role": "user", "content": "[summary]"}, live[-1]], tail_count=1)
-        assert db.get_session(session_id)["system_prompt"] is None
+            _compact(db, session_id, [{"role": "user", "content": "[summary]"}, live[-1]], tail_count=1)
+        assert session_row(db, session_id)["system_prompt"] is None
         sent, decided = _next_turn(db, session_id, entry)
         assert sent.count(_expected_block(home.core)) == 1 and isinstance(decided, hg.Carried)
     finally:
@@ -1508,9 +1570,9 @@ def _decided_with_a_mirror_before_its_reply(home, monkeypatch, session_id, *, bi
     producer); then the turn's real reply is persisted after it. On disk: Q, M (mirror), R."""
     from tests.agent.test_home_guidance import _turn
     store = _mirror_store(home, monkeypatch)
-    db = store._db
-    db.create_session(session_id, source="telegram")
-    first = _agent(session_id=session_id, session_db=db)
+    db = store.persistence
+    _create(db, session_id, source="telegram")
+    first = _agent(session_id=session_id, persistence=db)
     try:
         assert _turn(first, []).count(_expected_block(home.core)) == 1
         turn = [{"role": "user", "content": "question " + ("long pasted log line " * 3000 if big else "")}]
@@ -1534,14 +1596,14 @@ def test_a_real_reply_folded_into_a_mirror_survives_compaction(home, no_network,
     try:
         if carried != "raw":
             tail = int(carried[-1])
-            live = db.get_messages_as_conversation("mirror-then-reply", repair_alternation=True, include_row_ids=True)
+            live = _conv(db, "mirror-then-reply", repair_alternation=True, include_row_ids=True)
             assert [m["role"] for m in live] == ["user", "assistant"]
             compacted = [{"role": "user", "content": "[summary] earlier facts"}, *live[-tail:]]
             if tail == 1:
                 compacted.insert(1, {"role": "user", "content": "continue"})
-            db.archive_and_compact("mirror-then-reply", compacted, tail_count=tail)
-            assert not [m for m in db.get_messages("mirror-then-reply") if m["content"] == "the real reply"]
-        db.update_system_prompt("mirror-then-reply", None)
+            _compact(db, "mirror-then-reply", compacted, tail_count=tail)
+            assert not [m for m in _rows(db, "mirror-then-reply") if m["content"] == "the real reply"]
+        _set_prompt(db, "mirror-then-reply", None)
         home.core.write_text(CORE_B, encoding="utf-8")
         sent, decided = _next_turn(db, "mirror-then-reply", entry)
         assert "Fixture rule B" not in sent and _unavailable_only(sent) and isinstance(decided, hg.Unavailable)
@@ -1560,10 +1622,10 @@ def test_a_committed_compression_of_a_folded_mirror_keeps_the_conversation(home,
     from tests.agent.test_home_guidance import _turn
     store, db = _decided_with_a_mirror_before_its_reply(home, monkeypatch, "mirror-facade", big=True)
     try:
-        db.append_message("mirror-facade", "user", "continue the same task")
+        _append(db, "mirror-facade", "user", "continue the same task")
         live = (store.load_transcript("mirror-facade") if loader == "gateway" else
-                db.get_messages_as_conversation("mirror-facade", repair_alternation=True, include_row_ids=True))
-        agent = _agent(session_id="mirror-facade", session_db=db)
+                _conv(db, "mirror-facade", repair_alternation=True, include_row_ids=True))
+        agent = _agent(session_id="mirror-facade", persistence=db)
         try:
             _turn(agent, live)
             engine = agent.context_compressor
@@ -1578,8 +1640,8 @@ def test_a_committed_compression_of_a_folded_mirror_keeps_the_conversation(home,
             assert engine.compress.called
         finally:
             agent.close()
-        tip = db.get_compression_tip("mirror-facade") or "mirror-facade"
-        db.update_system_prompt(tip, None)
+        tip = db.lineage.tip("mirror-facade") or "mirror-facade"
+        _set_prompt(db, tip, None)
         home.core.write_text(CORE_B, encoding="utf-8")
         sent, decided = _next_turn(db, tip, "construction")
         assert "Fixture rule B" not in sent and _unavailable_only(sent) and isinstance(decided, hg.Unavailable)
@@ -1592,14 +1654,14 @@ def test_mirrors_alone_stay_mirrors_through_a_compaction(home, no_network, monke
     """Control: a brief and two outgoing mirrors (no turn) -> the live-replay read folds the two mirrors -> compaction
     carries that survivor -> the first actual request takes up the configured file A."""
     store = _mirror_store(home, monkeypatch)
-    db = store._db
+    db = store.persistence
     try:
-        db.create_session("mirrors-only", source="telegram")
+        _create(db, "mirrors-only", source="telegram")
         _mirror("mirrors-only", MIRRORS["brief-then-outgoing"] + [("assistant", "Second outgoing message", "cli")])
-        live = db.get_messages_as_conversation("mirrors-only", repair_alternation=True, include_row_ids=True)
+        live = _conv(db, "mirrors-only", repair_alternation=True, include_row_ids=True)
         assert [m["role"] for m in live] == ["user", "assistant"]
-        db.archive_and_compact("mirrors-only", [{"role": "user", "content": "[summary]"}, live[-1]], tail_count=1)
-        db.append_message("mirrors-only", "user", "First actual request to this agent")
+        _compact(db, "mirrors-only", [{"role": "user", "content": "[summary]"}, live[-1]], tail_count=1)
+        _append(db, "mirrors-only", "user", "First actual request to this agent")
         sent, decided = _next_turn(db, "mirrors-only", entry)
         assert sent.count(_expected_block(home.core)) == 1 and isinstance(decided, hg.Carried)
     finally:
@@ -1613,9 +1675,9 @@ def test_a_folded_reply_reaches_no_provider_with_its_metadata(home, no_network, 
     from tests.agent.test_home_guidance import _turn
     store, db = _decided_with_a_mirror_before_its_reply(home, monkeypatch, "mirror-wire")
     try:
-        db.append_message("mirror-wire", "user", "next question")
+        _append(db, "mirror-wire", "user", "next question")
         history = store.load_transcript("mirror-wire")
-        agent = _agent(session_id="mirror-wire", session_db=db)
+        agent = _agent(session_id="mirror-wire", persistence=db)
         try:
             prompt = _turn(agent, history)
             api, _system = build_api_messages(agent, history, current_turn_user_idx=len(history) - 1,
@@ -1635,10 +1697,12 @@ def test_a_folded_reply_reaches_no_provider_with_its_metadata(home, no_network, 
 def _rotate_by_publication(db, parent, child, agent):
     """A compression rotation through the database's real publication primitive; the child keeps the parent's
     prompt and the live agent moves to it."""
-    db.publish_compression_child(parent_session_id=parent, child_session_id=child, source="acp",
-                                 messages=[{"role": "user", "content": f"[summary of {parent}]"},
-                                           {"role": "assistant", "content": f"tail reply {parent}"}],
-                                 system_prompt=db.get_session(parent)["system_prompt"], require_compression_lease=False)
+    from persistence.conversation.lineage import CompressionChild
+    db.lineage.publish_compression_child(
+        parent, CompressionChild(session_id=child, source="acp", system_prompt=session_row(db, parent)["system_prompt"]),
+        [NewMessage.from_live(m) for m in ({"role": "user", "content": f"[summary of {parent}]"},
+                                           {"role": "assistant", "content": f"tail reply {parent}"})],
+        require_compression_lease=False)
     agent.session_id = child
 
 
@@ -1656,17 +1720,17 @@ def test_acp_reset_after_rotations_ends_the_whole_lineage(home, tmp_path, no_net
     root = "acp-rotated"
 
     def factory():
-        created = _agent(platform="acp", session_id=root, session_db=db)
+        created = _agent(platform="acp", session_id=root, persistence=db)
         created.compression_enabled = False
         return created
     try:
-        neighbor = _agent(session_id="neighbor", session_db=db)
+        neighbor = _agent(session_id="neighbor", persistence=db)
         try:
             _turn(neighbor, [])
             neighbor._persist_session([{"role": "user", "content": "n"}, {"role": "assistant", "content": "nr"}], [])
         finally:
             neighbor.close()
-        neighbor_before = (db.get_session("neighbor")["system_prompt"], db.get_messages_as_conversation("neighbor"))
+        neighbor_before = (session_row(db, "neighbor")["system_prompt"], _conv(db, "neighbor"))
         agent = factory()
         assert _turn(agent, []).count(_expected_block(home.core)) == 1
         agent._persist_session([{"role": "user", "content": "hello"}, {"role": "assistant", "content": "old reply"}], [])
@@ -1675,23 +1739,23 @@ def test_acp_reset_after_rotations_ends_the_whole_lineage(home, tmp_path, no_net
             _rotate_by_publication(db, segments[-1], f"{root}-{i + 1}", agent)
             segments.append(f"{root}-{i + 1}")
         for sid in segments:
-            db.update_token_counts(sid, input_tokens=5, output_tokens=2, api_call_count=1, source="claude-code")
-        assert db.get_compression_lineage(agent.session_id) == segments
-        on_disk = {sid: len(db.get_messages(sid, include_inactive=True)) for sid in segments}
+            seed_usage(db, sid, input_tokens=5, output_tokens=2, api_call_count=1, source="claude-code")
+        assert list(db.lineage.lineage(agent.session_id)) == segments
+        on_disk = {sid: len(_rows(db, sid, include_inactive=True)) for sid in segments}
         manager = SessionManager(db=db, agent_factory=factory)
         state = SimpleNamespace(agent=agent, session_id=root, cwd="", model=None,
-                                history=db.get_messages_as_conversation(root))
+                                history=_conv(db, root))
         manager._sessions[root] = state
         assert SlashCommandsMixin._cmd_reset(SimpleNamespace(session_manager=manager), "", state) \
             == "Conversation history cleared."
         for sid in segments:
-            row = db.get_session(sid)
-            assert row["system_prompt"] is None and db.get_messages_as_conversation(sid, include_compacted=True) == []
-            assert len(db.get_messages(sid, include_inactive=True)) == on_disk[sid]
+            row = session_row(db, sid)
+            assert row["system_prompt"] is None and _conv(db, sid, include_compacted=True) == []
+            assert len(_rows(db, sid, include_inactive=True)) == on_disk[sid]
             assert (row["api_call_count"], row["input_tokens"], row["output_tokens"]) == (1, 5, 2)
-        model, display = db.get_resume_conversations(db.resolve_resume_session_id(root))
-        assert model == [] and display == []
-        assert (db.get_session("neighbor")["system_prompt"], db.get_messages_as_conversation("neighbor")) \
+        resume = db.messages.read_resume_conversations(db.lineage.resolve_resume_target(root))
+        assert resume.model == () and resume.display == ()
+        assert (session_row(db, "neighbor")["system_prompt"], _conv(db, "neighbor")) \
             == neighbor_before
         home.core.write_text(CORE_B, encoding="utf-8")
         sent = _guidance(_turn(agent, state.history))
@@ -1713,20 +1777,21 @@ def test_acp_reset_reports_a_segment_that_could_not_be_ended(home, tmp_path, no_
     root = "acp-partial"
 
     def factory():
-        return _agent(platform="acp", session_id=root, session_db=db)
+        return _agent(platform="acp", session_id=root, persistence=db)
     try:
         agent = factory()
         _turn(agent, [])
         agent._persist_session([{"role": "user", "content": "hello"}, {"role": "assistant", "content": "old reply"}], [])
         _rotate_by_publication(db, root, f"{root}-1", agent)
         _rotate_by_publication(db, f"{root}-1", f"{root}-2", agent)
-        end = db.end_conversation_in_place
+        repository = type(db.messages)
+        end = repository.end_conversation_in_place
 
-        def end_or_refuse(session_id):
+        def end_or_refuse(self, session_id):
             if session_id == root:
                 raise RuntimeError("database is locked")
-            end(session_id)
-        monkeypatch.setattr(db, "end_conversation_in_place", end_or_refuse)
+            end(self, session_id)
+        monkeypatch.setattr(repository, "end_conversation_in_place", end_or_refuse)
         manager = SessionManager(db=db, agent_factory=factory)
         state = SimpleNamespace(agent=agent, session_id=root, cwd="", model=None, history=[])
         manager._sessions[root] = state
@@ -1734,8 +1799,8 @@ def test_acp_reset_reports_a_segment_that_could_not_be_ended(home, tmp_path, no_
             result = SlashCommandsMixin._cmd_reset(SimpleNamespace(session_manager=manager), "", state)
         assert result == "Conversation history was not cleared: agent session state reset failed; see logs."
         assert "database is locked" in caplog.text
-        assert db.get_messages_as_conversation(f"{root}-2", include_compacted=True) == []
-        assert db.get_session(root)["system_prompt"]
+        assert _conv(db, f"{root}-2", include_compacted=True) == []
+        assert session_row(db, root)["system_prompt"]
         agent.close()
     finally:
         db.close()

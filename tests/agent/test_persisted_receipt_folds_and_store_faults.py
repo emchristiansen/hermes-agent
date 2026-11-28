@@ -15,8 +15,8 @@ SC-RECEIPT-03. The receipt is optional: a ``sqlite3.Error`` while proving an abs
 the turn must still complete. Driven through the gateway's real ``TurnRunner.run_sync`` and
 settlement ``completion_payload``, and the TUI's real ``_run_prompt_submit`` ``message.complete``.
 
-Real SessionDB, merge repair, in-place compaction and persistence-marker stamping; the agent is a
-constructed envelope around them (no model loop: full-turn shapes live in test_merged_turn_receipt).
+A real storage interface store (``storage_handle``), merge repair, in-place compaction and persistence-marker
+stamping; the agent is a constructed envelope around them (no model loop: full-turn shapes live in test_merged_turn_receipt).
 """
 from __future__ import annotations
 
@@ -26,18 +26,39 @@ from types import SimpleNamespace
 
 import pytest
 
+from tests.gateway.fixtures.storage_handles import close_storage_handles, storage_handle
+
 SID = 'fold'
 NOTICE = '[IMPORTANT: Background process proc_1 completed (exit 0).]'
 FOLDS = [(leading, compacted) for leading in ('notice', 'prompt') for compacted in (False, True)]
 
 
-def _persisted(db):
+def append_rows(db, session_id, rows):
+    """Append *rows* in one ``messages.append_batch`` and stamp each dict with the row state the write gave it, as
+    the agent's flush does (``agent.session_persistence._db_flush_write``), then mark them durable."""
     from agent.context_compressor import stamp_db_persisted_markers
+    from persistence.conversation.messages import NewMessage
 
+    result = db.messages.append_batch(session_id, [NewMessage.from_live(row) for row in rows])
+    for row, outcome in zip(rows, result.outcomes):
+        row.update((key, value) for key, value in outcome.as_row_annotation().items() if value is not None)
+    stamp_db_persisted_markers(rows)
+    return rows
+
+
+def compact_rows(db, session_id, rows):
+    """In-place compaction of the live transcript into *rows* through ``messages.compact``, stamping the dicts as
+    the agent's commit does (``agent.conversation_compression_archive.commit_compaction``)."""
+    from agent.context_compressor import stamp_db_persisted_markers
+    from agent.conversation_compression_archive import commit_compaction
+
+    commit_compaction(None, db, session_id, rows)
+    stamp_db_persisted_markers(rows)
+
+
+def _persisted(db):
     def persist(rows):
-        db.append_messages_batch(SID, rows)
-        stamp_db_persisted_markers(rows)
-        return rows
+        return append_rows(db, SID, rows)
     return persist
 
 
@@ -46,10 +67,10 @@ def fold_witness(db, leading: str, compacted: bool) -> dict:
 
     ``originals`` maps each optimistic bubble the desktop shows for this turn to the row id and uid
     of its own ORIGINAL stored occurrence (what a correct binding must name, or omit)."""
-    from agent.agent_runtime_helpers import _merge_consecutive_users
-    from agent.context_compressor import stamp_db_persisted_markers
+    from session_rules.turns import _merge_consecutive_users
+    from tests.fixtures.storage_seed import seed_session
 
-    db.create_session(session_id=SID, source='local')
+    seed_session(db, SID, 'local')
     persist = _persisted(db)
     if leading == 'prompt':
         prompt, steer = persist([dict(role='user', content='prompt'),
@@ -64,8 +85,7 @@ def fold_witness(db, leading: str, compacted: bool) -> dict:
     merged, count = _merge_consecutive_users(pair)
     assert count == 1 and len(merged) == 1
     if compacted:
-        db.archive_and_compact(SID, merged)
-        stamp_db_persisted_markers(merged)
+        compact_rows(db, SID, merged)
     tail = persist([dict(role='assistant', content='response'),
                     dict(role='user', content='later steer', display_kind='steer'),
                     dict(role='assistant', content='done')])
@@ -89,13 +109,13 @@ def both_receipts(agent, result) -> dict:
 
 
 def _active_rows(db):
-    return {row['id']: row for row in db.get_messages(SID)}
+    from tests.fixtures.storage_read import transcript_rows
+    return {row['id']: row for row in transcript_rows(db, SID)}
 
 
 @pytest.mark.parametrize('leading,compacted', FOLDS)
 def test_fold_publishes_only_one_to_one_user_occurrences(tmp_path, leading, compacted):
-    from hermes_state import SessionDB
-    db = SessionDB(db_path=tmp_path / 'fold.db')
+    db = storage_handle(tmp_path)
     try:
         w = fold_witness(db, leading, compacted)
         got = both_receipts(w['agent'], w['result'])
@@ -145,7 +165,7 @@ def test_prompt_leading_fold_without_turn_uid_or_as_the_turn_dict_is_not_the_pro
 
 
 class _FaultingStore:
-    """The real SessionDB, with ``get_message_identity`` raising in one receipt phase only. The
+    """The real store, with ``get_message_identity`` raising in one receipt phase only. The
     phase is read from the live call stack, so the test proves which phase actually failed."""
 
     def __init__(self, db, phase: str):
@@ -220,8 +240,7 @@ def _tui_turn(monkeypatch, tmp_path, agent_state: dict, result: dict) -> list:
 
 
 def _fault_witness(tmp_path, phase):
-    from hermes_state import SessionDB
-    db = SessionDB(db_path=tmp_path / 'fault.db')
+    db = storage_handle(tmp_path)
     w = fold_witness(db, 'notice', False)  # the proven shape: it needs both proof and verification reads
     state = dict(vars(w['agent']))
     store = _FaultingStore(db, phase) if phase else db

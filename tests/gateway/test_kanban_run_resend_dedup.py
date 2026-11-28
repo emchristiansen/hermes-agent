@@ -105,7 +105,6 @@ async def _settle(owner, sid, admission_id):
 
 def test_a_resend_after_the_turn_settled_returns_the_original_admission_and_never_reruns(kanban_owner, monkeypatch):
     from gateway.session_kanban import run_task
-    from hermes_state_runtime import list_session_admissions
 
     owner = kanban_owner(_CONFIG)
     authority = owner.authority
@@ -123,8 +122,8 @@ def test_a_resend_after_the_turn_settled_returns_the_original_admission_and_neve
             assert resent['receipt']['admission_id'] == admission_id
             await _drained(authority, sid)
             assert executed == [admission_id], 'a resend must never execute the card again'
-            rows = list_session_admissions(authority.db, session_id=sid, pending_only=False)
-            assert [row['admission_id'] for row in rows] == [admission_id]
+            rows = authority.persistence.admissions.list(session_id=sid, pending_only=False)
+            assert [row.admission_id for row in rows] == [admission_id]
         finally:
             await redial.close()
             await owner.close()
@@ -134,7 +133,6 @@ def test_a_resend_after_the_turn_settled_returns_the_original_admission_and_neve
 
 def test_a_resend_while_the_first_turn_runs_joins_it(kanban_owner, monkeypatch):
     from gateway.session_kanban import run_task
-    from hermes_state_runtime import list_session_admissions
 
     owner = kanban_owner(_CONFIG)
     authority = owner.authority
@@ -154,8 +152,8 @@ def test_a_resend_while_the_first_turn_runs_joins_it(kanban_owner, monkeypatch):
             await _settle(owner, sid, admission_id)
             await _drained(authority, sid)
             assert executed == [admission_id], 'concurrent copies of one attempt run it once'
-            rows = list_session_admissions(authority.db, session_id=sid, pending_only=False)
-            assert [row['admission_id'] for row in rows] == [admission_id]
+            rows = authority.persistence.admissions.list(session_id=sid, pending_only=False)
+            assert [row.admission_id for row in rows] == [admission_id]
         finally:
             gate.set()
             await redial.close()
@@ -169,7 +167,6 @@ def test_a_resend_after_an_owner_side_cut_admits_the_attempt_once(kanban_owner, 
     """The first request died inside the owner (session created and claim marked, no admission yet):
     the resend completes that same attempt, once."""
     from gateway.session_kanban import run_task
-    from hermes_state_runtime import list_session_admissions
 
     owner = kanban_owner(_CONFIG)
     authority = owner.authority
@@ -204,8 +201,8 @@ def test_a_resend_after_an_owner_side_cut_admits_the_attempt_once(kanban_owner, 
             assert again['receipt']['admission_id'] == admission_id
             await _drained(authority, sid)
             assert executed == [admission_id]
-            rows = list_session_admissions(authority.db, session_id=sid, pending_only=False)
-            assert [row['admission_id'] for row in rows] == [admission_id]
+            rows = authority.persistence.admissions.list(session_id=sid, pending_only=False)
+            assert [row.admission_id for row in rows] == [admission_id]
         finally:
             await redial.close()
             await owner.close()

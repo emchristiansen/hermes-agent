@@ -19,8 +19,10 @@ import sys
 import pytest
 
 from gateway.session_contract import SessionRef, Submission
-from hermes_state_runtime import RuntimeStoreError, claim_session_input
-from tests.gateway.test_person_message_redelivery import _drained, _notices, _owner
+from persistence.core.errors import AuthorityRefusal
+from tests.fixtures.storage_holder import raw_holder
+from tests.fixtures.storage_seed import seed_messages, seed_session
+from tests.gateway.test_person_message_redelivery import _drained, _notices, _owner, _read_one, claim_session_input
 from tests.gateway.test_unknown_automation_settles import Peer, _person_head, _runner, _statuses
 
 REDELIVER = 'gateway.admission.redeliver.v1.'
@@ -49,8 +51,8 @@ async def _claimed_head(tmp_path, monkeypatch, executed):
     """Owner 1 admits a person's HEAD and FOLLOWER, claims HEAD and writes its user row (no tool row)."""
     from gateway.session_controls import AuthorityConnection
     store, runner = _runner(tmp_path, monkeypatch, executed)
-    db = store._db
-    db.create_session('s', source='telegram')
+    db = store.persistence
+    seed_session(db, 's', 'telegram')
     first = await _owner(runner, 'owner-1')
     first._schedule = lambda ref: None
     ref = SessionRef('p', 's')
@@ -59,47 +61,46 @@ async def _claimed_head(tmp_path, monkeypatch, executed):
     follower = await first.submit(actor, Submission('follower', ref, {'text': 'FOLLOWER'}, 'queue'))
     claimed = claim_session_input(db, epoch=first.epoch, session_id='s')
     assert claimed['admission_id'] == head_id
-    db.append_message('s', 'user', 'HEAD')
+    seed_messages(db, 's', {'role': 'user', 'content': 'HEAD'})
     return store, runner, first, claimed, follower.admission_id
 
 
 def _reserve(first, claimed, child, *, state):
     """The real owner-side reservation; ``running``: then the real authenticated adoption; ``finished``:
     then the worker's own real ``execution.finish``."""
-    from gateway.session_admission import admission_fingerprint
     from gateway.session_worker_reservation import reserve_admission_worker
-    from hermes_state_runtime import adopt_worker_execution, mutate_worker_execution
+    from persistence.authority.vocabulary import admission_fingerprint
     scope = reserve_admission_worker(first, admission_id=claimed['admission_id'], process=child,
                                      principal_id=claimed['principal_id'], hello=_hello(child))
     identity = {k: v for k, v in scope.items() if k != 'epoch'}
     if state in ('running', 'finished'):
         secret = admission_fingerprint(canonical_target=scope['session_id'],
                                        payload=identity | {'principal': claimed['principal_id']})
-        adopt_worker_execution(first.db, epoch=first.epoch, execution_id=scope['execution_id'],
+        first.persistence.worker_executions.adopt(epoch=first.epoch, execution_id=scope['execution_id'],
                                session_id=scope['session_id'], generation=scope['generation'], adoption_secret=secret)
     if state == 'finished':
-        mutate_worker_execution(first.db, epoch=first.epoch, execution_id=scope['execution_id'],
-                                session_id=scope['session_id'], generation=scope['generation'], sequence=1,
-                                operation='execution.finish', payload={})
+        first.persistence.worker_executions.persist_operation(
+            epoch=first.epoch, execution_id=scope['execution_id'], session_id=scope['session_id'],
+            generation=scope['generation'], sequence=1, operation='execution.finish', payload={})
     return scope
 
 
 def _worker(db, head_id):
-    row = db._read_one('SELECT status, owner_epoch FROM worker_executions WHERE execution_id=?',
+    row = _read_one(db, 'SELECT status, owner_epoch FROM worker_executions WHERE execution_id=?',
                        ('admission-worker:' + head_id,))
     return None if row is None else row[0]
 
 
 def _marker(db, head_id):
-    row = db._read_one('SELECT value FROM state_meta WHERE key=?', (REDELIVER + head_id,))
+    row = _read_one(db, 'SELECT value FROM state_meta WHERE key=?', (REDELIVER + head_id,))
     return None if row is None else json.loads(row[0])
 
 
 def _claim_probe(authority):
     try:
-        return repr(claim_session_input(authority.db, epoch=authority.epoch, session_id='s'))
-    except RuntimeStoreError as exc:
-        return 'RuntimeStoreError:' + exc.reason
+        return repr(claim_session_input(authority.persistence, epoch=authority.epoch, session_id='s'))
+    except AuthorityRefusal as exc:
+        return 'AuthorityRefusal:' + exc.reason
 
 
 def _witness(case, **observed):
@@ -118,23 +119,23 @@ async def test_a_lost_turns_worker_from_before_boot_is_neither_replayed_nor_reti
     child = _inert_child()
     try:
         _reserve(first, claimed, child, state=state)
-        before_boot = _worker(first.db, head_id)
+        before_boot = _worker(first.persistence, head_id)
         second = await _owner(runner, 'owner-2')
-        after_boot = _worker(second.db, head_id)
-        marker = _marker(second.db, head_id)
+        after_boot = _worker(second.persistence, head_id)
+        marker = _marker(second.persistence, head_id)
         await _drained(second)
-        generation = second.db._read_one("SELECT runtime_generation FROM sessions WHERE id='s'")[0]
-        worker_before_probe = dict(second.db._read_one(
+        generation = _read_one(second.persistence, "SELECT runtime_generation FROM sessions WHERE id='s'")[0]
+        worker_before_probe = dict(_read_one(second.persistence,
             'SELECT * FROM worker_executions WHERE execution_id=?', ('admission-worker:' + head_id,)))
         claim = _claim_probe(second)
-        assert dict(second.db._read_one('SELECT * FROM worker_executions WHERE execution_id=?',
+        assert dict(_read_one(second.persistence, 'SELECT * FROM worker_executions WHERE execution_id=?',
                                        ('admission-worker:' + head_id,))) == worker_before_probe
-        assert second.db._read_one("SELECT runtime_generation FROM sessions WHERE id='s'")[0] == generation
+        assert _read_one(second.persistence, "SELECT runtime_generation FROM sessions WHERE id='s'")[0] == generation
         observed = dict(worker_before_boot=before_boot, worker_after_boot=after_boot, marker_after_boot=marker,
-                        executed=list(executed), worker_after_drain=_worker(second.db, head_id),
-                        head=_statuses(second.db)[head_id], follower=_statuses(second.db)[follower_id],
+                        executed=list(executed), worker_after_drain=_worker(second.persistence, head_id),
+                        head=_statuses(second.persistence)[head_id], follower=_statuses(second.persistence)[follower_id],
                         claim_after_drain=claim,
-                        will_run_again_notice=any('will run again' in n for n in _notices(second.db)))
+                        will_run_again_notice=any('will run again' in n for n in _notices(second.persistence)))
     finally:
         observed_exit = _end_child(child)
         store.close_all_db_handles()
@@ -164,7 +165,7 @@ async def test_a_worker_that_appears_after_the_redelivery_was_owed_refuses_the_r
 
     def worker_appears_then_requeue(db, epoch):
         seen['marker_before_requeue'] = _marker(db, head_id)
-        db._execute_write(lambda c: c.execute(
+        raw_holder(db)._execute_write(lambda c: c.execute(
             "INSERT INTO worker_executions(execution_id,session_id,kind,owner_epoch,generation,status,adoption_digest) "
             "VALUES(?,?,'compute',?,?,'running',?)",
             ('admission-worker:' + head_id, 's', first.epoch, claimed['generation'], '0' * 64)))
@@ -176,9 +177,9 @@ async def test_a_worker_that_appears_after_the_redelivery_was_owed_refuses_the_r
         monkeypatch.setattr(redelivery, 'redeliver_recovered_messages', real)
         await _drained(second)
         observed = dict(marker_before_requeue=seen['marker_before_requeue'], queued_by_requeue=seen['queued'],
-                        marker_after_requeue=_marker(second.db, head_id), executed=list(executed),
-                        worker_after_drain=_worker(second.db, head_id), head=_statuses(second.db)[head_id],
-                        follower=_statuses(second.db)[follower_id], claim_after_drain=_claim_probe(second))
+                        marker_after_requeue=_marker(second.persistence, head_id), executed=list(executed),
+                        worker_after_drain=_worker(second.persistence, head_id), head=_statuses(second.persistence)[head_id],
+                        follower=_statuses(second.persistence)[follower_id], claim_after_drain=_claim_probe(second))
     finally:
         store.close_all_db_handles()
     _witness('owe_worker_appears_requeue', **observed)
@@ -190,7 +191,7 @@ async def test_a_worker_that_appears_after_the_redelivery_was_owed_refuses_the_r
     assert observed['worker_after_drain'] == 'running'
     assert observed['head'] == ('unknown', None)
     assert observed['follower'] == ('queued', None)
-    assert observed['claim_after_drain'] == 'RuntimeStoreError:unknown_execution'
+    assert observed['claim_after_drain'] == 'AuthorityRefusal:unknown_execution'
 
 
 @pytest.mark.asyncio
@@ -205,12 +206,12 @@ async def test_a_lost_turn_with_no_worker_or_a_finished_one_still_runs_again(tmp
     try:
         if child is not None:
             _reserve(first, claimed, child, state='finished')
-        before_boot = _worker(first.db, head_id)
+        before_boot = _worker(first.persistence, head_id)
         second = await _owner(runner, 'owner-2')
         await _drained(second)
         observed = dict(worker_before_boot=before_boot, executed=list(executed),
-                        head=_statuses(second.db)[head_id], follower=_statuses(second.db)[follower_id],
-                        will_run_again_notice=any('will run again' in n for n in _notices(second.db)))
+                        head=_statuses(second.persistence)[head_id], follower=_statuses(second.persistence)[follower_id],
+                        will_run_again_notice=any('will run again' in n for n in _notices(second.persistence)))
     finally:
         child_exit = _end_child(child) if child is not None else None
         store.close_all_db_handles()
@@ -240,14 +241,14 @@ async def test_an_owner_stop_settlement_with_a_live_worker_owes_no_redelivery(tm
     child = _inert_child()
     try:
         _reserve(first, claimed, child, state='registered')
-        settled, _ = finish_result(first.db, epoch=first.epoch, row=claimed, response='', outcome='interrupted',
+        settled, _ = finish_result(first.persistence, epoch=first.epoch, row=claimed, response='', outcome='interrupted',
                                    result=_shutdown_capture())
-        marker = _marker(first.db, head_id)
+        marker = _marker(first.persistence, head_id)
         second = await _owner(runner, 'owner-2')
         await _drained(second)
         observed = dict(settled=(settled['status'], settled['outcome']), notice=settled.get('owner_stop_notice'),
                         marker_after_settlement=marker, executed=list(executed),
-                        head=_statuses(second.db)[head_id], follower=_statuses(second.db)[follower_id])
+                        head=_statuses(second.persistence)[head_id], follower=_statuses(second.persistence)[follower_id])
     finally:
         child_exit = _end_child(child)
         store.close_all_db_handles()
@@ -271,15 +272,15 @@ async def test_a_failed_owner_stop_fence_with_a_live_worker_owes_no_redelivery(t
     child = _inert_child()
     try:
         _reserve(first, claimed, child, state='registered')
-        fence = SimpleNamespace(db=first.db, epoch=first.epoch, sessions={},
+        fence = SimpleNamespace(persistence=first.persistence, epoch=first.epoch, sessions={},
                                 pending_results={head_id: _shutdown_capture()})
         fenced = _mark_unknown(fence, claimed)
-        marker = _marker(first.db, head_id)
+        marker = _marker(first.persistence, head_id)
         second = await _owner(runner, 'owner-2')
         await _drained(second)
         observed = dict(fenced=fenced, marker_after_fence=marker, executed=list(executed),
-                        worker_after_drain=_worker(second.db, head_id), head=_statuses(second.db)[head_id],
-                        follower=_statuses(second.db)[follower_id])
+                        worker_after_drain=_worker(second.persistence, head_id), head=_statuses(second.persistence)[head_id],
+                        follower=_statuses(second.persistence)[follower_id])
     finally:
         child_exit = _end_child(child)
         store.close_all_db_handles()
@@ -301,27 +302,28 @@ async def test_unproven_no_worker_turns_stay_excluded(tmp_path, monkeypatch, pro
     executed = []
     store, runner, first, claimed, follower_id = await _claimed_head(tmp_path, monkeypatch, executed)
     head_id = claimed['admission_id']
-    db = first.db
+    db = first.persistence
     if proof == 'tool_intent_without_result':
-        db.append_message('s', 'assistant', None, tool_calls=[{'id': 'c1', 'type': 'function', 'function': {
-            'name': 'terminal', 'arguments': '{"command": "touch effect"}'}}])
+        seed_messages(db, 's', {'role': 'assistant', 'content': None, 'tool_calls': [{
+            'id': 'c1', 'type': 'function', 'function': {'name': 'terminal',
+                                                         'arguments': '{"command": "touch effect"}'}}]})
     elif proof == 'missing_mark':
-        db._execute_write(lambda c: c.execute('DELETE FROM state_meta WHERE key=?',
+        raw_holder(db)._execute_write(lambda c: c.execute('DELETE FROM state_meta WHERE key=?',
                                               ('gateway.admission.claim_mark.v1.' + head_id,)))
     elif proof == 'stale_mark':
-        db._execute_write(lambda c: c.execute(
+        raw_holder(db)._execute_write(lambda c: c.execute(
             'UPDATE state_meta SET value=? WHERE key=?',
             (json.dumps({'epoch': first.epoch, 'generation': claimed['generation'] + 7, 'mark': 0}),
              'gateway.admission.claim_mark.v1.' + head_id)))
     else:
-        db._execute_write(lambda c: c.execute("UPDATE session_admissions SET lineage_json='{not json' "
+        raw_holder(db)._execute_write(lambda c: c.execute("UPDATE session_admissions SET lineage_json='{not json' "
                                               "WHERE admission_id=?", (head_id,)))
     try:
         second = await _owner(runner, 'owner-2')
-        marker = _marker(second.db, head_id)
+        marker = _marker(second.persistence, head_id)
         await _drained(second)
-        observed = dict(marker_after_boot=marker, executed=list(executed), head=_statuses(second.db)[head_id],
-                        follower=_statuses(second.db)[follower_id])
+        observed = dict(marker_after_boot=marker, executed=list(executed), head=_statuses(second.persistence)[head_id],
+                        follower=_statuses(second.persistence)[follower_id])
     finally:
         store.close_all_db_handles()
     _witness('exclusion_' + proof, **observed)

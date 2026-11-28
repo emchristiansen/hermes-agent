@@ -8,7 +8,7 @@ that as "stopped" (``ack_confirmed``), prints that the profile's bots and cron a
 ``restart``, goes on to hot-serve the profile again while this process still holds a live writer into it.
 
 Real here: the initialized multi-profile gateway (``initialize_gateway_runtime``: one authority and registry
-SessionDB per home), the PRODUCTION control listener with its verb table
+store holder per home), the PRODUCTION control listener with its verb table
 (``run_bootstrap._start_gateway_start_control_socket``), the client over the real Unix socket
 (``request_unserve_profile`` / ``request_serve_profile_hot``), the CLI consumer ``profile_lifecycle``,
 ``_unserve_profile`` with authority retirement, the registry close with the native token-writer join,
@@ -31,9 +31,22 @@ from types import SimpleNamespace
 
 import pytest
 
-from tests.gateway.test_profile_store_release import _answer, _external_teardown, _let_go, _unfinished
+from tests.fixtures.storage_holder import raw_holder
+from tests.fixtures.storage_seed import seed_session
+from tests.gateway.test_profile_store_release import (_answer, _external_teardown, _let_go, _queue_input_tokens,
+                                                      _unfinished)
 from tests.gateway.test_session_authorities_multiplex import _reserve_homes
 from tests.gateway.test_shutdown_hosted_room_writers import _contender
+
+
+@pytest.fixture(autouse=True)
+def _voice_modes_in_the_test_home(tmp_path, monkeypatch):
+    """``GatewayRunner._VOICE_MODE_PATH`` is bound from the process home when ``gateway.run`` is first imported; a file
+    collected earlier in the session that imports it at module level binds it outside this test's home, and every
+    ``GatewayRunner()`` here then trips the home I/O guard. Pin it under this test's own directory (local helper until
+    the shared gateway fixtures do it; see the tB log REQUEST)."""
+    from gateway.run import GatewayRunner
+    monkeypatch.setattr(GatewayRunner, '_VOICE_MODE_PATH', tmp_path / 'gateway_voice_mode.json')
 
 SHORT_JOIN = 1.0
 
@@ -78,7 +91,7 @@ def _host(tmp_path, monkeypatch, *, served):
     finally:
         runner._running = False
         for authority in list(getattr(runner, 'session_authorities', None) or []):
-            authority.db.close()
+            authority.persistence.close()
         if server is not None:
             call(server.stop())
         loop.call_soon_threadsafe(loop.stop)
@@ -119,9 +132,11 @@ def _record_requests(monkeypatch):
     return requests
 
 
-def _hold_token_writer(db, sid, tokens):
-    """alpha's token writer thread enters its batch apply and waits there (a live writer of alpha's store)."""
-    db.create_session(sid, source='test')
+def _hold_token_writer(persistence, sid, tokens):
+    """alpha's token writer thread enters its batch apply and waits there (a live writer of alpha's store).
+    Returns (release, original apply, writer thread, the store's registry holder)."""
+    db = raw_holder(persistence)
+    seed_session(persistence, sid, 'test')
     entered, release, original = threading.Event(), threading.Event(), db._apply_token_batch
 
     def held(batch):
@@ -129,9 +144,9 @@ def _hold_token_writer(db, sid, tokens):
         release.wait(120)
         original(batch)
     db._apply_token_batch = held
-    db.queue_token_counts(sid, input_tokens=tokens)
+    _queue_input_tokens(persistence, sid, tokens)
     assert entered.wait(15)
-    return release, original, db._token_writer_thread
+    return release, original, db._token_writer_thread, db
 
 
 def _settled(runner, call):
@@ -154,15 +169,15 @@ def test_a_store_close_that_did_not_finish_is_answered_retained_and_restart_stop
     from gateway.run_runtime import release_profile_home
     from gateway.runtime_ownership import process_ownership
     from hermes_cli import gateway_profile_lifecycle as lifecycle
-    from hermes_state import SessionDB
-    native_stop = SessionDB._stop_token_writer
-    monkeypatch.setattr(SessionDB, '_stop_token_writer',
+    from persistence.sqlite._holder import StoreHolder
+    native_stop = StoreHolder._stop_token_writer
+    monkeypatch.setattr(StoreHolder, '_stop_token_writer',
                         lambda self, join_timeout=10.0: native_stop(self, join_timeout=min(join_timeout, SHORT_JOIN)))
     observed, contenders = {}, []
     with _host(tmp_path, monkeypatch, served=('alpha', 'beta')) as (runner, root, homes, _call):
         home, beta = homes['alpha'], homes['beta']
-        db = runner.session_authorities.for_home(home).db
-        release, original, writer = _hold_token_writer(db, 'late-tokens', 7)
+        release, original, writer, db = _hold_token_writer(
+            runner.session_authorities.for_home(home).persistence, 'late-tokens', 7)
         requests = _record_requests(monkeypatch)
         try:
             _cli_as(monkeypatch, 'alpha', home, root)
@@ -248,8 +263,8 @@ def test_an_unserve_held_at_the_native_join_is_never_confirmed_then_retained(tmp
     observed, contenders = {}, []
     with _host(tmp_path, monkeypatch, served=('alpha',)) as (runner, root, homes, call):
         home = homes['alpha']
-        db = runner.session_authorities.for_home(home).db
-        release, original, writer = _hold_token_writer(db, 'late-tokens', 3)
+        release, original, writer, db = _hold_token_writer(
+            runner.session_authorities.for_home(home).persistence, 'late-tokens', 3)
         try:
             with _external_teardown():
                 started = time.monotonic()
@@ -318,7 +333,7 @@ def test_a_turn_that_outlived_its_stop_is_answered_retained_not_unserved(tmp_pat
     with _host(tmp_path, monkeypatch, served=('alpha',)) as (runner, root, homes, call):
         home = homes['alpha']
         authority = runner.session_authorities.for_home(home)
-        authority.db.create_session('deaf', source='test')
+        seed_session(authority.persistence, 'deaf', 'test')
         authority.sessions['deaf'] = LiveSession(SimpleNamespace(platform=None, user_id='human'), 'route-deaf')
         actor = SessionActor('human', authority.profile_id, frozenset({'session:submit', 'session:control'}), 'cli')
         try:

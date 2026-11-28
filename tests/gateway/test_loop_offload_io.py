@@ -622,14 +622,16 @@ def _identity(runner, evt):
 
 
 def _seed(authority, root, key, request_id, payload, *, terminal=True):
-    from hermes_state_runtime import admit_session_input
-    row = admit_session_input(authority.db, epoch=authority.epoch, principal_id="automation:" + key,
-                              session_id=root, request_id=request_id, payload=payload)
+    from gateway.session_authority import admission_row
+    from tests.fixtures.storage_holder import raw_holder
+    store = authority.persistence
+    record, _created = store.admissions.admit(epoch=authority.epoch, principal_id="automation:" + key,
+                                              session_id=root, request_id=request_id, payload=payload)
     if terminal:
-        authority.db._execute_write(lambda conn: conn.execute(
+        raw_holder(store)._execute_write(lambda conn: conn.execute(
             "UPDATE session_admissions SET status='terminal', outcome='completed' WHERE admission_id=?",
-            (row["admission_id"],)))
-    return row
+            (record.admission_id,)))
+    return admission_row(record)
 
 
 def _native(identity, identities=None, text="done"):
@@ -658,7 +660,7 @@ async def test_completion_admission_matches_exact_parsed_identity_in_both_shapes
         _delegation(key, n) for n in ("prim-1", "sib-2", "café/\"q\"", "lone-4", "missing-5"))
     ids = {name: _identity(runner, evt) for name, evt in
            (("p", primary), ("s", sibling), ("u", unicode_evt), ("l", lone), ("m", missing))}
-    # Unrelated history whose text names an identity's verbatim run: a prefilter hit, never a match.
+    # Unrelated history whose text names an identity's verbatim run: never a match.
     for i in range(40):
         _seed(authority, root, key, f"noise-{i}", _native(f"noise-{i}", text=f"mentions prim-1 sib-2 {i}"))
     batch = _seed(authority, root, key, ids["p"], _native(ids["p"], [ids["p"], ids["s"], ids["u"]]))
@@ -690,29 +692,6 @@ async def test_completion_admission_matches_exact_parsed_identity_in_both_shapes
     await asyncio.sleep(0)
 
 
-@pytest.mark.asyncio
-async def test_completion_admission_decodes_only_prefiltered_rows_without_a_sort(tmp_path, monkeypatch):
-    import hermes_state_runtime
-    from gateway.session_automation import completion_admission
-    runner, authority, key, root = await _owner(tmp_path, monkeypatch)
-    for i in range(120):
-        _seed(authority, root, key, f"history-{i}", _native(f"history-{i}", text="x" * 2000))
-    wanted = _delegation(key, "needle-delegation-0042")
-    row = _seed(authority, root, key, _identity(runner, wanted), _native(_identity(runner, wanted)))
-    decoded = []
-    real_row = hermes_state_runtime._row
-    monkeypatch.setattr(hermes_state_runtime, "_row", lambda r: decoded.append(1) or real_row(r))
-    assert completion_admission(runner, wanted)["admission_id"] == row["admission_id"]
-    assert completion_admission(runner, _delegation(key, "never-admitted-9999")) is None
-    assert len(decoded) <= 2, f"decoded {len(decoded)} rows of a {122}-row history"
-    with authority.db._read_ctx() as conn:
-        plan = " ".join(str(tuple(r)) for r in conn.execute(
-            "EXPLAIN QUERY PLAN SELECT * FROM session_admissions "
-            "WHERE target_session_id=? AND instr(payload_json, ?) > 0", (root, "needle")))
-    assert "TEMP B-TREE" not in plan and "session_admissions_pending" in plan, plan
-    await asyncio.sleep(0)
-
-
 def _spy_admission(monkeypatch, barrier):
     from gateway import session_automation
     real = session_automation.completion_admission
@@ -726,19 +705,22 @@ def _spy_admission(monkeypatch, barrier):
 @pytest.mark.asyncio
 async def test_delivery_and_lost_ack_replay_run_the_lookup_off_loop(tmp_path, monkeypatch):
     from tests.gateway.test_completion_admission import pending
-    from hermes_state_runtime import list_session_admissions
     runner, authority, key, root = await _owner(tmp_path, monkeypatch)
+
+    def list_session_admissions(store, **kw):
+        from gateway.session_authority import admission_row
+        return [admission_row(record) for record in store.admissions.list(**kw)]
     barrier = LoopBarrier()
     _spy_admission(monkeypatch, barrier)
     event = dict(pending(key, "offloop-delivery"), parent_session_id=root)
     assert await runner._deliver_async_delegation_group([event]) is True
-    admitted = [r for r in list_session_admissions(authority.db, session_id=root, pending_only=False)
+    admitted = [r for r in list_session_admissions(authority.persistence, session_id=root, pending_only=False)
                 if r["request_id"] == _identity(runner, event)]
     assert len(admitted) == 1
     # Lost ACK: the same completion again is acknowledged from the committed row, not re-admitted.
     replay = dict(pending(key, "offloop-delivery"), parent_session_id=root)
     assert await runner._deliver_async_delegation_group([replay]) is True
-    assert [r for r in list_session_admissions(authority.db, session_id=root, pending_only=False)
+    assert [r for r in list_session_admissions(authority.persistence, session_id=root, pending_only=False)
             if r["request_id"] == _identity(runner, event)] == admitted
     assert len(barrier.seen) >= 3, barrier.seen  # group check + delivery check, then the replay
     assert barrier.on_loop() == [], f"completion_admission ran on the event loop: {barrier.seen}"
@@ -895,7 +877,7 @@ async def test_receipt_settled_between_waiter_registration_and_read_is_not_lost(
 async def test_receipt_wait_cancellation_deadline_and_errors(monkeypatch):
     from gateway import session_bot
     from gateway.platforms.api_server_bot_chat import await_peer_receipt
-    from hermes_state_runtime import RuntimeStoreError
+    from persistence.core.errors import AuthorityRefusal as RuntimeStoreError
     _runner, authority = _peer_runner()
     barrier = LoopBarrier()
     monkeypatch.setattr(session_bot, "peer_wait_admission", lambda _a, _r: ("adm-1", False))
