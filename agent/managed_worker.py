@@ -806,7 +806,7 @@ def _flushed(store, result):
         store.flush_token_counts()
     except Exception as exc:
         logger.exception('managed worker usage flush failed')
-        from hermes_state_errors import classify_persistence_error
+        from persistence.sqlite._state.errors import classify_persistence_error
         return {**result, 'completed': False, 'failed': True,
                 'error': 'session storage could not be written: ' + (str(exc) or type(exc).__name__),
                 'turn_exit_reason': 'session_persistence_failed',

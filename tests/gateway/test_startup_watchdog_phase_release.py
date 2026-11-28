@@ -161,7 +161,7 @@ class TestScopedLeaseRelease:
 
 class TestRuntimeApiAttribution:
     def test_runtime_api_steps_log_begin_end_per_profile(self, monkeypatch, caplog):
-        from gateway import run_api, run_runtime
+        from gateway import run_api, run_runtime, run_runtime_listener
 
         async def fake_start_gateway_api(runner):
             return SimpleNamespace(api_origin="http://127.0.0.1:0")
@@ -180,10 +180,14 @@ class TestRuntimeApiAttribution:
         monkeypatch.setattr(run_api, "start_gateway_api", fake_start_gateway_api)
         monkeypatch.setattr(run_runtime, "_authorities", lambda r: authorities)
         monkeypatch.setattr(run_runtime, "_recover_profile_bot_mailbox", fake_recover)
+        # The attribution names each authority's store: here the fixture's path stands in for its scope.
+        monkeypatch.setattr("gateway.session_persistence.authority_persistence",
+                            lambda authority: SimpleNamespace(scope=authority.db.db_path))
+        monkeypatch.setattr("persistence_assembly.store_location", lambda scope: scope)
 
         caplog.set_level(logging.INFO, logger="hermes_startup_watchdog")
         arm_startup_watchdog(timeout_s=30.0)
-        asyncio.run(run_runtime.start_gateway_runtime_api(runner))
+        asyncio.run(run_runtime_listener.start_gateway_runtime_api(runner))
 
         assert recovered == ["/h", "/h/profiles/b"]
         messages = _messages(caplog)

@@ -52,18 +52,23 @@ class _FakePage:
         self.fill_result = {"filled": 1, "written": 1, "roles": ["current-password"]}
 
     def focus_page(self, origin: str, accept=None) -> dict:
-        return {"ok": bool(origin) and normalize_origin(self.href) == origin, "url": self.href}
+        return {"ok": bool(origin) and normalize_origin(self.href) == origin, "url": self.href, "session_id": "S1"}
 
-    def evaluate_runtime(self, expression: str, **_) -> dict:
+    def current_page_session(self) -> str:
+        return "S1"
+
+    def evaluate_runtime(self, expression: str, *, session_id=None, **kwargs) -> dict:
         from agent.vault_login_classifier import PAGE_CLOCK_JS
 
-        if expression == PAGE_CLOCK_JS:  # the page-clock read before the fill script
+        if expression == PAGE_CLOCK_JS:  # the page-clock read before inspection and before the fill script
             return {"ok": True, "result": json.dumps({"timeOrigin": 1.0, "now": 0.0})}
         if expression.strip() == "window.location.href":
             return {"ok": True, "result": self.href}
-        if "expectedOrigin" in expression:  # the fill script (build_fill_js)
+        if "let filled = 0" in expression:  # the fill script (build_fill_js)
             self.writes.append(expression)
             return {"ok": True, "result": json.dumps(self.fill_result)}
+        if '"landed"' in expression:  # the read-back (build_fill_verify_js): the page kept the value
+            return {"ok": True, "result": json.dumps({"landed": 1, "reverted": 0, "missing": []})}
         return {"ok": True, "result": json.dumps(self.controls)}  # input inspection
 
 

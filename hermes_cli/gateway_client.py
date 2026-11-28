@@ -345,7 +345,8 @@ async def connect_gateway(endpoint=None, subject=None, ready_timeout=None, *, ma
     from websockets.asyncio.client import connect
     from websockets.exceptions import InvalidMessage
     from hermes_constants import get_hermes_home
-    from hermes_cli.gateway_runtime import attachable, ensure_gateway_runtime, gateway_profile_home
+    from hermes_cli.gateway_runtime import (attachable, ensure_gateway_runtime, gateway_profile_home,
+                                           run_elsewhere_verdict)
     from hermes_cli.gateway_runtime_discovery import DiscoveryError
     from urllib.parse import urlsplit
 
@@ -362,13 +363,14 @@ async def connect_gateway(endpoint=None, subject=None, ready_timeout=None, *, ma
         url = remote
     else:
         # A per-task overlay home is served by the profile its symlinked lock names (#138949).
+        refused = run_elsewhere_verdict(get_hermes_home())  # as given: resolving may lead out of the root
         home = gateway_profile_home(get_hermes_home())
         # A client's own start: the daemon it may launch ends itself once idle (no client, adapter,
         # cron/kanban work or admission), and the next client starts a fresh one.
         # ``ready_timeout`` bounds the ensure, which runs on in its thread even once this await is
         # cancelled (and the process cannot exit before it ends); default: its own deadline.
         bound = {} if ready_timeout is None else {"timeout": ready_timeout}
-        result = await asyncio.to_thread(ensure_gateway_runtime, home, idle_exit=True, **bound)
+        result = refused or await asyncio.to_thread(ensure_gateway_runtime, home, idle_exit=True, **bound)
         if not attachable(result) or (_REFUSE_RESTART_WAIT.get() and result.state != "ready"):
             detail = getattr(result, "detail", None)
             if result.reason_code == "runtime_exited" and detail:

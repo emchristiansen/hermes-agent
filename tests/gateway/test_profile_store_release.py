@@ -54,7 +54,7 @@ def _external_teardown():
 
 
 def _unfinished(home):
-    from hermes_state import unsettled_closes
+    from persistence.sqlite._holder import unsettled_closes
     return [p for p in unsettled_closes() if p.startswith(str(home) + os.sep)]
 
 
@@ -67,7 +67,7 @@ def test_a_token_writer_that_outlives_unserve_keeps_the_profile_owned(tmp_path, 
     that finishes lets the same release go ahead (contender ACQUIRED)."""
     from gateway.run_runtime import release_profile_home
     from gateway.runtime_ownership import process_ownership
-    import hermes_state_registry as registry
+    import persistence.sqlite._registry as registry
     observed, contenders = {}, []
     with _gateway(tmp_path, monkeypatch, served=('alpha', 'beta')) as (runner, homes, call):
         home, beta = homes['alpha'], homes['beta']

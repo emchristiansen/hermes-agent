@@ -7,11 +7,9 @@ policy's delegation caps. The child then persists through the ordinary ``worker.
 under its own claim. Expected refusals (caps, draining) are receipts, not errors: an error would
 leave the parent's journal pending and refuse every later write of its turn.
 """
-import secrets
-from functools import partial
-
-from hermes_state_runtime import RuntimeStoreError, apply_worker_receipt
-from hermes_state_runtime_workers import CHILD_SEPARATOR, ChildOwnership, child_ownership, descendant_range, execution_lineage
+from gateway.session_persistence import authority_persistence
+from persistence.core.errors import AuthorityRefusal
+from persistence.workers.delegations import WorkerDelegationPayload
 
 _DEFAULTS = {'max_concurrent_children': 10, 'max_spawn_depth': 1}
 
@@ -27,11 +25,9 @@ def delegation_limits(authority, execution_id, session_id):
     """``(max_concurrent_children, max_spawn_depth)`` from the root conversation's frozen policy
     (the profile's config for a session with no local policy), never from the asking worker."""
     from gateway.session_policy import policy_for_source, profile_config
-    with authority.db._read_ctx() as conn:
-        lineage = execution_lineage(conn, execution_id)
-    if not lineage or lineage[-1]['kind'] == 'child':
-        raise RuntimeStoreError('admission_conflict')
-    session_id = lineage[-1]['session_id']
+    # The root from the stored child edges, never the id's spelling (a retained compute root may contain the
+    # separator); a lineage that does not end at a root refuses ``admission_conflict``.
+    session_id = authority_persistence(authority).worker_executions.execution_root_session(execution_id=execution_id)
     live = authority.sessions.get(authority.logical_owner(session_id))
     policy = policy_for_source(authority.runner, live.source) if live is not None else None
     config = policy.config(authority) if policy is not None else profile_config(authority)
@@ -39,63 +35,31 @@ def delegation_limits(authority, execution_id, session_id):
     return _limit(section, 'max_concurrent_children'), _limit(section, 'max_spawn_depth')
 
 
-def reserve_child_execution(db, conn, session_id, payload, *, epoch, execution_id, identity, principal, limits, refused):
-    from hermes_state_ids import new_session_id
-    from hermes_state_keys import admission_fingerprint
-    from hermes_state_runtime import _secret_digest
-    from hermes_state_worker_lifecycle import insert_session_row_in_transaction
-    secret = payload.get('secret') if isinstance(payload, dict) else None
-    if set(payload) != {'secret'} or not isinstance(secret, str) or not 16 <= len(secret) <= 256:
-        raise RuntimeStoreError('invalid_params')
-    max_children, max_depth = limits
-    prefix = execution_id + CHILD_SEPARATOR
-    lineage = execution_lineage(conn, execution_id)
-    if not lineage or lineage[-1]['kind'] == 'child':
-        return {'refused': 'admission_conflict'}
-    candidates = conn.execute("SELECT execution_id FROM worker_executions WHERE execution_id>=? AND execution_id<? "
-                              "AND instr(substr(execution_id,?),'/')=0 AND status!='terminal'",
-                              (*descendant_range(execution_id), len(prefix) + 1)).fetchall()
-    live = 0
-    for (candidate,) in candidates:
-        if child_ownership(conn, candidate, execution_id) is not ChildOwnership.FOREIGN:
-            live += 1
-    if refused is None and len(lineage) > max_depth:
-        refused = 'delegation_depth_exceeded'
-    if refused is None and live >= max_children:
-        refused = 'delegation_capacity'
-    if refused is not None:
-        return {'refused': refused}
-    parent = conn.execute('SELECT profile_name FROM sessions WHERE id=?', (session_id,)).fetchone()
-    child_sid, child_eid = new_session_id(), prefix + secrets.token_hex(8)
-    insert_session_row_in_transaction(db, conn, child_sid, 'subagent', model_config={'_delegate_from': session_id},
-                                      parent_session_id=session_id, profile_name=parent['profile_name'])
-    scope = dict(identity, session_id=child_sid, execution_id=child_eid, generation=0, secret=secret)
-    claim = admission_fingerprint(canonical_target=child_sid, payload=scope | {'principal': principal})
-    conn.execute("INSERT INTO worker_executions(execution_id,session_id,kind,owner_epoch,generation,status,adoption_digest) "
-                 "VALUES(?,?,'child',?,0,'running',?)", (child_eid, child_sid, epoch, _secret_digest(claim)))
-    return {'child': {'session_id': child_sid, 'execution_id': child_eid, 'generation': 0}}
-
-
 async def worker_child_request(connection, ref, params):
     """worker.persist ``child.reserve``: the parent's full claim and assignment are verified first."""
     import asyncio
     from gateway.session_worker import _SCOPE, verified_worker_claim
     if set(params) != _SCOPE | {'epoch', 'sequence', 'operation', 'payload'}:
-        raise RuntimeStoreError('invalid_params')
+        raise AuthorityRefusal('invalid_params')
     await verified_worker_claim(connection, ref, params)
     authority = connection.authority
+    workers = authority_persistence(authority).worker_executions
 
     def reserve():
         refused, limits = None, (0, 0)
         try:
             authority._require_admission_open()
             limits = delegation_limits(authority, params['execution_id'], params['session_id'])
-        except RuntimeStoreError as exc:
+        except AuthorityRefusal as exc:
             refused = exc.reason
-        handler = partial(reserve_child_execution, epoch=params['epoch'], execution_id=params['execution_id'],
-                          identity={key: params[key] for key in ('profile_id', 'pid', 'birth')},
-                          principal=connection.actor.subject, limits=limits, refused=refused)
-        return apply_worker_receipt(authority.db, **{key: params[key] for key in (
-            'epoch', 'execution_id', 'session_id', 'generation', 'sequence', 'operation', 'payload')},
-            handlers={'child.reserve': handler})
+        reservation = workers.reserve_child(
+            **{key: params[key] for key in ('epoch', 'execution_id', 'session_id', 'generation', 'sequence',
+                                            'profile_id', 'pid', 'birth')},
+            secret=WorkerDelegationPayload(params['payload']), principal=connection.actor.subject,
+            max_concurrent_children=limits[0], max_spawn_depth=limits[1], refused=refused)
+        child = reservation.child
+        if child is None:
+            return {'refused': reservation.refused}
+        return {'child': {'session_id': child.session_id, 'execution_id': child.execution_id,
+                          'generation': child.generation}}
     return await asyncio.to_thread(reserve)

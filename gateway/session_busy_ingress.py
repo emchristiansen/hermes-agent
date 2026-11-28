@@ -21,7 +21,7 @@ import logging
 
 from gateway.run_notifications_offload import owned_offload
 from gateway.session_contract import SessionRef
-from hermes_state_runtime import RuntimeStoreError, list_session_admissions
+from persistence.core.errors import AuthorityRefusal
 
 logger = logging.getLogger(__name__)
 
@@ -47,7 +47,7 @@ async def is_message(authority, ref, row):
             live = authority.sessions[ref.session_id]
             await check_native_route(authority.runner, payload, authority.physical_target(ref), live.source,
                                      authority.runner._adapter_for_source(live.source))
-    except RuntimeStoreError:
+    except AuthorityRefusal:
         return False
     return True
 
@@ -81,7 +81,11 @@ async def _pass(authority, ref, live):
         if agent is None or ref.session_id in getattr(authority, '_managed_workers', {}):
             return  # idle (the drain runs them), no agent yet (adoption runs this again), or a managed worker
         # Claim completion or pass cancellation cannot relinquish a physical DB read.
-        rows = await owned_offload(authority.runner, list_session_admissions, authority.db, session_id=ref.session_id)
+        from gateway.session_authority import admission_row
+        from gateway.session_persistence import authority_persistence
+        records = await owned_offload(authority.runner, authority_persistence(authority).admissions.list,
+                                      session_id=ref.session_id)
+        rows = [admission_row(record) for record in records]
         # A mark goes only on evidence about its own row (claimed by the drain, or handed to a transfer):
         # this read may predate an admission whose mark was recorded while it was in flight.
         live.adoption_steers -= {row['admission_id'] for row in rows if row['status'] != 'queued'}
@@ -96,7 +100,7 @@ async def _pass(authority, ref, live):
             try:
                 live.adoption_steers.discard(row['admission_id'])
                 await transfer(authority, ref, row, generation)
-            except RuntimeStoreError as exc:
+            except AuthorityRefusal as exc:
                 if exc.reason == 'admission_started':
                     continue  # the drain claimed it first: it runs as its own turn
                 if exc.reason in {'session_idle', 'stale_generation', 'steer_unavailable'}:

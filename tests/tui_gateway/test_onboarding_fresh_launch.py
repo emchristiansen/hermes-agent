@@ -12,9 +12,10 @@ from pathlib import Path
 import pytest
 
 from agent import onboarding_record
-from agent.onboarding_flow import PENDING, Answered, Facts, Shown, is_active
+from session_rules.onboarding_flow import PENDING, Answered, Facts, Shown, is_active
 from agent.onboarding_text import CHAT_TITLE
 from hermes_cli.config import read_user_config_raw
+from persistence.conversation.messages import NewMessage
 from tui_gateway import server, server_requests
 
 FACTS = Facts(os="macos", arch="arm64", machine_kind="Mac", plugins=())
@@ -44,7 +45,8 @@ def client(root, monkeypatch):
 
     def submit(rid, params):
         calls.append(("submit", params))
-        server._get_db().append_message(params["session_id"].removeprefix("rt-"), "user", params["text"])
+        server._get_db().messages.append(params["session_id"].removeprefix("rt-"),
+                                         NewMessage(role="user", content=params["text"]))
         return {"result": {"status": "streaming"}}
 
     monkeypatch.setitem(server._methods, "session.resume", resume)
@@ -71,14 +73,14 @@ def _run_flag(root: Path) -> bool:
     return read_user_config_raw(root / "config.yaml")["onboarding"]["run"]
 
 
-def _quit_mid_run(db, old: str) -> list[dict]:
+def _quit_mid_run(db, old: str) -> tuple:
     """The user got past the name card and talked in the chat, then quit the app; returns its messages."""
-    onboarding_record.advance(db, old, Shown("name"))
-    onboarding_record.advance(db, old, Answered("name", {"name": "Sid"}))
-    db.append_message(old, "assistant", "Hi! What should I call you?")
-    db.append_message(old, "user", "Call me Sid.")
-    db.append_message(old, "assistant", "Nice to meet you, Sid. Want to pick a theme next?")
-    messages = db.get_messages(old)
+    onboarding_record.advance(db, old, Shown("name"), persistence=db)
+    onboarding_record.advance(db, old, Answered("name", {"name": "Sid"}), persistence=db)
+    db.messages.append(old, NewMessage(role="assistant", content="Hi! What should I call you?"))
+    db.messages.append(old, NewMessage(role="user", content="Call me Sid."))
+    db.messages.append(old, NewMessage(role="assistant", content="Nice to meet you, Sid. Want to pick a theme next?"))
+    messages = db.messages.read_transcript(old)
     assert len(messages) == 4  # the hidden opening the start stored, then the dialogue
     return messages
 
@@ -87,26 +89,26 @@ def test_a_new_launch_keeps_the_unfinished_chat_and_starts_over_at_the_name_beat
     first = _start({"fresh_launch": True})
     old = first["stored_session_id"]
     db = server._get_db()
-    old_title = db.get_session(old)["title"]
+    old_title = db.sessions.get(old).title
     messages = _quit_mid_run(db, old)
-    assert onboarding_record.load(db, old)["beats"]["name"] != PENDING
+    assert onboarding_record.load(db, old, persistence=db)["beats"]["name"] != PENDING
 
     again = _start({"fresh_launch": True})
     new = again["stored_session_id"]
 
     assert new != old and again["resumed"] is False and again["run_id"] != first["run_id"]
     # The old chat and every message in it stay; its run ended as replaced, and every window was told.
-    assert db.get_session(old) is not None and db.get_messages(old) == messages
-    old_record = onboarding_record.load(db, old)
+    assert db.sessions.get(old) is not None and db.messages.read_transcript(old) == messages
+    old_record = onboarding_record.load(db, old, persistence=db)
     assert old_record["ended_by"] == "replaced" and not is_active(old_record)
     assert [(e["run_id"], e["stored_session_id"], e["outcome"]) for e in ended] == [
         (first["run_id"], old, "replaced")]
-    record = onboarding_record.load(db, new)
-    assert onboarding_record.open_session_ids(db) == [new] and record["beats"]["name"] == PENDING
+    record = onboarding_record.load(db, new, persistence=db)
+    assert onboarding_record.open_session_ids(db, persistence=db) == [new] and record["beats"]["name"] == PENDING
     # The fresh chat plays the opening again; the kept chat keeps its title, the new one is next in the lineage.
     assert [kind for kind, _ in client] == ["resume", "submit", "resume", "submit"]
-    assert old_title == CHAT_TITLE and db.get_session(old)["title"] == old_title
-    assert db.get_session(new)["title"] == f"{CHAT_TITLE} #2"
+    assert old_title == CHAT_TITLE and db.sessions.get(old).title == old_title
+    assert db.sessions.get(new).title == f"{CHAT_TITLE} #2"
     assert _run_flag(root) is True
     # The old run is never resumed: a second window or a reconnect gets the new one.
     resumed = _start()
@@ -132,7 +134,7 @@ def test_a_new_launch_closes_the_unfinished_chat_still_live_here_and_withdraws_i
     closed, events = [], []
     monkeypatch.setitem(server._sessions, "rt-live", {"session_key": old})
     monkeypatch.setattr(server, "_close_session_by_id",
-                        lambda sid, **kw: closed.append((sid, kw, server._get_db().get_session(old) is not None)))
+                        lambda sid, **kw: closed.append((sid, kw, server._get_db().sessions.get(old) is not None)))
     monkeypatch.setattr(server_requests, "_answerable", lambda _sid: True)
     monkeypatch.setattr(server_requests, "_write", lambda frame: None)
     monkeypatch.setattr(server_requests, "_emit", lambda kind, sid, payload: events.append((kind, sid, payload)))
@@ -148,8 +150,8 @@ def test_a_new_launch_closes_the_unfinished_chat_still_live_here_and_withdraws_i
 
     assert closed == [("rt-live", {"end_reason": "onboarding_restart"}, True)]
     assert reply == [None] and [(kind, sid) for kind, sid, _ in events] == [("request.cancel", "rt-live")]
-    assert db.get_messages(old) == messages
-    assert onboarding_record.load(db, old)["ended_by"] == "replaced"
+    assert db.messages.read_transcript(old) == messages
+    assert onboarding_record.load(db, old, persistence=db)["ended_by"] == "replaced"
     assert [e["outcome"] for e in ended] == ["replaced"]
 
 
@@ -158,15 +160,15 @@ def test_a_new_launch_keeps_a_chat_a_turn_still_writes_and_ends_its_run_as_repla
     db = server._get_db()
     messages = _quit_mid_run(db, old)
     holder = f"pid={os.getpid()}:turn=onboarding-test"
-    assert db.try_acquire_session_turn_lease(old, holder, ttl_seconds=300.0)
+    assert db.coordination.try_acquire_turn_lease(session_id=old, holder=holder, ttl_seconds=300.0)
     try:
         new = _start({"fresh_launch": True})["stored_session_id"]
     finally:
-        db.release_session_turn_lease(old, holder)
+        db.coordination.release_turn_lease(session_id=old, holder=holder)
 
-    assert new != old and db.get_messages(old) == messages
-    assert onboarding_record.load(db, old)["ended_by"] == "replaced"
-    assert onboarding_record.open_session_ids(db) == [new]
+    assert new != old and db.messages.read_transcript(old) == messages
+    assert onboarding_record.load(db, old, persistence=db)["ended_by"] == "replaced"
+    assert onboarding_record.open_session_ids(db, persistence=db) == [new]
     assert [(e["stored_session_id"], e["outcome"]) for e in ended] == [(old, "replaced")]
 
 
@@ -179,11 +181,11 @@ def test_deleting_a_kept_chat_or_the_new_run_by_hand_still_deletes(root, client,
     # The kept chat is an ordinary chat now: the user can still delete it; its run already ended.
     assert server.handle_request({"jsonrpc": "2.0", "id": 9, "method": "session.delete",
                                   "params": {"session_id": old}})["result"] == {"deleted": old}
-    assert db.get_session(old) is None and db.get_messages(old) == []
+    assert db.sessions.get(old) is None and db.messages.read_transcript(old) == ()
     assert [e["outcome"] for e in ended] == ["replaced"]
     # Deleting the chat of the run in progress ends it (deleted) and tells every window, as before.
     assert server.handle_request({"jsonrpc": "2.0", "id": 10, "method": "session.delete",
                                   "params": {"session_id": new}})["result"] == {"deleted": new}
-    assert db.get_session(new) is None
+    assert db.sessions.get(new) is None
     assert [(e["stored_session_id"], e["outcome"]) for e in ended] == [(old, "replaced"), (new, "deleted")]
-    assert onboarding_record.active_session_id(db) is None and _run_flag(root) is False
+    assert onboarding_record.active_session_id(db, persistence=db) is None and _run_flag(root) is False

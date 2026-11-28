@@ -90,17 +90,12 @@ def _find_session_id(platform: str, chat_id: str, thread_id: Optional[str] = Non
     """
     probes = (str(thread_id),) if thread_id is not None else ("1", "", str(chat_id))
     try:
-        from hermes_state_registry import acquire, release_or_close
-        db = acquire()
-        try:
-            finder = getattr(db, "find_session_by_origin", None)
-            if callable(finder):
-                for probe in probes:
-                    session_id = finder(platform=platform, chat_id=chat_id, thread_id=probe, user_id=user_id)
-                    if session_id:
-                        return str(session_id)
-        finally:
-            release_or_close(db)
+        from persistence_assembly import open_persistence, profile_scope
+        with open_persistence(profile_scope()) as store:
+            for probe in probes:
+                session_id = store.routing.session_for_origin(platform=platform, chat_id=chat_id, thread_id=probe, user_id=user_id)
+                if session_id:
+                    return str(session_id)
     except Exception as e:
         logger.debug("Mirror state.db session lookup failed: %s", e)
 
@@ -149,13 +144,12 @@ def _append_to_sqlite(session_id: str, message: dict) -> None:
     exception reaches it — swallowing it here made every failed write look mirrored (#10130).
     """
     from agent.message_metadata import DELIVERY_MIRROR
-    from hermes_state_registry import acquire, release_or_close
+    from persistence.conversation.messages import NewMessage
+    from persistence_assembly import open_persistence, profile_scope
 
-    db = acquire()
-    try:
+    with open_persistence(profile_scope()) as store:
         # The provenance survives as display metadata (never sent to a model): the destination's conversation did
         # not write this row, so it is no evidence that a turn there built a prompt (agent/home_guidance.py).
-        db.append_message(session_id=session_id, role=message.get("role", "assistant"), content=message.get("content"),
-                          display_metadata={DELIVERY_MIRROR: message.get("mirror_source") or "unknown"})
-    finally:
-        release_or_close(db)
+        store.messages.append(session_id, NewMessage(
+            role=message.get("role", "assistant"), content=message.get("content"),
+            display_metadata={DELIVERY_MIRROR: message.get("mirror_source") or "unknown"}))

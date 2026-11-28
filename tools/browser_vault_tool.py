@@ -5,7 +5,7 @@ One model-facing tool, ``browser_vault``, deferred behind tool_search (only its 
 paid per request) and available wherever a browser is. Its actions:
 
 - ``list``  → handles + metadata (for logins this includes the
-  identifier — it is NOT a secret; the agent types it itself). Passwords are
+  identifier — it is NOT a secret; ``fill`` types it with the password). Passwords are
   never returned.
 - ``fill``  → server-side fill of the CURRENT page from a vault
   handle: the password field for logins, card fields for payment items (after
@@ -15,7 +15,8 @@ paid per request) and available wherever a browser is. Its actions:
   the field is chosen by the ported login-control classifier, injection runs
   exclusively over the supervisor CDP WebSocket (never argv), in an isolated world created for the command — or, for a plugin browser with no CDP
   endpoint, through its registered ``BrowserPageBackend`` (Camofox's REST evaluate) — and the tool
-  result reports only ``{filled_fields, kind, origin, success}`` — the
+  result reports only ``{filled_fields, kind, origin, success}`` (a login also says whether its
+  identifier was filled, ``identifier_filled``) — the
   password never appears in tool results, logs, or the session DB, and its
   exact bytes are registered with the browser-result redaction boundary so
   no later browser tool call can echo them back to the model.
@@ -29,12 +30,15 @@ autofill (kernel-login-autofill.ts / fill_from_vault.ts).
 
 from __future__ import annotations
 
-import contextlib
-import contextvars
 import json
+import re
 import secrets
 import logging
-from typing import Any, Dict, Optional
+import time
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass
+from typing import Any, Dict, Iterator, Optional
 
 from tools.browser_vault_context import plugin_errors_as_refusal, saved_origins, snapshot_refusal, write_backend_code
 
@@ -61,11 +65,11 @@ def _check_vault_available() -> bool:
 
 # Set by ``supervisor_only()``: every page access goes through the task's registered supervisor and
 # nothing else, never a session attached on demand, a plugin page backend or the preview page.
-_SUPERVISOR_ONLY: contextvars.ContextVar[bool] = contextvars.ContextVar("vault_supervisor_only", default=False)
+_SUPERVISOR_ONLY: ContextVar[bool] = ContextVar("vault_supervisor_only", default=False)
 
 
-@contextlib.contextmanager
-def supervisor_only():
+@contextmanager
+def supervisor_only() -> Iterator[None]:
     """Confine vault page access to the registered supervisor (``hermes vault fill``): no session attached on
     demand, no plugin page backend, no preview page. A missing or failing supervisor is a refusal."""
     token = _SUPERVISOR_ONLY.set(True)
@@ -78,6 +82,54 @@ def supervisor_only():
 # A secret-bearing script runs inside this wrapper on a page backend, so a page exception is answered
 # in-page and its message (which may quote the script) never reaches the backend's error path or logs.
 _PAGE_FILL_FAILED = {"hermes_vault_eval_failed": True}
+# Null-prototype like every vault verdict (see ``agent.vault_login_classifier._ORIGIN_GUARD_JS``).
+_PAGE_FILL_FAILED_JS = "{ __proto__: null, hermes_vault_eval_failed: true }"
+
+# Read-back pacing. A framework commits on its own schedule, so one read is a guess: 500 ms (~30
+# frames) is where a real commit has happened or is not coming. Polling beats a single sleep because a
+# mask or a late revert can write the value twice.
+# The read-back is a sample, so a revert shorter than the gap between two samples is not seen. 10 ms
+# is under one frame; on a remote browser the CDP round trip is the real gap. A watcher inside the page
+# would not close it: an input listener never fires on a programmatic revert, MutationObserver does not
+# see the value property, a value-setter hook fights React's own tracker on that property, and a script
+# that waits needs a backend that awaits promises (a plugin page backend's evaluate does not promise
+# to) and a page whose timers run (a background tab's run about once a second). So every vault script
+# answers synchronously, and the supervisor runs them without ``awaitPromise``: an awaited result is
+# resolved through the page's own ``then``, which a page can define on ``Object.prototype``.
+_FILL_VERIFY_INTERVAL_S = 0.01
+_FILL_VERIFY_CEILING_S = 0.5
+# A value counts as kept only once every field has read back right for this long without a miss:
+# a framework can show the value for a frame and revert it on its next commit.
+_FILL_VERIFY_STABLE_S = 0.2
+
+@dataclass(frozen=True)
+class _Pin:
+    """The page channel a running vault operation checked its origin on: the plugin page backend
+    (``page``), or the CDP supervisor (``page`` None) on page session ``session``."""
+
+    page: Any
+    session: Optional[str]
+
+
+# The channel the running fill or enter_code validated. Every script of it goes there: the
+# inspection, the write, each focus check, the read-back that carries the expected values, and the
+# cleanup. The supervisor refuses a session it has moved off (focus_page, a reconnect), and
+# ``_eval_channel`` refuses once ``_page_backend`` names another channel, so no script runs on a page
+# the operation never inspected. None = no operation is running.
+_fill_pin: ContextVar[Optional[_Pin]] = ContextVar("vault_fill_pin", default=None)
+
+_MOVED = {"success": False, "error_type": "supervisor_required",
+          "error": "The browser moved to another tab or is reconnecting since the page origin was checked. "
+                   "Nothing was written; retry in a moment."}
+# The same move refused at a keystroke: by then the JS write (the password) and any earlier keys are on
+# the page the origin check passed, so only what is left is withheld.
+_MOVED_WHILE_TYPING = ("The browser moved to another tab or is reconnecting since the page origin was checked. "
+                       "Nothing further was typed; retry in a moment.")
+
+# Per-key pacing for a masked field. A mask processes keystrokes as they arrive, so a value typed
+# one character at a time (60 ms apart, roughly a fast human) survives where a bulk insert loses
+# characters. Only used after a bulk insert read back as a mismatch.
+_TYPE_PER_KEY_DELAY_S = 0.06
 
 
 def _page_backend(task_id: str):
@@ -95,7 +147,7 @@ def _page_eval(backend: Any, task_id: str, expression: str, *, secret: bool) -> 
     """Evaluate on a plugin page backend. On the secret path every failure gets fixed text."""
     if secret:
         expression = ("(() => { try { return (" + expression + "); } catch (_) { return "
-                      + json.dumps(_PAGE_FILL_FAILED) + "; } })()")
+                      + _PAGE_FILL_FAILED_JS + "; } })()")
     try:
         result = backend.evaluate(task_id, expression, secret=secret)
     except Exception as exc:  # health: allow BLE001 -- plugin failure becomes a typed refusal
@@ -103,24 +155,133 @@ def _page_eval(backend: Any, task_id: str, expression: str, *, secret: bool) -> 
         return {"success": False, "error_type": "eval_failed",
                 "error": f"The {backend.name} browser could not run the vault script{detail}"}
     if secret and _parse_json_result(result) == _PAGE_FILL_FAILED:
-        return {"success": False, "error_type": "eval_failed",
+        # The script ran and threw on the page: it returned, so it cannot complete later.
+        return {"success": False, "error_type": "eval_failed", "threw_in_page": True,
                 "error": f"The {backend.name} browser could not run the vault script"}
     return {"success": True, "result": result}
+
+
+@dataclass(frozen=True)
+class _CheckedPage:
+    """A page origin and the channel it was checked on: the plugin page backend (``page``), or the
+    CDP page session (``session``). ``session`` is None when there is no session to check: a plugin
+    page backend owns its page, and without a supervisor there is no CDP."""
+
+    origin: str
+    session: Optional[str] = None
+    page: Any = None
+
+
+def _holds_checked_session(task_id: str, checked: Optional[str]) -> bool:
+    """True when the CDP side still holds ``checked``: the supervisor is on that session, or there is
+    neither a supervisor nor a checked session (nothing to move)."""
+    supervisor = _ensure_supervisor(task_id)
+    if supervisor is None:
+        return checked is None
+    return checked is not None and supervisor.current_page_session() == checked
+
+
+class _InspectionStamps:
+    """What the stamp cleanup of one operation needs to know, and what it found."""
+
+    page_blocked = False  # the page did not answer: the cleanup is still sent, with a short wait
+    new_document = False  # the cleanup found the isolated world gone: a new document, none of our stamps
+
+
+@contextmanager
+def _stamps_removed(task_id: str, nonce: str,
+                    stamps: Optional[_InspectionStamps] = None) -> Iterator[_InspectionStamps]:
+    """Remove the stamps of the inspection ``nonce`` (and retire its node registry) on every exit of the
+    operation that made them.
+
+    Each operation stamps under its own attribute name, so nothing else ever removes them, and a
+    stamp left behind lets a later read address the control the vault targeted. Runs inside the
+    pinned block, on the channel the operation checked, and in the command's isolated world (where
+    the inspection's registry lives); a failed or refused removal leaves the result as is. After a
+    channel move the removal is refused by design (sending it to the new channel would act on a page
+    the operation never inspected), so the old page keeps its stamps. On a page known to be blocked
+    (``stamps.page_blocked``) it waits only ``_PAGE_CLOCK_WAIT_S``; when the isolated world is gone
+    (``stamps.new_document``) the page moved to a new document that carries none of the stamps.
+    It still runs while a human holds the Bot Desktop screen (see ``_fenced_page_op``).
+    """
+    from agent.vault_login_classifier import build_unstamp_js
+    stamps = stamps if stamps is not None else _InspectionStamps()
+    try:
+        yield stamps
+    finally:
+        res = _eval_js(task_id, build_unstamp_js(nonce), timeout=_PAGE_CLOCK_WAIT_S if stamps.page_blocked else None)
+        stamps.new_document = _world_gone(res)
+
+
+_NEW_DOCUMENT_NOTE = ("The page had moved to a new document, which carries none of this inspection's stamps; "
+                      "nothing remained to remove.")
+
+
+def _noting_new_document(raw: str, stamps: _InspectionStamps) -> str:
+    """``raw`` (a tool result) with the stamp cleanup's new-document note when it found the world gone."""
+    if not stamps.new_document:
+        return raw
+    out = _parse_json_result(raw)
+    if not isinstance(out, dict):
+        return raw
+    out["stamps"] = _NEW_DOCUMENT_NOTE
+    return json.dumps(out)
+
+
+@contextmanager
+def _pinned_page_session(task_id: str, checked: _CheckedPage) -> Iterator[Optional[dict[str, Any]]]:
+    """Pin every eval inside this block to the channel the origin check ran on.
+
+    The pin is that plugin page or CDP session, not the one current when the block is entered: a
+    reconnect or a ``focus_page`` in between (a payment prompt can last minutes) moves the
+    supervisor to a tab the origin check never looked at, and a plugin page that closed or opened
+    moves the operation between the plugin and CDP. ``_eval_channel`` holds every script inside the
+    block to the same channel, because ``enter_code`` waits for the user while inside it.
+    Yields the refusal to return when the channel is no longer the checked one (the supervisor moved,
+    is reconnecting or is gone, a plugin page came or went), or when there was a supervisor but no
+    session to check.
+    """
+    page = _page_backend(task_id)
+    moved = page is not checked.page or (page is None and not _holds_checked_session(task_id, checked.session))
+    token = _fill_pin.set(_Pin(checked.page, checked.session))
+    try:
+        yield dict(_MOVED) if moved else None
+    finally:
+        _fill_pin.reset(token)
+
+
+def _eval_channel(task_id: str) -> tuple[Any, Optional[str], Optional[dict[str, Any]]]:
+    """``(page backend or None for CDP, CDP session to pin, refusal)`` for the next script. Inside a
+    pinned block the channel is the checked one; a channel that changed since is refused, so a
+    script is never re-routed between the plugin page and the supervisor mid-operation."""
+    page = _page_backend(task_id)
+    pin = _fill_pin.get()
+    if pin is None:
+        return page, None, None
+    if page is not pin.page:
+        return None, None, dict(_MOVED)
+    if page is None and pin.session is None and _ensure_supervisor(task_id) is not None:
+        # Checked with no CDP session (no supervisor then, or one mid-reconnect): a script sent with no
+        # session would run on whatever tab a supervisor attached since holds.
+        return None, None, dict(_MOVED)
+    return page, pin.session, None
 
 
 def _eval_js(task_id: str, expression: str, *, timeout: Optional[float] = None) -> dict[str, Any]:
     """Evaluate NON-SECRET JS on the current page (inspection, origin reads): on the plugin browser
     holding the task's page, else over the task's CDP supervisor (``timeout``: its reply wait, default
-    the supervisor's). Without either the call reports it."""
-    page = _page_backend(task_id)
+    the supervisor's), in the command's isolated world when one is set. Without either the call reports it."""
+    page, session, refusal = _eval_channel(task_id)
+    if refusal is not None:
+        return refusal
     if page is not None:
         return _page_eval(page, task_id, expression, secret=False)
     supervisor = _ensure_supervisor(task_id)
     if supervisor is None:
         return {"success": False, "error": "no supervised browser session for this task; open the page with "
                                            "browser_exec first"}
-    sup = supervisor.evaluate_runtime(expression, **({"timeout": timeout} if timeout is not None else {}),
-                                      **_world_kwargs())
+    sup = supervisor.evaluate_runtime(expression, session_id=session, await_promise=False,
+                                      **({"timeout": timeout} if timeout is not None else {}), **_world_kwargs())
     if sup.get("ok"):
         return {"success": True, "result": sup.get("result")}
     return {"success": False, "error": str(sup.get("error") or "evaluate failed"), **_markers(sup)}
@@ -137,8 +298,9 @@ def _markers(sup: dict[str, Any]) -> dict[str, Any]:
 
 
 # The isolated world (tools.browser_supervisor_worlds) every page script of the current vault command runs in,
-# when the command runs over a CDP supervisor: inspection, page-clock reads, the fill script and stamp cleanup.
-_WORLD: contextvars.ContextVar[Optional[dict[str, Any]]] = contextvars.ContextVar("vault_world", default=None)
+# when the command runs over a CDP supervisor: inspection, page-clock reads, the fill script, focus checks,
+# the read-back and stamp cleanup. Trusted typing (``Input.insertText``) is not a script and goes to focus.
+_WORLD: ContextVar[Optional[dict[str, Any]]] = ContextVar("vault_world", default=None)
 
 
 def _world_kwargs() -> dict[str, Any]:
@@ -146,13 +308,14 @@ def _world_kwargs() -> dict[str, Any]:
     return {"world": world} if world is not None else {}
 
 
-@contextlib.contextmanager
-def _page_world(task_id: str, nonce: str, *, nothing: str):
+@contextmanager
+def _page_world(task_id: str, nonce: str, *, nothing: str) -> Iterator[Optional[dict[str, Any]]]:
     """Run the block's page scripts in a new isolated world on the task's page (one per command, named after
     the inspection ``nonce`` and never reused), yielding None, or yield the refusal when the world cannot be
-    created. Page code cannot replace that world's built-ins (clock, value accessors, JSON) and cannot see its
-    globals (the inspection registry). A plugin page backend has no isolated world: the block runs in the
-    page's own world there (a documented limit). ``nothing``: what the refusal says was not done."""
+    created. Inside a pinned block the world is created on the pinned page session only. Page code cannot
+    replace that world's built-ins (clock, value accessors, JSON) and cannot see its globals (the inspection
+    registry). A plugin page backend has no isolated world: the block runs in the page's own world there (a
+    documented limit). ``nothing``: what the refusal says was not done."""
     from tools.browser_supervisor_worlds import VAULT_WORLD_PREFIX
 
     create = None if _page_backend(task_id) is not None else getattr(_ensure_supervisor(task_id),
@@ -163,6 +326,12 @@ def _page_world(task_id: str, nonce: str, *, nothing: str):
     made = create(VAULT_WORLD_PREFIX + nonce, timeout=_PAGE_CLOCK_WAIT_S)
     made = made if isinstance(made, dict) else {}
     world = made.get("world") if made.get("ok") else None
+    pin = _fill_pin.get()
+    if isinstance(world, dict) and pin is not None and pin.session and world.get("session_id") != pin.session:
+        # Created on another page session than the one the origin check ran on (a focus_page or a
+        # reconnect in between): no script of this command may run there.
+        yield dict(_MOVED)
+        return
     if not isinstance(world, dict) or not world.get("unique_id"):
         if made.get("timed_out") is True:
             yield {"success": False, "error_type": "page_unresponsive",
@@ -214,8 +383,12 @@ def _eval_js_secret(task_id: str, expression: str) -> dict[str, Any]:
     the caller gets a typed refusal (``error_type='supervisor_required'``) and
     nothing is written. A plugin browser holding the task's page (no CDP endpoint) carries the
     expression over its own transport instead; see ``agent.browser_page_backend``.
+    Inside a pinned block the script goes only to the checked channel (``_eval_channel``), and in the
+    command's isolated world when one is set. A refusal before the script was sent carries ``sent: False``.
     """
-    page = _page_backend(task_id)
+    page, session, refusal = _eval_channel(task_id)
+    if refusal is not None:
+        return {**refusal, "sent": False}
     supervisor = None
     if page is None:
         try:
@@ -235,31 +408,47 @@ def _eval_js_secret(task_id: str, expression: str) -> dict[str, Any]:
             ),
         }
 
-    # Re-admit at the WRITE. The handler-level fence (_fenced_page_op) admitted before a possibly
-    # human-length prompt (enter_code waits for the user's code); a takeover during that wait must
-    # refuse here, before the credential lands in a page the human is now typing into. The outer
-    # epoch check only discards the result, and a fill is a side effect, not a result.
-    from tools.browser_vault_preview import active_page
-    if (_SUPERVISOR_ONLY.get() or active_page() is None) and _bot_desktop_browser_session(task_id):
-        from tools.bot_desktop import lease as _bd_lease
-        try:
-            _bd_lease.assert_agent_may_act()
-        except _bd_lease.HumanHasControl as exc:
-            return {"success": False, "sent": False, "error_type": "human_has_control", "error": str(exc)}
+    taken = _human_lease_refusal(task_id)
+    if taken is not None:
+        return {**taken, "sent": False}
 
     if page is not None:
         return _page_eval(page, task_id, expression, secret=True)
-    sup = supervisor.evaluate_runtime(expression, **_world_kwargs())
+    try:
+        sup = supervisor.evaluate_runtime(expression, session_id=session, await_promise=False, **_world_kwargs())
+    except Exception as exc:  # health: allow BLE001 -- its text can quote the expression, i.e. the secret
+        logger.debug("vault fill: secret-bearing evaluate raised %s", type(exc).__name__)
+        return {"success": False, "error_type": "eval_failed",
+                "error": "The browser could not run the vault script."}
     if sup.get("ok"):
-        return {"success": True, "result": sup.get("result")}
+        return {"success": True, "result": sup.get("result"), "document": sup.get("document")}
     return {
         "success": False,
         "error_type": "supervisor_required"
-        if "supervisor" in str(sup.get("error") or "").lower()
+        if "supervisor" in str(sup.get("error") or "").lower() or sup.get("code") == "session_changed"
         else "eval_failed",
         "error": str(sup.get("error") or "eval failed"),
         **_markers(sup),
     }
+
+
+def _human_lease_refusal(task_id: str) -> Optional[dict[str, Any]]:
+    """The refusal for a write while a human holds the Bot Desktop screen, else None.
+
+    Re-admit at every WRITE: the handler-level fence (_fenced_page_op) admitted before a possibly
+    human-length prompt (enter_code waits for the user's code) or a run of focus checks; a takeover
+    since must refuse before the credential lands in a page the human is now typing into. The outer
+    epoch check only discards the result, and a fill is a side effect, not a result.
+    """
+    from tools.browser_vault_preview import active_page
+    if (active_page() is not None and not _SUPERVISOR_ONLY.get()) or not _bot_desktop_browser_session(task_id):
+        return None
+    from tools.bot_desktop import lease as _bd_lease
+    try:
+        _bd_lease.assert_agent_may_act()
+    except _bd_lease.HumanHasControl as exc:
+        return {"success": False, "error_type": "human_has_control", "error": str(exc)}
+    return None
 
 
 # The wait for the non-secret page-clock read sent just before a fill script. A page that cannot answer this
@@ -310,7 +499,7 @@ def _world_gone(result: dict[str, Any]) -> bool:
     addressed by uniqueContextId (tools.browser_supervisor_worlds.world_gone), never on error text."""
     from tools.browser_supervisor_worlds import world_gone
 
-    return _WORLD.get() is not None and world_gone(result)
+    return _WORLD.get() is not None and isinstance(result, dict) and world_gone(result)
 
 
 def _page_clock(task_id: str) -> Optional[dict[str, float]]:
@@ -354,29 +543,48 @@ def _send_gate(task_id: str, *, nothing: str = "the value was not sent; nothing 
     return anchor, None
 
 
+def _not_sent(result: dict[str, Any]) -> bool:
+    """The secret-bearing script never reached the page: a refusal before sending (``sent: False``), a moved
+    channel or a human takeover (both refused before the script is sent)."""
+    return result.get("sent") is False or result.get("error_type") in ("supervisor_required", "human_has_control")
+
+
+def _sent_failure(task_id: str, result: dict[str, Any]) -> dict[str, Any]:
+    """The result for a secret-bearing script that was sent and gave no report: a script that threw on a
+    plugin page (its wrapper answered) keeps ``eval_failed`` and says what is not known; anything else
+    is :func:`_after_send`."""
+    if result.get("threw_in_page") is True:
+        return {"success": False, "error_type": "eval_failed", "filled_fields": 0,
+                "error": (f"{result.get('error') or 'The browser could not run the vault script'}. The script failed "
+                          "on the page; whether it wrote anything before it failed is not established: check the "
+                          "tab before doing anything else.")}
+    return _after_send(task_id, result)
+
+
 def _after_send(task_id: str, result: dict[str, Any]) -> dict[str, Any]:
     """The result when the fill script was sent and no report came back (FB-2). Only a lost isolated world (the
     CDP protocol error -32000 "Cannot find context with specified id" or -32602 "uniqueContextId not found" for
     an evaluation addressed by uniqueContextId, matched on the error object: the page moved to a new document
-    before the script started) means nothing was written. Every other failure after sending (no reply in time, the connection closing,
-    an exception, the document going away while the script ran) leaves the field's state not established:
-    the script may still complete, or may have written before it stopped. Page text is never repeated."""
+    before the script started) means nothing was written. Every other failure after sending (no reply in time,
+    the connection closing, an exception, the document going away while the script ran) leaves the field's
+    state not established: the script may still complete, or may have written before it stopped. Page text is
+    never repeated."""
     from agent.vault_login_classifier import FILL_PAGE_BUDGET_S
     from tools.browser_supervisor import EVAL_REPLY_WAIT_S
 
     error = str(result.get("error") or "")
     if _world_gone(result):
-        return {"success": False, "error_type": "page_navigated",
+        return {"success": False, "error_type": "page_navigated", "filled_fields": 0,
                 "error": ("Refused: the page moved to a new document before the fill script started (the vault's "
                           "isolated world for the old document is gone), so the script never ran. Nothing was "
                           "written, and the new document carries none of this inspection's stamps.")}
-    logger.debug("vault fill: no report from the fill script after it was sent (%s)", error[:200])
+    logger.debug("vault fill: no report from the fill script after it was sent (%s)", type(result.get("error")).__name__)
     if _timed_out(result):
         kind, cause = "fill_timeout", f"the page did not answer the fill script within {EVAL_REPLY_WAIT_S:g} s"
     else:
         kind, cause = "fill_unconfirmed", _SEND_FAILURES.get(next((k for k in _SEND_FAILURES if k in error), ""),
                                                             "the fill script failed after it was sent")
-    return {"success": False, "error_type": kind, "may_complete_later": True,
+    return {"success": False, "error_type": kind, "may_complete_later": True, "filled_fields": 0,
             "error": (f"{cause[0].upper()}{cause[1:]}; {_dialog_note(task_id)}. The script may still complete on "
                       "this tab, or may have written before it stopped, so what the field holds is not "
                       "established: check the tab before doing anything else. (The script refuses to write "
@@ -435,12 +643,17 @@ _TAB_PROBES = {
     "payment": _deep_probe("input[autocomplete^=cc-], [name*=card i], [placeholder*=card i], [name*=cvc i], [name*=cvv i]"),
     "address": _deep_probe("input[autocomplete^=address-], [autocomplete=postal-code], [name*=address i], [name*=zip i], [name*=postal i]"),
 }
+# Input.insertText types into whatever holds focus, and a frame on the page (another origin, its own
+# process) can take focus between the focus check and the keystroke. Such a page gets the JS write,
+# which addresses the stamped control itself; the focus check refuses a frame that appears later.
+_FRAME_PROBE = _deep_probe("iframe, frame, object, embed")
 
 
-def _focus_bound_origin(task_id: str, origin: str, kind: str) -> Optional[str]:
+def _focus_bound_origin(task_id: str, origin: str, kind: str) -> Optional[_CheckedPage]:
     """Point the supervisor's page session at the open tab on ``origin`` that holds a ``kind`` form
     (browser_exec sessions open their own tabs, so the tab the supervisor attached to first is rarely the
-    login page). Returns the origin when a tab was focused, else None (caller falls back to the current page).
+    login page). Returns the origin (its URL for ``origin=""``) and the session ``focus_page`` attached
+    when a tab was focused, else None (caller falls back to the current page).
     A plugin page backend's current page IS the tab the agent drove, so there is nothing to focus."""
     if _page_backend(task_id) is not None:
         return None
@@ -451,15 +664,34 @@ def _focus_bound_origin(task_id: str, origin: str, kind: str) -> Optional[str]:
     if supervisor is None:
         return None
     focused = supervisor.focus_page(origin, accept=_TAB_PROBES.get(kind))
-    return (origin or focused.get("url")) if focused.get("ok") else None
+    if not focused.get("ok"):
+        return None
+    return _CheckedPage(origin or str(focused.get("url") or ""), focused.get("session_id"))
 
 
-def _bound_page_origin(task_id: str, meta: Any, probe_kind: str) -> str | dict[str, Any]:
+def _current_page_check(task_id: str) -> Optional[_CheckedPage]:
+    """The current page's origin, read on the channel current now (the plugin page, or the session the
+    supervisor holds) and returned with it. The read is pinned to that channel, so a reconnect or a
+    plugin page coming or going during the read cannot answer for another tab."""
+    page = _page_backend(task_id)
+    supervisor = None if page is not None else _ensure_supervisor(task_id)
+    session = supervisor.current_page_session() if supervisor is not None else None
+    token = _fill_pin.set(_Pin(page, session))
+    try:
+        origin = _current_page_origin(task_id)
+    finally:
+        _fill_pin.reset(token)
+    return _CheckedPage(origin, session, page) if origin else None
+
+
+def _bound_page_origin(task_id: str, meta: Any, probe_kind: str) -> _CheckedPage | dict[str, Any]:
     """The origin guard every fill of a stored secret (password, one-time code, card, address) passes
-    BEFORE the backend resolves any value: the page origin when it is one of the item's saved origins,
-    else the refusal to return. Manager items may bind several websites; matching is exact and
-    nothing wildcard or parent-domain is inferred. The caller hands the returned origin to ``build_fill_js``,
-    which re-asserts it inside the page immediately before the write (navigation between check and fill)."""
+    BEFORE the backend resolves any value: the checked page (origin + the session it was checked on)
+    when its origin is one of the item's saved origins, else the refusal to return. Manager items may
+    bind several websites; matching is exact and nothing wildcard or parent-domain is inferred. The
+    caller pins the checked session and hands the origin to ``build_fill_js``, which re-asserts it
+    inside the page immediately before the write (navigation between check and fill). A JavaScript dialog
+    recorded open on the tab refuses first, before any origin probe."""
     blocked = _dialog_refusal(task_id, "nothing was resolved, sent or written")
     if blocked is not None:  # a blocked tab: answer plainly instead of timing out on origin probes
         return blocked
@@ -468,17 +700,17 @@ def _bound_page_origin(task_id: str, meta: Any, probe_kind: str) -> str | dict[s
         return {"success": False, "error_type": "no_origin",
                 "error": f"Vault item {meta.id!r} has no bound origin; {meta.kind} items are filled only on "
                          "the site they were saved for."}
-    page_origin = next((o for o in (_focus_bound_origin(task_id, c, probe_kind) for c in allowed) if o), None)
-    page_origin = page_origin or _current_page_origin(task_id)
-    if not page_origin:
+    page = next((p for p in (_focus_bound_origin(task_id, c, probe_kind) for c in allowed) if p), None)
+    page = page or _current_page_check(task_id)
+    if page is None:
         return {"success": False,
                 "error": "Could not determine the current page origin. Navigate to the login page first."}
-    if page_origin not in allowed:
+    if page.origin not in allowed:
         return {"success": False, "error_type": "origin_mismatch",
-                "error": (f"Refused: current page origin ({page_origin}) does not match the vault item's bound "
+                "error": (f"Refused: current page origin ({page.origin}) does not match the vault item's bound "
                           f"origin(s) ({', '.join(allowed)}). Vault fills only run on the exact origin(s) the "
                           "credential was saved for.")}
-    return page_origin
+    return page
 
 
 # ---------------------------------------------------------------------------
@@ -558,7 +790,7 @@ def browser_vault_unlock(backend_name: str) -> str:
 
 def browser_vault_save_login(label: str = "", task_id: Optional[str] = None) -> str:
     """Ask the user (masked prompt on their surface) for the login of the CURRENT page, store it in the local
-    vault bound to that origin, and fill the password at once. The values never enter the conversation."""
+    vault bound to that origin, and fill the login at once. The values never enter the conversation."""
     from agent.vault_backends.unlock import can_prompt_here, get_save_login_prompt_callback
     from agent.vault_store import get_vault_store
 
@@ -581,7 +813,7 @@ def browser_vault_save_login(label: str = "", task_id: Optional[str] = None) -> 
         return json.dumps({"success": False, "error_type": "save_declined",
                            "error": "The user chose not to save a login for this site. Do not ask again this turn."})
     identifier = str(answer["identifier"]).strip()
-    id_type = "email" if "@" in identifier else ("phone" if identifier.lstrip("+").isdigit() else "username")
+    id_type = "email" if "@" in identifier else ("phone" if _looks_like_phone(identifier) else "username")
     try:
         meta = get_vault_store().add_item("login", site, {"identifier_type": id_type, "identifier": identifier,
                                                         "password": str(answer["password"])}, origin=origin)
@@ -592,8 +824,21 @@ def browser_vault_save_login(label: str = "", task_id: Optional[str] = None) -> 
     filled = json.loads(browser_vault_fill(meta.id, task_id=effective_task_id))
     return json.dumps({"success": True, "handle": meta.id, "origin": origin, "identifier": identifier,
                        "identifier_type": id_type, "fill": filled,
-                       "next": "Type the identifier into the username field if the form has one, then submit."},
+                       "next": filled.get("next") or "The login is saved but the fill did not land (see fill); call "
+                                                     "browser_vault action=fill with this handle once the form is ready."},
                       ensure_ascii=False)
+
+
+# Digits with the separators people type a number with ("+48 600 100 200", "(600) 100-200").
+# The + may lead, or follow one "(" ("(+48) 600 ..."), as the tel read-back allows; nowhere else.
+_RE_PHONE = re.compile(r"(?:\(\s*)?\+?[\d\s().-]+")
+
+
+def _looks_like_phone(identifier: str) -> bool:
+    """A typed phone number, however it is grouped: the fill reads a phone back as ``tel``, which
+    lets a site's mask regroup the digits. Seven digits at least, so a short numeric handle stays a
+    username. The identifier itself is stored as typed."""
+    return bool(_RE_PHONE.fullmatch(identifier)) and sum(ch.isdigit() for ch in identifier) >= 7
 
 
 _TAB_PROBES["otp"] = _deep_probe("input[autocomplete=one-time-code], input[name*=otp i], input[name*=code i], "
@@ -623,58 +868,51 @@ def browser_vault_enter_code(handle: str = "", task_id: Optional[str] = None) ->
     effective_task_id = task_id or "default"
     backend, meta = _saved_login(handle)
     if meta is not None:
-        bound = _bound_page_origin(effective_task_id, meta, "otp")
-        if isinstance(bound, dict):
-            if bound.get("error_type") == "origin_mismatch":
-                bound["next"] = ("If this page asks for the code of a different account, call enter_code without a "
-                                 "handle so the user is asked.")
-            return json.dumps(bound)
-        origin = bound
+        page = _bound_page_origin(effective_task_id, meta, "otp")
+        if isinstance(page, dict):
+            if page.get("error_type") == "origin_mismatch":
+                page["next"] = ("If this page asks for the code of a different account, call enter_code without a "
+                                "handle so the user is asked.")
+            return json.dumps(page)
     else:
         # N-j: no saved login, so no origin guard ran: the dialog record is consulted before any tab probe.
         blocked = _dialog_refusal(effective_task_id, "nothing was inspected or written")
         if blocked is not None:
             return json.dumps(blocked)
         _focus_bound_origin(effective_task_id, "", "otp")
-        origin = _current_page_origin(effective_task_id)
-        if not origin:
+        page = _current_page_check(effective_task_id)
+        if page is None:
             return json.dumps({"success": False, "error": "No page with a code field is open."})
-    nonce = secrets.token_hex(8)
-    with _page_world(effective_task_id, nonce, nothing="nothing was inspected or written") as refused:
-        if refused is not None:
-            return json.dumps(refused)
-        return _enter_code_on_page(effective_task_id, nonce, origin, backend, handle, meta)
+    with _pinned_page_session(effective_task_id, page) as unpinned:
+        if unpinned is not None:
+            return json.dumps(unpinned)
+        nonce = secrets.token_hex(8)
+        nothing = "nothing was inspected or written"
+        with _page_world(effective_task_id, nonce, nothing=nothing) as refused:
+            if refused is not None:
+                return json.dumps(refused)
+            # N-j: a blocked tab (a dialog, an unresponsive page) refuses before inspection.
+            _, blocked = _send_gate(effective_task_id, nothing=nothing)
+            if blocked is not None:
+                return json.dumps(blocked)
+            # FC-6: this inspection's stamps, registry and observer are retired on every exit, in the
+            # command's world.
+            with _stamps_removed(effective_task_id, nonce) as stamps:
+                result = _enter_code_on_page(backend, handle, meta, page.origin, effective_task_id, nonce, stamps)
+            return _noting_new_document(result, stamps)
 
 
-def _enter_code_on_page(effective_task_id: str, nonce: str, origin: str, backend: Any, handle: str, meta: Any) -> str:
-    """enter_code once the origin is known, inside the command's isolated world: inspect, get the code (minted
-    or asked of the user) and write it."""
-    site = origin.split("://", 1)[-1]
-    # N-j: a blocked tab (a dialog, an unresponsive page) refuses before inspection, with or without a saved login.
-    _, blocked = _send_gate(effective_task_id, nothing="nothing was inspected or written")
-    if blocked is not None:
-        return json.dumps(blocked)
-    # FC-6: this inspection's stamps, registry and observer are retired on every exit, in the command's world,
-    # unless the fill script ran to completion (its own finally retires them).
-    stamps = _InspectionStamps()
-    with _inspection_stamps(effective_task_id, nonce, stamps):
-        result = _enter_code_inspected(effective_task_id, nonce, origin, site, backend, handle, meta, stamps)
-    if stamps.new_document:
-        out = json.loads(result)
-        out["stamps"] = ("The page had moved to a new document, which carries none of this inspection's stamps; "
-                         "nothing remained to remove.")
-        return json.dumps(out)
-    return result
-
-
-def _enter_code_inspected(effective_task_id: str, nonce: str, origin: str, site: str, backend: Any, handle: str,
-                          meta: Any, stamps: _InspectionStamps) -> str:
-    """enter_code's inspection (stamping with ``nonce``), the code and its write; ``stamps`` records whether the
-    fill script retired the inspection itself."""
+def _enter_code_on_page(backend: Any, handle: str, meta: Any, origin: str, effective_task_id: str,
+                        nonce: str, stamps: Optional[_InspectionStamps] = None) -> str:
+    """Inspect the page for its code field (stamping under ``nonce``) and write the code (minted, else
+    asked of the user). ``stamps`` learns whether the page was found blocked (the cleanup waits less)."""
     from agent.redact import register_vault_redaction_value
     from agent.vault_backends.unlock import can_prompt_here, get_code_prompt_callback
-    from agent.vault_login_classifier import LoginControl, build_fill_js, build_inspection_js, build_otp_fills, classify_otp_controls
+    from agent.vault_login_classifier import (LoginControl, build_fill_js, build_inspection_js, build_otp_fills,
+                                              classify_otp_controls)
 
+    stamps = stamps if stamps is not None else _InspectionStamps()
+    site = origin.split("://", 1)[-1]
     inspect = _eval_js(effective_task_id, build_inspection_js(nonce))
     raw_controls = _parse_json_result(inspect.get("result")) if inspect.get("success") else None
     if isinstance(raw_controls, str):
@@ -686,6 +924,8 @@ def _enter_code_inspected(effective_task_id: str, nonce: str, origin: str, site:
                                      "an approval tap in an app, tell the user to complete it on their device and wait for the page to move on.")})
 
     def write(code: str, source: str) -> str:
+        # A dialog or a blocked renderer: never send the code. Otherwise the page's clock anchors the
+        # script's budget (FILL_PAGE_BUDGET_S).
         anchor, refusal = _send_gate(effective_task_id)
         if refusal is not None:
             stamps.page_blocked = True
@@ -696,12 +936,13 @@ def _enter_code_inspected(effective_task_id: str, nonce: str, origin: str, site:
                                                                   anchor=anchor))
         del code
         if not result.get("success"):
-            if result.get("sent") is False:  # never reached the page: its own refusal
-                return json.dumps({"success": False, **({"error_type": result["error_type"]} if result.get("error_type") else {}),
-                                   "error": str(result.get("error") or "fill failed")[:200]})
+            if _not_sent(result):  # never reached the page: its own refusal, nothing written
+                failed = {"success": False, "error": str(result.get("error") or "fill failed")[:200]}
+                if result.get("error_type"):
+                    failed["error_type"] = result["error_type"]
+                return json.dumps(failed)
             stamps.page_blocked = True  # the cleanup is still sent, with the short wait
-            return json.dumps(_after_send(effective_task_id, result))
-        stamps.removed_by_fill_script = True  # the script ran to completion, including its finally
+            return json.dumps(_sent_failure(effective_task_id, result))
         parsed = _parse_json_result(result.get("result"))
         if isinstance(parsed, str):
             parsed = _parse_json_result(parsed)
@@ -724,28 +965,34 @@ def _enter_code_inspected(effective_task_id: str, nonce: str, origin: str, site:
 
 
 @plugin_errors_as_refusal
-def browser_vault_fill(handle: str, task_id: Optional[str] = None, *, with_identifier: bool = False,
+def browser_vault_fill(handle: str, task_id: Optional[str] = None, *, with_identifier: bool = True,
                        require_empty: bool = False, backend: Any = None) -> str:
-    """Fill the current page's password field from a vault handle.
+    """Fill the current page's login from a vault handle: the identifier and the password.
 
-    Password-only: the identifier is agent-visible metadata (see
-    browser_vault_list) and is typed by the agent via normal input tools.
-    The password is resolved server-side and injected via in-page JS over
-    the supervisor CDP WebSocket; the result reports only counts/metadata.
+    The identifier is typed as trusted browser input: a normal input tool writes the value into
+    the DOM without React/Vue/MUI accepting it, and the page then re-renders the field empty. The
+    password goes by the guarded JS write on its stamped control (never a keystroke, which lands
+    wherever focus is). Both are read back. A card or address item goes by the same JS write:
+    the login identifier is the only value ever typed.
+    Pass ``with_identifier=False`` to write the password only.
+    The password is resolved server-side and never enters a result; the result reports only
+    counts and metadata.
+
     ``require_empty`` (logins only) refuses with ``field_not_empty`` when the password field already
     holds a value, and with ``no_password_field`` when the page has none, both before any value is
     resolved; the fill script re-checks the field after focus, immediately before it writes. An
     explicit ``backend`` is the only store consulted (no other backend is enumerated) and must own
-    ``handle``. A login's target is an actual ``type=password`` control. This inspection's slot stamps
-    are removed on every exit after it. A JavaScript dialog recorded open on the tab (passively; the fill never
-    answers one), or a page that does not answer a short clock read, refuses before inspection and again just
-    before the value is sent. Over a CDP supervisor every page script of the command (inspection, clock reads,
-    the fill script, stamp cleanup) runs in one isolated world created for it, whose built-ins page code cannot
-    replace; page listeners still run synchronously on focus and on the fill's events. The fill script refuses
-    at its checks once its page-clock budget has passed (a dialog closed later); that is defence in depth, not a
-    guarantee: on any failure after the script was sent (no reply in time, the connection or document gone) the
-    result says the script may still complete and that the tab must be checked; only a world lost before the
-    script started (``page_navigated``) means nothing was written.
+    ``handle``. A login's target is an actual ``type=password`` control. A JavaScript dialog recorded
+    open on the tab (passively; the fill never answers one), or a page that does not answer a short
+    clock read, refuses before inspection and again just before the value is sent. Over a CDP
+    supervisor every page script of the command (inspection, clock reads, the fill script, focus
+    checks, the read-back, stamp cleanup) runs in one isolated world created for it, whose built-ins
+    page code cannot replace; page listeners still run synchronously on focus and on the fill's
+    events. The fill script refuses at its checks once its page-clock budget has passed (a dialog
+    closed later); that is defence in depth, not a guarantee: on any failure after the script was
+    sent (no reply in time, the connection or document gone) the result says the script may still
+    complete and that the tab must be checked; only a world lost before the script started
+    (``page_navigated``) means nothing was written.
     """
     from agent.vault_backends import UnlockRequired
 
@@ -772,19 +1019,29 @@ def browser_vault_fill(handle: str, task_id: Optional[str] = None, *, with_ident
         )
     # Origin binding pre-check (the authoritative re-check runs inside the fill script), before the user is
     # asked to confirm a card, before the backend's fill_context is entered and before any value is resolved.
-    page_origin = _bound_page_origin(effective_task_id, meta, meta.kind)
-    if isinstance(page_origin, dict):
-        return json.dumps(page_origin)
-    if meta.kind == "payment" and not _confirm_payment_fill(meta.label, page_origin):
+    page = _bound_page_origin(effective_task_id, meta, meta.kind)
+    if isinstance(page, dict):
+        return json.dumps(page)
+    if meta.kind == "payment" and not _confirm_payment_fill(meta.label, page.origin):
         return json.dumps({"success": False, "error_type": "payment_declined",
                            "error": "The user did not confirm filling this payment card. Do not retry; ask them instead."})
 
-    with backend.fill_context():
-        refusal = snapshot_refusal(backend, handle, meta, page_origin)
+    with backend.fill_context(), _pinned_page_session(effective_task_id, page) as unpinned:
+        refusal = unpinned or snapshot_refusal(backend, handle, meta, page.origin)
         if refusal is not None:
             return json.dumps(refusal)
-        return _fill_bound_page(backend, handle, meta, page_origin, effective_task_id, with_identifier,
-                                require_empty)
+        nonce = secrets.token_hex(8)  # binds this fill to THIS inspection's stamps and names its isolated world
+        nothing = "nothing was inspected, resolved, sent or written"
+        with _page_world(effective_task_id, nonce, nothing=nothing) as no_world:
+            if no_world is not None:
+                return json.dumps(no_world)
+            _, blocked = _send_gate(effective_task_id, nothing=nothing)
+            if blocked is not None:
+                return json.dumps(blocked)
+            with _stamps_removed(effective_task_id, nonce) as stamps:
+                result = _fill_bound_page(backend, handle, meta, page.origin, effective_task_id, nonce,
+                                          with_identifier, require_empty=require_empty, stamps=stamps)
+            return _noting_new_document(result, stamps)
 
 
 def _fill_backend(handle: str, backend: Any) -> tuple[Any, Optional[str]]:
@@ -809,77 +1066,484 @@ def _fill_backend(handle: str, backend: Any) -> tuple[Any, Optional[str]]:
     return backend, None
 
 
-def _identifier_fill(classified: list, password_fill: list[dict[str, Any]], identifier: str) -> list[dict[str, Any]]:
-    """The username/email/phone control for a user-chosen login (the Desktop key button fills both fields;
-    the agent types the identifier itself). Prefers a control in the password field's form; on an
-    identifier-only step (no password field yet) it is the whole fill."""
-    fields = [c for c in classified if c.token in ("username", "email", "tel")]
-    if not identifier or not fields:
+def _identifier_fill(classified: list, raw_controls: list[dict[str, Any]],
+                     password_fill: list[dict[str, Any]], identifier: str,
+                     identifier_type: Optional[str] = None) -> list[dict[str, Any]]:
+    """The username/email/phone control for a user-chosen login.
+
+    With a password field, only a control in the password's form is a candidate (a formless
+    password takes only formless controls): a newsletter or search box in another form is never
+    the identifier. The best classified candidate wins; when none was classified, the fallback
+    takes the single other text box in that form that the classifier does not exclude outright —
+    a phone entry on a framework form often carries no autocomplete, name, id or placeholder at
+    all, so there is nothing to score. On an identifier-only step (no password field yet) the
+    best classified control on the page is the whole fill (formless first, as before).
+
+    A saved phone number is read back as ``tel`` whatever box it went into: only ``tel`` lets a
+    display mask regroup the digits ("+48 600 100 200"), and the box's own guess (``username``, or
+    nothing at all in the fallback) would report a correctly masked number as reverted.
+    """
+    if not identifier:
         return []
+    from agent.vault_login_classifier import classify_otp_controls
+
+    phone = identifier_type == "phone"
     anchor = password_fill[0]["index"] if password_fill else None
     form = next((c.control.form_index for c in classified if c.control.index == anchor), None)
-    best = min(fields, key=lambda c: (c.control.form_index != form, -c.score, c.control.index))
-    return [{"index": best.control.index, "token": best.token, "value": identifier}]
+
+    # A box enter_code would write the code into (one-time-code, or a code/OTP/2FA name or label) is not the
+    # identifier unless the page declares a login token on it (score 100): a type=tel code box would otherwise
+    # be classified as a phone and outscore a labelled username box.
+    fields = [c for c in classified if c.token in ("username", "email", "tel")
+              and (anchor is None or c.control.form_index == form)
+              and (c.score == 100 or not classify_otp_controls([c.control]))]
+    if fields:
+        best = min(fields, key=lambda c: (c.control.form_index != form, -c.score, c.control.index))
+        return [{"index": best.control.index, "token": "tel" if phone else best.token, "value": identifier}]
+    if anchor is None:
+        return []
+    box = _single_unclassified_box(raw_controls, form, {f["index"] for f in password_fill})
+    return [] if box is None else [{"index": box, "token": "tel" if phone else "username", "value": identifier}]
+
+
+def _single_unclassified_box(raw_controls: list[dict[str, Any]], form: Optional[int], taken: set) -> Optional[int]:
+    """The index of the only text box in ``form`` outside ``taken`` that is neither excluded nor a code
+    box, or None when there is none or more than one (ambiguous: fill nothing rather than guess)."""
+    from agent.vault_login_classifier import LoginControl, classify_otp_controls, is_excluded_login_control
+
+    candidates = []
+    for raw in raw_controls:
+        if not isinstance(raw, dict):
+            continue
+        try:
+            control = LoginControl.from_dict(raw)
+        except (TypeError, ValueError):
+            continue
+        if control.index in taken or control.type not in ("text", "tel", "email"):
+            continue
+        # A one-time-code or new-password box is never the identifier, classified or not.
+        if control.form_index != form or is_excluded_login_control(control) or classify_otp_controls([control]):
+            continue
+        candidates.append(control.index)
+    return candidates[0] if len(candidates) == 1 else None
+
+
+def _trusted_typing_fill(supervisor: Any, task_id: str, type_fills: list[dict[str, Any]],
+                         js_fills: list[dict[str, Any]], page_origin: str, nonce: str,
+                         secret: dict[str, Any], *, require_empty: bool = False,
+                         anchor: Optional[dict[str, float]] = None,
+                         stamps: Optional[_InspectionStamps] = None) -> dict[str, Any]:
+    """Fill a login's identifier with CDP TRUSTED typing (``Input.insertText``).
+
+    A framework-controlled input (React/Vue/MUI) accepts a trusted input event and rejects a
+    JS value write: the page sees the same ``input`` event a human keystroke produces.
+    ``Input.insertText`` types into whatever element holds focus, so the focus is asserted
+    immediately before every insert (``build_focus_js``) — once per field, and before every key of
+    a key-by-key retype — and every insert is pinned to the page session the fill started on; the
+    value is read back after it
+    (``build_fill_verify_js``). A focus that drifted, or a value the page reverted, aborts the
+    whole fill: nothing further is typed (the caller removes this fill's inspection stamps).
+
+    ``js_fills`` (the password, ``select`` / checkbox / radio controls) go by the guarded JS write
+    (``build_fill_js``, with ``require_empty`` and the page-clock ``anchor``) on their stamped controls,
+    never by keystroke; a refusal it reports, or a failure after it was sent, is reported as by
+    :func:`_js_write`.
+
+    Returns ``{"ok": True, "filled": n, "landed": n, "reverted": n}`` or
+    ``{"ok": False, "success": False, "error_type": ..., "error": ...}``.
+    """
+    from agent.vault_login_classifier import (
+        build_clear_js,
+        build_fill_js,
+        build_fill_verify_js,
+        build_focus_js,
+        build_origin_check_js,
+    )
+    from agent.vault_store import scrub_secret_from_text
+
+    last = {"failure": None, "document": None}  # the latest script's refusal, and its document
+
+    def _abort(error_type: str, message: str) -> dict[str, Any]:
+        # A script refused because the channel moved or a human took over names that cause, not the
+        # check it broke (focus_lost, origin_changed): the caller retries or stops on it.
+        moved = _channel_refusal(last["failure"])
+        if moved is not None:
+            return {"ok": False, **moved}
+        return {"ok": False, "success": False, "error_type": error_type, "filled_fields": 0,
+                "error": scrub_secret_from_text(message, secret)}
+
+    def _script(expression: str) -> Any:
+        res = _eval_js_secret(task_id, expression)
+        last["failure"] = None if res.get("success") else res
+        last["document"] = res.get("document")
+        if not res.get("success"):
+            return None
+        parsed = _parse_json_result(res.get("result"))
+        if isinstance(parsed, str):
+            parsed = _parse_json_result(parsed)
+        return parsed
+
+    # Every keystroke goes to the page session this fill validated, the one its focus checks ran on.
+    # If another tool moves the supervisor to a different page session (focus_page, a reconnect), the
+    # next keystroke is refused rather than typed into a page the focus check never looked at.
+    pin = _fill_pin.get()
+    pinned = pin.session if pin is not None else None
+    if not pinned:
+        return _abort("fill_unverified", "The browser has no attached page to type into; nothing was written.")
+
+    def _insert(text: str, document: Any) -> Optional[dict[str, Any]]:
+        # The same write-time admissions every secret script gets (_eval_js_secret): the channel the
+        # origin check ran on (a plugin page that took the task during the focus check leaves the CDP
+        # session and document as they were), and the screen a human can have taken since.
+        if _eval_channel(task_id)[2] is not None:
+            return _abort("supervisor_required", _MOVED_WHILE_TYPING)
+        taken = _human_lease_refusal(task_id)
+        if taken is not None:
+            return _abort("human_has_control", taken["error"])
+        # Typed only into the document the focus check ran on (``document``): a redirect that
+        # committed since is refused by the supervisor.
+        typed = supervisor.insert_text(text, session_id=pinned, document=document)
+        if typed.get("ok"):
+            return None
+        error_type, message = _INSERT_REFUSALS.get(typed.get("code"), ("fill_unverified", ""))
+        return _abort(error_type, message or ("The browser refused the trusted input for one field: "
+                                              f"{scrub_secret_from_text(str(typed.get('error') or 'input failed'), secret)}"))
+
+    # The page that holds the stamps must still be the bound origin: the supervisor's tab can
+    # have navigated between the inspection and the first keystroke.
+    origin = _script(build_origin_check_js(page_origin))
+    if not isinstance(origin, dict) or origin.get("refused") == "origin_changed":
+        found = origin.get("found") if isinstance(origin, dict) else None
+        return _abort("origin_changed",
+                      f"Refused: the page navigated away from the bound origin ({page_origin}) "
+                      f"before the value could be typed (now on {found or 'unknown'}). Nothing was written.")
+
+    filled = 0
+    # The password and non-text controls (select, checkbox, radio) go by the JS write.
+    if js_fills:
+        res = _eval_js_secret(task_id, build_fill_js(js_fills, expected_origin=page_origin, nonce=nonce,
+                                                     require_empty=require_empty, anchor=anchor))
+        last["failure"] = None if res.get("success") else res
+        if not res.get("success"):
+            if _not_sent(res):
+                return _abort("fill_unverified", "The page could not be written to; nothing was filled.")
+            if stamps is not None:
+                stamps.page_blocked = True  # the cleanup is still sent, with the short wait
+            return {"ok": False, **_sent_failure(task_id, res)}
+        js_result = _parse_json_result(res.get("result"))
+        if isinstance(js_result, str):
+            js_result = _parse_json_result(js_result)
+        if not isinstance(js_result, dict):
+            return _abort("fill_unverified", "The page could not be written to; whether anything was written "
+                                             "is not established.")
+        refused = _in_page_refusal(js_result, page_origin)
+        if refused is not None:
+            return {"ok": False, "filled_fields": 0, **refused}
+        filled += int(js_result.get("filled", 0) or 0)
+
+    def _type_field(f: dict[str, Any]) -> Optional[dict[str, Any]]:
+        """Type one field, read it back, and retype key by key when a mask mangled it.
+
+        Returns ``None`` when the field holds exactly the value we typed, or a finished refusal.
+        """
+        def _verify() -> Any:
+            return _script(build_fill_verify_js([f], nonce=nonce, expected_origin=page_origin, unstamp=False))
+
+        def _holds(checked: Any) -> bool:
+            return (isinstance(checked, dict)
+                    and int(checked.get("landed", 0) or 0) == 1
+                    and not int(checked.get("reverted", 0) or 0))
+
+        def _focused_insert(text: str, *, refocus: bool = True) -> Optional[dict[str, Any]]:
+            return _assert_focus(refocus=refocus) or _insert(text, last["document"])
+
+        def _assert_focus(*, refocus: bool = True) -> Optional[dict[str, Any]]:
+            focus = _script(build_focus_js([f], nonce, expected_origin=page_origin, refocus=refocus))
+            if isinstance(focus, dict) and focus.get("focused") == f["index"]:
+                return None
+            if isinstance(focus, dict) and focus.get("refused") == "frame_on_page":
+                return _abort("frame_on_page", "Refused: a frame appeared on the page before the value could be typed; "
+                                               "a frame can take the focus. Nothing further was typed.")
+            if isinstance(focus, dict) and focus.get("refused") == "origin_changed":
+                return _abort("origin_changed",
+                              f"Refused: the page navigated away from the bound origin ({page_origin}) "
+                              f"while the value was being typed (now on {focus.get('found') or 'unknown'}). "
+                              "Nothing further was typed.")
+            tag = focus.get("tag") if isinstance(focus, dict) else None
+            found = focus.get("found") if isinstance(focus, dict) else None
+            return _abort("focus_lost",
+                          f"Refused: focus moved off the target field (tag {tag or 'unknown'}, "
+                          f"focus now on {found or 'nothing'}) before the value could be typed. "
+                          "Nothing further was typed.")
+
+        aborted = _focused_insert(f["value"])
+        if aborted:
+            return aborted
+        verified = _verify()
+        if not isinstance(verified, dict):
+            return _abort("fill_unverified",
+                          "The page could not be read back after the value was typed; "
+                          "treating the fill as failed.")
+        if _holds(verified):
+            return None
+
+        # A bulk insert lands wrong in a masked field (phone, date, card): the mask drops or
+        # reformats characters as they stream in. Clear it and type the value one key at a time,
+        # the way a person does, then read it back again.
+        # Focus is asserted before EVERY key: a page can move it after the first one, and the rest
+        # of the value would land in whatever took it. Only the first key may (re)focus the field.
+        _script(build_clear_js([f], nonce, expected_origin=page_origin))
+        for position, char in enumerate(str(f["value"])):
+            aborted = _focused_insert(char, refocus=position == 0)
+            if aborted:
+                return aborted
+            time.sleep(_TYPE_PER_KEY_DELAY_S)
+        verified = _verify()
+        if _holds(verified):
+            return None
+        return _abort("fill_reverted",
+                      "The page rejected the value: the field did not hold it after it was "
+                      "typed key by key. Nothing is filled.")
+
+    for f in type_fills:
+        aborted = _type_field(f)
+        if aborted:
+            return aborted
+
+    return {"ok": True, "filled": filled + len(type_fills)}
+
+
+# ``insert_text`` refusals that name a page move, mapped to the cause the fill reports.
+_INSERT_REFUSALS = {
+    "session_changed": ("supervisor_required", _MOVED_WHILE_TYPING),
+    "document_changed": ("page_navigated", "The page navigated after the focus check, before the value could be "
+                                           "typed. Nothing further was typed; retry once the page settles."),
+}
+
+
+def _channel_refusal(failure: Optional[dict[str, Any]]) -> Optional[dict[str, Any]]:
+    """The refusal to report when a failed script names a moved channel or a human takeover, else None.
+
+    A move is reported with the fixed ``_MOVED`` text (the browser's own error text stays out of the
+    result); a takeover with the lease's text, which is Hermes's.
+    """
+    if not failure or failure.get("error_type") not in ("supervisor_required", "human_has_control"):
+        return None
+    text = failure.get("error") if failure["error_type"] == "human_has_control" else _MOVED["error"]
+    return {"success": False, "error_type": failure["error_type"], "filled_fields": 0, "error": str(text or "")}
+
+
+def _typing_channel(task_id: str) -> tuple[Any, Any, Any]:
+    """The trusted-typing channel for a task: ``(supervisor, insert_text, page_backend)``.
+
+    A plugin or preview page backend owns the page and has no CDP channel: asking the supervisor for
+    one would attach a managed browser to a preview-only session. When no supervisor is reachable the
+    first two are None and the caller stays on the JS path.
+    """
+    page_backend, _session, moved = _eval_channel(task_id)
+    if moved is not None:  # the JS path's first script reports the refusal
+        return None, None, None
+    if page_backend is not None:
+        return None, None, page_backend
+    try:
+        supervisor = _ensure_supervisor(task_id)
+    except Exception as exc:  # health: allow BLE001 -- a missing supervisor is not a fill failure
+        logger.debug("vault fill: supervisor unavailable for trusted typing (%s)", exc)
+        return None, None, None
+    return supervisor, getattr(supervisor, "insert_text", None), None
+
+
+def _js_write(task_id: str, fills: list[dict[str, Any]], page_origin: str, nonce: str,
+              secret: dict[str, str], *, require_empty: bool = False,
+              anchor: Optional[dict[str, float]] = None,
+              stamps: Optional[_InspectionStamps] = None) -> dict[str, Any]:
+    """Write the fields with the JS fill script (no CDP channel: page/plugin backends, or a page with a frame).
+
+    Returns ``{"success": True}`` or a refusal dict ready to be serialised: the caller does not have
+    to interpret anything. Every error string is scrubbed of the secret before it leaves. A refusal
+    the script reports says what it wrote (``_in_page_refusal``); a failure after the script was sent
+    says that the field's state is not established (``_after_send``).
+    """
+    from agent.vault_login_classifier import build_fill_js
+    from agent.vault_store import scrub_secret_from_text
+
+    try:
+        fill_result = _eval_js_secret(task_id, build_fill_js(fills, expected_origin=page_origin, nonce=nonce,
+                                                             require_empty=require_empty, anchor=anchor))
+    except Exception as exc:  # health: allow BLE001 -- any failure after sending is reported as not established
+        fill_result = {"success": False, "error": type(exc).__name__}
+    if not fill_result.get("success"):
+        if _not_sent(fill_result):  # never reached the page: its own refusal, nothing written
+            out = {"success": False, "error": scrub_secret_from_text(str(fill_result.get("error") or "fill failed"), secret)}
+            if fill_result.get("error_type"):
+                out["error_type"] = fill_result["error_type"]
+            return out
+        if stamps is not None:
+            stamps.page_blocked = True  # the stamp cleanup is still sent, with the short wait
+        return _sent_failure(task_id, fill_result)
+    parsed = _parse_json_result(fill_result.get("result"))
+    if isinstance(parsed, str):
+        parsed = _parse_json_result(parsed)
+    refused = _in_page_refusal(parsed, page_origin)
+    if refused is not None:
+        return {"filled_fields": 0, **refused}
+    filled, written = _counts(parsed)
+    if not filled:
+        if written:  # FC-1: written (or attempted), but nothing held a value
+            return {"success": False, "error_type": "fill_not_written", "filled_fields": 0,
+                    "error": (f"{_written_clause(parsed, before=False)} None of the targeted fields held a value after "
+                              "the page's own events (the page emptied or changed it); nothing is filled. Do not "
+                              "submit this form.")}
+        return {"success": False, "error_type": "fill_not_written", "filled_fields": 0,
+                "error": "No field accepted the write: nothing was filled on this page."}
+    return {"success": True}
+
+
+def _read_back(task_id: str, fills: list[dict[str, Any]], nonce: str, page_origin: str) -> dict[str, Any]:
+    """Poll the filled controls until the page has kept every value for ``_FILL_VERIFY_STABLE_S``.
+
+    A miss resets the window; a fill that has not landed in full by ``_FILL_VERIFY_CEILING_S`` is
+    reported as reverted, so the longest wait is the ceiling plus one stability window.
+
+    The fill's own count is a claim about the write; this is the claim about the page. A controlled
+    input (React/Vue/MUI) reverts a value it did not accept, and a re-rendered field loses its stamp.
+    Polling rather than sleeping once: a mask reformat or a late revert writes twice, and the second
+    write is the one that matters. Counts only — no value leaves the page. Each poll re-asserts
+    ``page_origin`` in the page: a login that submits on input can land on the next page mid-poll.
+    """
+    from agent.vault_login_classifier import build_fill_verify_js
+
+    expected = len(fills)
+    started = time.monotonic()
+    held_since: Optional[float] = None
+    landed = 0
+    reverted = 0
+    while True:
+        time.sleep(_FILL_VERIFY_INTERVAL_S)
+        verify = _eval_js_secret(task_id, build_fill_verify_js(fills, nonce=nonce, expected_origin=page_origin,
+                                                               unstamp=False))
+        moved = _channel_refusal(verify)
+        if moved is not None:
+            return moved
+        verified = _parse_json_result(verify.get("result")) if verify.get("success") else None
+        if isinstance(verified, str):
+            verified = _parse_json_result(verified)
+        if isinstance(verified, dict) and verified.get("refused") == "origin_changed":
+            return {"success": False, "error_type": "origin_changed", "filled_fields": 0,
+                    "error": (f"The page left the bound origin ({page_origin}) before the fill could be read "
+                              f"back (now on {verified.get('found') or 'unknown'}); treating it as failed.")}
+        if not isinstance(verified, dict):
+            return {"success": False, "error_type": "fill_unverified", "filled_fields": 0,
+                    "error": "The page could not be read back; treating the fill as failed rather than claiming it landed."}
+        landed = int(verified.get("landed", 0) or 0)
+        reverted = int(verified.get("reverted", 0) or 0)
+        now = time.monotonic()
+        if landed < expected:
+            held_since = None
+            if now - started >= _FILL_VERIFY_CEILING_S:
+                break
+            continue
+        held_since = now if held_since is None else held_since
+        if now - held_since >= _FILL_VERIFY_STABLE_S:
+            break
+    if landed < expected:
+        return {"success": False, "error_type": "fill_reverted", "filled_fields": 0,
+                "error": (f"The page did not keep the value: {reverted} of {expected} field(s) reverted "
+                          "or were re-rendered. Nothing is filled.")}
+    return {"success": True, "landed": landed}
 
 
 def _fill_bound_page(backend: Any, handle: str, meta: Any, page_origin: str, effective_task_id: str,
-                     with_identifier: bool = False, require_empty: bool = False) -> str:
-    """Inspect the page, resolve the item's secret and write it; runs inside the backend's fill_context
-    after the origin guard passed. ``with_identifier`` also writes the login's (non-secret) identifier;
-    ``require_empty`` see :func:`browser_vault_fill`."""
-    nonce = secrets.token_hex(8)  # binds this fill to THIS inspection's stamps and names its isolated world
-    nothing = "nothing was inspected, resolved, sent or written"
-    with _page_world(effective_task_id, nonce, nothing=nothing) as refused:
-        if refused is not None:
-            return json.dumps(refused)
-        _, blocked = _send_gate(effective_task_id, nothing=nothing)
-        if blocked is not None:
-            return json.dumps(blocked)
-        stamps = _InspectionStamps()
-        with _inspection_stamps(effective_task_id, nonce, stamps):
-            result = _fill_inspected_page(backend, handle, meta, page_origin, effective_task_id, nonce, stamps,
-                                          with_identifier, require_empty)
-        if stamps.new_document:
-            result = dict(result, stamps=("The page had moved to a new document, which carries none of this "
-                                          "inspection's stamps; nothing remained to remove."))
-        return json.dumps(result)
-
-
-def _fill_inspected_page(backend: Any, handle: str, meta: Any, page_origin: str, effective_task_id: str, nonce: str,
-                         stamps: _InspectionStamps, with_identifier: bool, require_empty: bool) -> dict[str, Any]:
-    """Inspect (stamping with ``nonce``), resolve and write, in the command's isolated world; the tool result
-    as a dict. The caller removes the stamps unless the fill script did."""
+                     nonce: str, with_identifier: bool = False, *, require_empty: bool = False,
+                     stamps: Optional[_InspectionStamps] = None) -> str:
+    """Inspect the page (stamping under ``nonce``), resolve the item's secret and write it; runs inside
+    the backend's fill_context after the origin guard passed, in the command's isolated world.
+    ``with_identifier`` also writes the login's (non-secret) identifier; ``require_empty`` see
+    :func:`browser_vault_fill`; ``stamps`` learns whether the page was found blocked."""
     from agent.redact import register_vault_redaction_value
-    from agent.vault_login_classifier import build_fill_js, select_checkout_fills, select_password_fill
+    from agent.vault_login_classifier import (
+        ClassifiedLoginControl,
+        LoginControl,
+        best_password_control,
+        build_inspection_js,
+        classify_checkout_control,
+        classify_login_control,
+        select_checkout_fills,
+        select_password_fill,
+    )
     from agent.vault_backends import UnlockRequired
-    from agent.vault_store import ADDRESS_FIELDS, PAYMENT_FIELDS
+    from agent.vault_store import ADDRESS_FIELDS, PAYMENT_FIELDS, scrub_secret_from_text
 
-    classified, refused = _inspect_fill_targets(effective_task_id, nonce, meta, require_empty, with_identifier)
-    if refused is not None:
-        return json.loads(refused)
+    # ── Inspect + classify page controls ────────────────────────────────────
+    inspect = _eval_js(effective_task_id, build_inspection_js(nonce))
+    if not inspect.get("success"):
+        return json.dumps(
+            {"success": False, "error": f"Could not inspect page inputs: {inspect.get('error', 'eval failed')}"}
+        )
+    raw_controls = _parse_json_result(inspect.get("result"))
+    if isinstance(raw_controls, str):
+        raw_controls = _parse_json_result(raw_controls)
+    if not isinstance(raw_controls, list):
+        return json.dumps({"success": False, "error": "Page input inspection returned no usable controls."})
+
+    classify = classify_login_control if meta.kind == "login" else classify_checkout_control
+    classified: list[ClassifiedLoginControl] = []
+    # Every inspected control's type, classified or not: the identifier fallback picks an
+    # unclassified text box, and it is typed like any other text field.
+    type_by_index: dict[int, str] = {}
+    for raw in raw_controls:
+        if not isinstance(raw, dict):
+            continue
+        control = LoginControl.from_dict(raw)
+        type_by_index[control.index] = control.type
+        result = classify(control)
+        if result is not None:
+            classified.append(result)
+    if not classified:
+        return json.dumps({"success": False, "error": f"No {meta.kind} form fields were found on the current page."})
+    if require_empty:
+        # Before anything is resolved: a login needs an actual, empty type=password target (the same
+        # control the writer selects).
+        if meta.kind != "login":
+            return json.dumps({"success": False, "error_type": "unsupported",
+                               "error": "require_empty applies to login fills only."})
+        target = best_password_control(classified)
+        if target is None:
+            return json.dumps({"success": False, "error_type": "no_password_field",
+                               "error": "No password field on the page. Nothing was resolved or written."})
+        if target.control.has_value:
+            return json.dumps({"success": False, "error_type": "field_not_empty",
+                               "error": "Refused: the password field already holds a value. Nothing was resolved or written."})
 
     # ── Resolve secret and fill (secret never enters any logged string) ─────
+    identifier_fill: list[dict[str, Any]] = []
     try:
         if meta.kind == "login":
             secret = {"password": backend.resolve_password(handle)}
             fills = select_password_fill(classified, secret["password"])
             if with_identifier:
-                fills += _identifier_fill(classified, fills, str(meta.identifier or ""))
+                identifier_fill = _identifier_fill(classified, raw_controls, fills, str(meta.identifier or ""),
+                                                   meta.identifier_type)
+                fills += identifier_fill
         else:
             secret = backend.resolve_secret(handle)
             fills = select_checkout_fills(classified, secret, PAYMENT_FIELDS if meta.kind == "payment" else ADDRESS_FIELDS)
     except UnlockRequired:
-        return {"success": False, "error_type": "unlock_required",
-                "error": f"{backend.display_name} locked again; call browser_vault action=unlock."}
+        return json.dumps({"success": False, "error_type": "unlock_required",
+                           "error": f"{backend.display_name} locked again; call browser_vault action=unlock."})
     if not fills:
-        return {"success": False, "error": f"No fillable {meta.kind} field matched the saved item on this page."}
+        return json.dumps(
+            {"success": False, "error": f"No fillable {meta.kind} field matched the saved item on this page."}
+        )
 
     # A dialog or a blocked renderer: never send the secret. Otherwise the page's clock (read in the isolated
-    # world) anchors the script's budget (defence in depth against a script released late; FILL_PAGE_BUDGET_S).
-    anchor, refusal = _send_gate(effective_task_id)
-    if refusal is not None:
-        stamps.page_blocked = True
-        return refusal
+    # world) anchors the fill script's budget (defence in depth against a script released late;
+    # FILL_PAGE_BUDGET_S).
+    anchor, blocked = _send_gate(effective_task_id)
+    if blocked is not None:
+        if stamps is not None:
+            stamps.page_blocked = True
+        return json.dumps(blocked)
 
     # Register the secret bytes with the model-egress redaction boundary
     # BEFORE they touch the page: any later browser_* result (including
@@ -888,91 +1552,63 @@ def _fill_inspected_page(backend: Any, handle: str, meta: Any, page_origin: str,
     for value in (secret.values() if meta.kind == "payment" else [secret.get("password", "")]):
         register_vault_redaction_value(value)
 
-    try:
-        fill_result = _eval_js_secret(
-            effective_task_id, build_fill_js(fills, expected_origin=page_origin, nonce=nonce,
-                                             require_empty=require_empty, anchor=anchor)
-        )
-    except Exception as exc:  # health: allow BLE001 -- any failure after sending is reported as not established
-        fill_result = {"success": False, "error": f"{type(exc).__name__}"}
-    if not fill_result.get("success"):
-        if fill_result.get("sent") is False:  # never reached the page: its own refusal, nothing written
-            return {"success": False, **({"error_type": fill_result["error_type"]} if fill_result.get("error_type") else {}),
-                    "error": str(fill_result.get("error") or "fill failed")}
-        stamps.page_blocked = True  # the stamp cleanup is still sent, with the short wait
-        return _after_send(effective_task_id, fill_result)
-    stamps.removed_by_fill_script = True  # the script ran to completion, including its finally
-    return json.loads(_fill_outcome(_parse_json_result(fill_result.get("result")), backend, meta, page_origin, fills))
+    # Trusted typing (CDP ``Input.insertText``) types the identifier when the task's CDP supervisor
+    # is available: a controlled input (React/Vue/MUI) accepts a trusted input event and rejects a
+    # JS value write. ``Input.insertText`` types into whatever holds focus, so the focus is
+    # asserted immediately before every single keystroke (build_focus_js) and the value is read
+    # back after it. A page backend (plugin browser) has no CDP channel: that path stays on JS.
+    supervisor, insert_text, page_backend = _typing_channel(effective_task_id)
+    # The trusted path types into the SUPERVISOR's page: only use it when that page is the page the
+    # inspection stamped (no plugin page backend in front of it).
+    trusted = (bool(callable(insert_text)) and page_backend is None
+               and _eval_js(effective_task_id, _FRAME_PROBE).get("result") is not True)
+    # Only a login's identifier is typed: Input.insertText lands wherever focus is when the browser
+    # processes it, and a frame inside a closed shadow root (which no page script can see) can take
+    # focus after the check. The password, card and address values go by the guarded JS write,
+    # which addresses the stamped control itself; an address is bound to its site like a card.
+    type_fills = [f for f in fills
+                  if f["index"] in type_by_index
+                  and type_by_index[f["index"]] not in ("select", "checkbox", "radio")
+                  and meta.kind == "login" and f.get("token") != "current-password"]
+    js_fills = [f for f in fills if f not in type_fills]
+
+    if trusted and type_fills:
+        typed = _trusted_typing_fill(supervisor, effective_task_id, type_fills, js_fills,
+                                     page_origin, nonce, secret, require_empty=require_empty, anchor=anchor,
+                                     stamps=stamps)
+        if not typed.get("ok"):
+            return json.dumps({k: v for k, v in typed.items() if k != "ok"})
+    else:
+        written = _js_write(effective_task_id, fills, page_origin, nonce, secret, require_empty=require_empty,
+                            anchor=anchor, stamps=stamps)
+        if not written.get("success"):
+            return json.dumps(written)
+
+    checked = _read_back(effective_task_id, fills, nonce, page_origin)
+    if not checked.get("success"):
+        return json.dumps(checked)
+    landed = int(checked["landed"])
 
 
-class _InspectionStamps:
-    """Whether this inspection's stamps still need removing: the fill script removes them itself when it
-    runs to completion; on every other exit the caller does."""
-
-    removed_by_fill_script = False
-    page_blocked = False  # the page did not answer: the cleanup is still sent, with a short wait
-    new_document = False  # the cleanup found the isolated world gone: a new document, none of our stamps
-
-
-@contextlib.contextmanager
-def _inspection_stamps(task_id: str, nonce: str, stamps: _InspectionStamps):
-    """Remove the stamps of inspection ``nonce`` (only those) when the block exits, however it exits,
-    unless the fill script already did. The cleanup runs in the command's isolated world, where the
-    inspection's registry lives."""
-    from agent.vault_login_classifier import build_clear_stamps_js
-
-    try:
-        yield stamps
-    finally:
-        if not stamps.removed_by_fill_script:
-            res = _eval_js(task_id, build_clear_stamps_js(nonce), timeout=_PAGE_CLOCK_WAIT_S if stamps.page_blocked else None)
-            stamps.new_document = _world_gone(res)
-
-
-def _inspect_fill_targets(task_id: str, nonce: str, meta: Any, require_empty: bool,
-                          with_identifier: bool = False) -> tuple[list, Optional[str]]:
-    """Inspect and classify the page's controls (stamping them with ``nonce``), and refuse before anything
-    is resolved when there is nothing to fill. A login needs an actual ``type=password`` target (the same
-    control the writer selects) unless ``with_identifier`` fills an identifier-only step, and, with
-    ``require_empty``, one that holds no value."""
-    from agent.vault_login_classifier import (
-        LoginControl,
-        best_password_control,
-        build_inspection_js,
-        classify_checkout_control,
-        classify_login_control,
-    )
-
-    def refuse(error: str, error_type: Optional[str] = None) -> tuple[list, str]:
-        return [], json.dumps({"success": False, **({"error_type": error_type} if error_type else {}), "error": error})
-
-    inspect = _eval_js(task_id, build_inspection_js(nonce))
-    if not inspect.get("success"):
-        return refuse(f"Could not inspect page inputs: {inspect.get('error', 'eval failed')}")
-    raw_controls = _parse_json_result(inspect.get("result"))
-    if isinstance(raw_controls, str):
-        raw_controls = _parse_json_result(raw_controls)
-    if not isinstance(raw_controls, list):
-        return refuse("Page input inspection returned no usable controls.")
-
-    classify = classify_login_control if meta.kind == "login" else classify_checkout_control
-    classified = [c for c in (classify(LoginControl.from_dict(raw)) for raw in raw_controls if isinstance(raw, dict))
-                  if c is not None]
-    if not classified:
-        return refuse(f"No {meta.kind} form fields were found on the current page.")
-    if require_empty and meta.kind != "login":
-        return refuse("require_empty applies to login fills only.", "unsupported")
+    out = {"success": True, "filled_fields": landed, "backend": backend.name,
+           "kind": meta.kind, "origin": page_origin}
+    if meta.kind == "login":
+        # The read-back passed, so every targeted field holds its value: the identifier was filled
+        # exactly when one was targeted.
+        out["identifier_filled"] = bool(identifier_fill)
+        out["next"] = _login_next(meta, identifier_filled=bool(identifier_fill))
     if meta.kind != "login":
-        return classified, None
-    target = best_password_control(classified)
-    if target is None and require_empty:
-        return refuse("No password field on the page. Nothing was resolved or written.", "no_password_field")
-    if target is None and not with_identifier:
-        return refuse("No fillable login field matched the saved item on this page.")
-    if require_empty and target.control.has_value:
-        return refuse("Refused: the password field already holds a value. Nothing was resolved or written.",
-                      "field_not_empty")
-    return classified, None
+        out["fields"] = sorted(f["token"] for f in fills)  # which controls were targeted, never the values
+    return json.dumps(out)
+
+
+def _login_next(meta: Any, *, identifier_filled: bool) -> str:
+    """The next step after a login fill landed: submit, after typing the identifier when the fill
+    found no single box for it (the password field is filled; the username box may still be empty)."""
+    first = ("Type the identifier into the username field if the form has one, then submit."
+             if meta.identifier and not identifier_filled else "Submit.")
+    return (first + " If the site then asks for a verification code, call browser_vault action=enter_code with "
+            "this handle" + (" (a code will be generated automatically)." if meta.has_otp else "."))
 
 
 # What the fill script reports when the page changed under it, did not keep the exact value (what was written
@@ -1045,8 +1681,10 @@ def _in_page_refusal(parsed: Any, page_origin: str) -> Optional[dict[str, Any]]:
         return None
     written = _written_clause(parsed)
     if refused == "origin_changed":
+        # The origin guard is the script's first statement: its refusal carries no count, and nothing ran.
+        written = written if "written" in parsed else "Nothing was written."
         error = ("Refused: the page navigated away from the bound origin "
-                 f"({page_origin}) before the fill could write. " + written)
+                 f"({page_origin}) before the fill could run (now on {parsed.get('found') or 'unknown'}). " + written)
         return {"success": False, "error_type": refused, "error": error}
     if refused == "value_mismatch":
         cleared = parsed.get("cleared") is True and parsed.get("intact") is True
@@ -1116,36 +1754,6 @@ def _code_write_outcome(parsed: Any, origin: str, source: str, expected: int) ->
     return out
 
 
-def _fill_outcome(parsed: Any, backend: Any, meta: Any, page_origin: str, fills: list) -> str:
-    """The tool result for the fill script's report: counts and metadata, never values."""
-    if isinstance(parsed, str):
-        parsed = _parse_json_result(parsed)
-    refusal = _in_page_refusal(parsed, page_origin)
-    if refusal is not None:
-        return json.dumps(refusal)
-    filled, written = _counts(parsed)
-    complete = bool(fills) and filled == len(fills) and written == len(fills)  # N-k: every targeted field
-
-    out: dict[str, Any] = {"success": complete, "filled_fields": filled, "backend": backend.name,
-                           "kind": meta.kind, "origin": page_origin}
-    if meta.kind == "login" and complete:
-        out["next"] = ("Submit. If the site then asks for a verification code, call browser_vault action=enter_code with this handle"
-                       + (" (a code will be generated automatically)." if meta.has_otp else "."))
-    elif filled:
-        out["error_type"] = "partial_fill"
-        out["error"] = _partial(filled, written, len(fills), "targeted fields")
-    elif written is not None and written > 0:  # FC-1: written (or attempted), but nothing held a value
-        out["error"] = (f"{_written_clause(parsed, before=False)} None of the targeted fields held a value after the page's own "
-                        "events (the page emptied or changed it); nothing is filled. Do not submit this form.")
-    elif written == 0:
-        out["error"] = "No targeted field was written."
-    else:
-        out["error"] = "No targeted field holds a value; whether anything was written is not established."
-    if meta.kind != "login":
-        out["fields"] = sorted(f["token"] for f in fills)  # which controls were targeted, never the values
-    return json.dumps(out)
-
-
 def _confirm_payment_fill(label: str, origin: str) -> bool:
     """Human confirmation before a card is written into a page: a prompt injection that reaches a checkout
     must not be able to spend. Routes through the approval surface of the active session (gateway button
@@ -1168,9 +1776,9 @@ BROWSER_VAULT_SCHEMA = {
     "description": (
         "Fill saved logins, 2FA codes, cards and addresses on the CURRENT browser page. Secrets never "
         "enter the conversation. "
-        "Actions: list (call first: saved logins/cards/addresses as handles; logins carry the identifier you type "
-        "yourself with the browser's input tool; locked password managers appear under `locked`); fill (handle: "
-        "the password for a login, card fields after the user confirms, address fields; refused unless the page "
+        "Actions: list (call first: saved logins/cards/addresses as handles; locked password managers appear "
+        "under `locked`); fill (handle: a login writes the identifier and the password, card fields after the "
+        "user confirms, address fields; refused unless the page "
         "origin matches the item); save_login (nothing saved for this site: the user enters it in a masked prompt, "
         "Hermes saves and fills it); enter_code (a one-time/2FA code after the password: generated from a saved "
         "authenticator key or asked of the user; no_code_field means approve on their device); unlock (backend: "
@@ -1202,7 +1810,11 @@ def _bot_desktop_browser_session(task_id: Optional[str]) -> bool:
 def _fenced_page_op(task_id: Optional[str], fn) -> str:
     """Vault operations focus, inspect and fill the page over the supervisor socket, bypassing
     browser_exec; they must honour the Bot Desktop lease like every other page access, or a human
-    typing a credential on the taken-over screen could be read or written to."""
+    typing a credential on the taken-over screen could be read or written to.
+
+    One exception: removing an operation's own stamps (``_stamps_removed``) still runs after a
+    takeover. It reads and writes no value, moves no focus and fires no event, and the stamps carry
+    a per-operation name that nothing else would ever remove."""
     from tools.browser_session import run_fenced, session_for_task
 
     res = run_fenced(session_for_task(task_id), lambda: {"raw": fn()})

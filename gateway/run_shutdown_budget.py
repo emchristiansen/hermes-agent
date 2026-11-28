@@ -300,13 +300,13 @@ def close_step(failed: list) -> Callable[[str, Callable[[], Any]], Any]:
 
 def stores_closed(elapsed: float, failed=()) -> None:
     """The stop's close verdict, the only one that lets the bootstrap's release go ahead: no close step
-    raised (*failed*) and no SessionDB close was left unfinished (``hermes_state.unsettled_closes``: a
+    raised (*failed*) and no SessionDB close was left unfinished (``persistence.sqlite._holder.unsettled_closes``: a
     close that raised in a layer that swallows it, or a token writer still live past its join). Otherwise
     the stores stay retained, as for a live writer. A stop that raises, is cancelled or times out first
     keeps the retention ``stop()`` took before it started."""
     import logging
     from gateway.runtime_ownership import process_ownership
-    from hermes_state import unsettled_closes
+    from persistence.sqlite._holder import unsettled_closes
     unfinished = [*failed, *unsettled_closes()]
     if unfinished:
         retain_open_stores(f"SessionDB close did not finish: {', '.join(unfinished)}")

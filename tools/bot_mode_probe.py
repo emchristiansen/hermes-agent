@@ -15,7 +15,7 @@ from __future__ import annotations
 import os
 import re
 import threading
-from collections.abc import Collection
+from collections.abc import Collection, Mapping
 from pathlib import Path
 
 _PROTOCOL_HEADING = "## Messaging other agents"
@@ -503,21 +503,27 @@ def session_is_canonical_bot_chat(db, session_id: str | None, title: str | None)
     ``gateway_routing`` entry (``agent:<profile>:local:dm:<chat id>``) to a successor session
     whose title comes from its first message; the chat id still names the "Bot Chat" row, and
     the successor is where every message to that chat lands. Fails closed: any lookup failure
-    is "not canonical", which is today's title-only answer."""
+    is "not canonical", which is today's title-only answer. *db* is a storage interface handle
+    (``persistence_assembly.Persistence``: its ``routing`` and ``sessions`` repositories) or a
+    client store with the same reads under their store names."""
     if str(title or "").strip() == BOT_CHAT_TITLE:
         return True
     if db is None or not session_id:
         return False
 
     def routed_from_bot_chat() -> bool:
-        entry = db.gateway_routing_entry_for_session(session_id)
-        origin = entry.get("origin") if isinstance(entry, dict) else None
-        if not isinstance(origin, dict) or origin.get("platform") != "local" or origin.get("chat_type") != "dm":
+        from persistence_assembly import Persistence
+        if isinstance(db, Persistence):
+            entry, get_title = db.routing.routing_entry_for_session(session_id), db.sessions.get_title
+        else:
+            entry, get_title = db.gateway_routing_entry_for_session(session_id), db.get_session_title
+        origin = entry.get("origin") if isinstance(entry, Mapping) else None
+        if not isinstance(origin, Mapping) or origin.get("platform") != "local" or origin.get("chat_type") != "dm":
             return False
         chat_id = origin.get("chat_id")
         if not isinstance(chat_id, str) or not chat_id or chat_id == session_id:
             return False
-        return str(db.get_session_title(chat_id) or "").strip() == BOT_CHAT_TITLE
+        return str(get_title(chat_id) or "").strip() == BOT_CHAT_TITLE
     return _swallow(routed_from_bot_chat, False)
 
 

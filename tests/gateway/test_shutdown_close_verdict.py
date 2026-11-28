@@ -44,7 +44,7 @@ def _let_go(contender):
 def _bootstrap_patches(run_runner):
     """The external boot chores and listeners of ``start_gateway`` (no live services, no provider);
     runtime initialization, the drain, the stop, ownership and SessionDB stay real."""
-    from gateway import run, run_bootstrap as boot, run_runtime as runtime
+    from gateway import run, run_bootstrap as boot
 
     async def nothing(*args, **kwargs):
         return None
@@ -70,7 +70,7 @@ def _bootstrap_patches(run_runner):
         patch.object(run, '_ensure_windows_gateway_venv_imports'),
         patch.object(run, '_run_planned_stop_watcher'),
         patch('gateway.run_startup.recover_left_core_at_gateway_start'),
-        patch.object(runtime, 'start_gateway_runtime_api', nothing),
+        patch('gateway.run_runtime_listener.start_gateway_runtime_api', nothing),
         patch('hermes_cli.nous_auth_keepalive.start_nous_auth_keepalive'),
         patch('gateway.lifecycle_ledger.record_startup', return_value=None),
         patch('gateway.code_skew.record_boot_fingerprint'),

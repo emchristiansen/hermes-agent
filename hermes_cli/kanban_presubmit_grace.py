@@ -168,7 +168,7 @@ def accepted(marker_payload) -> bool:
             if ledger.execute('SELECT 1 FROM session_admissions WHERE target_session_id=? AND request_id=?',
                               (sid, request)).fetchone():
                 return True
-            from hermes_state_terminal import ADMISSION_PREFIX
+            from persistence.sqlite.conversation._store.terminal import ADMISSION_PREFIX
             return ledger.execute(
                 "SELECT 1 FROM state_meta WHERE key GLOB ? AND json_valid(value) "
                 "AND json_extract(value, '$.target_session_id')=? AND json_extract(value, '$.request_id')=?",

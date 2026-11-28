@@ -8,7 +8,7 @@ a cron run (``CRON_PRINCIPAL_ID``), a process completion or heartbeat (``automat
 notices (a Bot Chat sat ten hours behind one).
 
 Such a row settles through the same fenced resolution a person's Discard uses
-(``resolve_unknown_session_input``): terminal ``interrupted``, never requeued or replayed, with a
+(``admissions.resolve_unknown``): terminal ``interrupted``, never requeued or replayed, with a
 Hermes transcript notice committed in the same transaction. No second recovery store.
 
 A Kanban card attempt lost because its owner itself ended (this owner already stopping or restarting
@@ -32,7 +32,9 @@ import asyncio
 import logging
 import sqlite3
 
-from hermes_state_keys import CRON_PRINCIPAL_ID
+from gateway.session_persistence import authority_persistence
+from persistence.authority.vocabulary import CRON_PRINCIPAL_ID
+from persistence.core.errors import STORE_FAILURES
 
 logger = logging.getLogger(__name__)
 
@@ -51,8 +53,9 @@ def is_unattended(row) -> bool:
             or 'automation' in native or 'webhook_delivery' in native)
 
 
-def _unattended_unknown(rows):
-    return [row for row in rows if row['status'] == 'unknown' and is_unattended(row)]
+def _unattended_unknown(records):
+    from gateway.session_authority import admission_row
+    return [row for row in map(admission_row, records) if row['status'] == 'unknown' and is_unattended(row)]
 
 
 def owner_ending(authority) -> bool:
@@ -65,27 +68,27 @@ def owner_ending(authority) -> bool:
 
 
 # Transient board/store failures: the owed result stays owed and its terminal receipt waits.
-_STORAGE_ERRORS = (OSError, sqlite3.OperationalError)
+_STORAGE_ERRORS = (OSError, sqlite3.OperationalError, *STORE_FAILURES)
 # Capped backoff for the drain's in-place retry of an owed publication.
 _OWED_RETRY_MIN_S, _OWED_RETRY_MAX_S = 0.5, 5.0
 
 
-def publish_owed_restart(db, row) -> bool:
+def publish_owed_restart(store, row) -> bool:
     """Publish the restart result ``row`` owes (``OWNER_RESTART``) before its terminal settlement, so
     a submitter or dispatcher that reads the terminal receipt also reads the cause. True once the row
     may settle: recorded now, nothing owed, or moot (``record_owner_restart_result`` refuses a stale
     run or claim and never writes over an existing result; an attempt whose board policy is not this
     one's has nowhere to record it). The row's session fences an attempt whose interpreter never
     bound. A store that cannot take the write now raises (``_STORAGE_ERRORS``): the row stays owed.
-    Any other failure is logged and settles without it, leaving the ordinary crash booking."""
-    from hermes_state_runtime import OWNER_RESTART
+    Any other failure is logged and settles without it, leaving the ordinary crash booking.
+    *store* is the profile's storage interface handle."""
+    from persistence.authority.vocabulary import OWNER_RESTART
     card = (row.get('payload') or {}).get('kanban_card_v1')
     if row.get('outcome') != OWNER_RESTART or card is None:
         return True
     from gateway.session_kanban import card_board_db, record_owner_restart_result
     try:
-        with db._read_ctx() as conn:
-            board_db = card_board_db(conn, row)
+        board_db = card_board_db(store, row)
         if board_db is not None and record_owner_restart_result(card, board_db, row.get('target_session_id')):
             logger.info('Kanban attempt %s/%s run %s: owner restart recorded (not replayed)',
                         card.get('board'), card.get('task_id'), card.get('run_id'))
@@ -96,34 +99,29 @@ def publish_owed_restart(db, row) -> bool:
     return True
 
 
-def settle_recovered_unattended(db, epoch) -> int:
-    """Boot recovery, right after ``recover_session_inputs`` fenced lost turns ``unknown`` and before
-    any FIFO is scheduled: settle every unattended one. Synchronous; runs off the owner loop. A row
-    whose owed restart result cannot be published now stays ``unknown`` for its drain to retry
-    (``recover_local_sessions`` schedules it)."""
+def settle_recovered_unattended(store, epoch) -> int:
+    """Boot recovery, right after ``admissions.recover`` fenced lost turns ``unknown`` and before
+    any FIFO is scheduled: settle every unattended one. Synchronous; runs off the owner loop.
+    *store* is the profile's storage interface handle. A row whose owed restart result cannot be
+    published now stays ``unknown`` for its drain to retry (``recover_local_sessions`` schedules it)."""
     from agent.turn_failure_copy import AUTOMATION_INTERRUPTED_NOTICE
     from gateway.session_ingress_media import release_admission_media
-    from gateway.session_results import close_discarded_turn
-    from hermes_state_runtime import RuntimeStoreError, _row, resolve_unknown_session_input
-    with db._read_ctx() as conn:
-        rows = [_row(r) for r in conn.execute(
-            "SELECT * FROM session_admissions WHERE status='unknown' ORDER BY seq").fetchall()]
+    from persistence.core.errors import AuthorityRefusal
     settled = 0
-    for row in _unattended_unknown(rows):
+    for row in _unattended_unknown(store.admissions.list_unknown()):
         try:
-            publish_owed_restart(db, row)
+            publish_owed_restart(store, row)
         except _STORAGE_ERRORS as exc:
             logger.warning('Lost Kanban admission %s left owed: owner restart not published (%r)',
                            row['admission_id'], exc)
             continue
         try:
-            resolve_unknown_session_input(
-                db, epoch=epoch, admission_id=row['admission_id'], generation=row['generation'],
-                _terminal_write=lambda conn, lost: close_discarded_turn(db, conn, lost, AUTOMATION_INTERRUPTED_NOTICE))
-        except RuntimeStoreError as exc:
+            store.admissions.resolve_unknown(epoch=epoch, admission_id=row['admission_id'],
+                                             generation=row['generation'], notice=AUTOMATION_INTERRUPTED_NOTICE)
+        except AuthorityRefusal as exc:
             logger.warning('Lost automation admission %s left unknown: %s', row['admission_id'], exc.reason)
             continue
-        release_admission_media(db, row['admission_id'])
+        release_admission_media(store, row['admission_id'])
         settled += 1
         logger.info('Lost automation admission %s on session %s settled interrupted (not replayed)',
                     row['admission_id'], row['target_session_id'])
@@ -137,7 +135,7 @@ async def _published_in_drain(authority, row) -> bool:
     delay = _OWED_RETRY_MIN_S
     while True:
         try:
-            return await asyncio.to_thread(publish_owed_restart, authority.db, row)
+            return await asyncio.to_thread(publish_owed_restart, authority_persistence(authority), row)
         except _STORAGE_ERRORS as exc:
             if owner_ending(authority):
                 logger.warning('Lost Kanban admission %s left owed for the next owner: owner restart not '
@@ -154,8 +152,8 @@ async def settle_unattended_unknown(authority, ref) -> bool:
     settle the unattended ones through the owner's resolution. True when any settled, so the
     drain re-reads its FIFO instead of pausing; a person's ``unknown`` row still pauses it."""
     from agent.turn_failure_copy import AUTOMATION_INTERRUPTED_NOTICE
-    from hermes_state_runtime import RuntimeStoreError, list_session_admissions
-    rows = await asyncio.to_thread(list_session_admissions, authority.db, session_id=ref.session_id)
+    from persistence.core.errors import AuthorityRefusal
+    rows = await asyncio.to_thread(authority_persistence(authority).admissions.list, session_id=ref.session_id)
     settled = False
     for row in _unattended_unknown(rows):
         if not await _published_in_drain(authority, row):
@@ -163,7 +161,7 @@ async def settle_unattended_unknown(authority, ref) -> bool:
         try:
             await authority.resolve_unknown_as_owner(ref, row['admission_id'], row['generation'],
                                                      notice=AUTOMATION_INTERRUPTED_NOTICE)
-        except RuntimeStoreError as exc:
+        except AuthorityRefusal as exc:
             logger.warning('Lost automation admission %s left unknown: %s', row['admission_id'], exc.reason)
             continue
         settled = True

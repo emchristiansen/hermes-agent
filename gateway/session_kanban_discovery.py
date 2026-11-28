@@ -26,7 +26,16 @@ import asyncio
 import json
 from pathlib import Path
 
-from hermes_state_runtime import RuntimeStoreError
+from persistence.core.errors import AuthorityRefusal
+
+
+def _owner_db(authority):
+    """Worker thread: this owner's store location, as ``gateway.session_kanban.run_task`` records it in the
+    ``owner_admitted`` marker (the legacy ``authority.db.db_path`` went with the old session store)."""
+    from gateway.session_persistence import authority_persistence
+    from persistence_assembly import store_location
+    scope = authority_persistence(authority).scope
+    return (store_location(scope) or scope.profile_dir).resolve()
 
 
 def _read_claim(authority, params):
@@ -39,7 +48,7 @@ def _read_claim(authority, params):
     from hermes_cli import kanban_db as kb
     db_path = kb.kanban_db_path(board=params['board'])
     if not db_path.is_file():
-        raise RuntimeStoreError('not_found')
+        raise AuthorityRefusal('not_found')
     conn = sqlite3.connect(db_path.resolve().as_uri() + '?mode=ro', uri=True)
     try:
         conn.row_factory = sqlite3.Row
@@ -50,17 +59,16 @@ def _read_claim(authority, params):
                                   "AND kind='owner_admitted' ORDER BY id DESC LIMIT 1",
                                   (params['task_id'], params['run_id'])).fetchone()
         except sqlite3.OperationalError as exc:  # no tasks table: not an initialized board
-            raise RuntimeStoreError('not_found') from exc
+            raise AuthorityRefusal('not_found') from exc
     finally:
         conn.close()
     if not (task and task.status == 'running' and task.current_run_id == params['run_id']):
-        raise RuntimeStoreError('stale_kanban_claim')
+        raise AuthorityRefusal('stale_kanban_claim')
     if marker is None:
-        raise RuntimeStoreError('not_found')
+        raise AuthorityRefusal('not_found')
     payload = json.loads(marker[0])
-    if not isinstance(payload.get('session_id'), str) or Path(str(payload.get('db'))).resolve() != Path(
-            authority.db.db_path).resolve():
-        raise RuntimeStoreError('not_found')  # admitted by another owner: not this endpoint's session
+    if not isinstance(payload.get('session_id'), str) or Path(str(payload.get('db'))).resolve() != _owner_db(authority):
+        raise AuthorityRefusal('not_found')  # admitted by another owner: not this endpoint's session
     return payload['session_id'], str(db_path)
 
 
@@ -76,16 +84,16 @@ async def kanban_run(connection, ref, params):
     required = {'board': str, 'task_id': str, 'run_id': int}
     if (set(params) - set(required) - {'profile'}
             or any(type(params.get(key)) is not kind for key, kind in required.items())):
-        raise RuntimeStoreError('invalid_params')
+        raise AuthorityRefusal('invalid_params')
     if 'session:read' not in connection.actor.capabilities:
-        raise RuntimeStoreError('permission_denied')
+        raise AuthorityRefusal('permission_denied')
     authority = connection.authority
     if params.get('profile') is not None:
         from hermes_cli.profiles import profile_matches_home
         if not isinstance(params['profile'], str):
-            raise RuntimeStoreError('invalid_params')
+            raise AuthorityRefusal('invalid_params')
         if params['profile'] and not profile_matches_home(params['profile'], Path(authority.profile_id)):
-            raise RuntimeStoreError('profile_mismatch')
+            raise AuthorityRefusal('profile_mismatch')
     session_id, db_path = await asyncio.to_thread(_read_claim, authority, params)
     from gateway.session_contract import SessionRef
     ref = SessionRef(authority.profile_id, session_id)
@@ -93,26 +101,26 @@ async def kanban_run(connection, ref, params):
     # restore anything. The check and the authorization share one synchronous step on the owner loop, so
     # no await lets the entry leave between them; a session that is gone anyway is refused as stale.
     if session_id not in authority.sessions:
-        raise RuntimeStoreError('stale_kanban_claim')
+        raise AuthorityRefusal('stale_kanban_claim')
     from gateway.session_retirement import LISTING_READ
     token = LISTING_READ.set(True)  # a lookup must not reset a retired route's idle timer
     try:
         authority.authorize(connection.actor, ref, 'session:read')
-    except RuntimeStoreError as exc:
+    except AuthorityRefusal as exc:
         if exc.reason == 'not_found':
-            raise RuntimeStoreError('stale_kanban_claim') from exc
+            raise AuthorityRefusal('stale_kanban_claim') from exc
         raise
     finally:
         LISTING_READ.reset(token)
     live = authority.sessions.get(session_id)
     if live is None:
-        raise RuntimeStoreError('stale_kanban_claim')
+        raise AuthorityRefusal('stale_kanban_claim')
     with live.event_stream.lock:
         handle = authority._handle(ref)
     if handle.execution_state != 'running':
-        raise RuntimeStoreError('stale_kanban_claim')
+        raise AuthorityRefusal('stale_kanban_claim')
     if not await asyncio.to_thread(_is_this_run, authority, session_id, handle.execution_generation, params, db_path):
-        raise RuntimeStoreError('stale_kanban_claim')
+        raise AuthorityRefusal('stale_kanban_claim')
     return {'board': params['board'], 'task_id': params['task_id'], 'run_id': params['run_id'],
             'session_id': session_id, 'execution_generation': handle.execution_generation,
             'owner': {'profile_id': authority.profile_id, 'instance_id': authority.instance_id,

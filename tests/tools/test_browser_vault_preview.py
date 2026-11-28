@@ -41,8 +41,10 @@ class PreviewWindow:
             result = json.dumps({"timeOrigin": 1.0, "now": 0.0})
         elif "location.href" in expression:
             result = self.origin + "/login"
-        elif "data-hermes-vault-slot\", nonce" in expression:
+        elif 'setAttribute("data-hermes-vault-slot-" + nonce' in expression:
             result = json.dumps(CONTROLS)
+        elif "reverted" in expression:  # read-back pass: the page kept the value
+            result = json.dumps({"landed": 1, "reverted": 0, "missing": []})
         else:
             result = json.dumps({"filled": 1, "written": 1, "roles": ["current-password"]})
         return json.dumps({"success": True, "result": result})
@@ -86,10 +88,14 @@ def test_preview_fill_writes_through_the_pinned_tab_and_redacts_echoes(home):
         "action": "fill", "handle": meta.id, "target": "preview"}, InlineToolContext(effective_task_id="t"))
     result = json.loads(raw)
     assert result["success"] is True and result["filled_fields"] == 1 and result["origin"] == ORIGIN, result
-    # origin read, page-clock read, inspection, page-clock read (the fill's anchor), fill script
-    assert window.ops() == ["open", "evaluate", "evaluate", "evaluate", "evaluate", "evaluate", "close"]
-    assert [c["expression"] for c in window.calls[2:6:2]] == [PAGE_CLOCK_JS, PAGE_CLOCK_JS]
-    assert json.dumps(password) in window.calls[-2]["expression"]
+    # origin read, page-clock read, inspection, page-clock read (the fill's anchor), fill, read-back polls,
+    # unstamp — all on the one pinned tab
+    ops = window.ops()
+    assert ops[0] == "open" and ops[-1] == "close" and set(ops[1:-1]) == {"evaluate"} and len(ops) >= 9
+    expressions = [c.get("expression", "") for c in window.calls]
+    assert expressions[2] == PAGE_CLOCK_JS and expressions.count(PAGE_CLOCK_JS) == 2
+    secret_calls = [e for e in expressions if json.dumps(password) in e]
+    assert secret_calls  # the fill and the read-back both carry the value; neither leaks it
     assert password not in raw
     # A page can echo its input into its text, an element label or an error.
     echoed = json.dumps({"success": True, "text": password, "elements": [{"label": password}], password: 1})

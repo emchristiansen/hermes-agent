@@ -447,7 +447,7 @@ def _replies_to_a_user(messages: list, after: Optional[int] = None) -> bool:
 
 def _used_here(row: dict) -> bool:
     """Whether *row* shows a model call made here: Hermes counts each call and its tokens on the session's row
-    (``hermes_state_usage.py``); an import writes none."""
+    (``persistence.sqlite.conversation._store.usage``); an import writes none."""
     return any(type(row.get(column)) is int and row[column] > 0
                for column in ("api_call_count", "input_tokens", "output_tokens"))
 
@@ -464,8 +464,8 @@ def continues_without_prompt(row: Any, messages: Any) -> bool:
 
     A transcript imported from another tool (``origin_json`` ``imported_from``) was decided by no build here, so its
     first turn here decides. Its replies count only when they came after the import, which records its last message
-    row (``hermes_state_portability.FOREIGN_IMPORT_THROUGH``): a reply whose row id (``_row_id``, from
-    ``get_messages_as_conversation(include_row_ids=True)``) is later. A row without its id cannot be placed and does
+    row (``persistence.housekeeping.maintenance.FOREIGN_IMPORT_THROUGH``): a reply whose row id (``_row_id``, from
+    :func:`stored_messages`) is later. A row without its id cannot be placed and does
     not count. An import recorded before that boundary existed cannot be split: it is under way once its row shows a
     model call made here (:func:`_used_here`) and it holds a reply. A compression child copies its parent's origin but
     is a continuation: its whole transcript counts."""
@@ -478,7 +478,7 @@ def continues_without_prompt(row: Any, messages: Any) -> bool:
     imported = origin.get("imported_from") if isinstance(origin, dict) else None
     if imported is None or row.get("parent_session_id"):
         return _replies_to_a_user(messages)
-    from hermes_state_portability import FOREIGN_IMPORT_THROUGH
+    from persistence.housekeeping.maintenance import FOREIGN_IMPORT_THROUGH
 
     through = imported.get(FOREIGN_IMPORT_THROUGH) if isinstance(imported, dict) else None
     if type(through) is not int or through < 0:
@@ -486,14 +486,41 @@ def continues_without_prompt(row: Any, messages: Any) -> bool:
     return _replies_to_a_user(messages, after=through)
 
 
+def _interface(db: Any) -> Any:
+    """*db* when it is a storage interface handle (``persistence_assembly.Persistence``), else ``None``: a client store
+    (a managed worker's ``RuntimeSessionStore``, the classic CLI's gateway client) keeps its own session-row verbs."""
+    from persistence_assembly import Persistence
+
+    return db if isinstance(db, Persistence) else None
+
+
+def _agent_store(agent: Any) -> Any:
+    """The store an agent's own session is read and written through: its writer's storage interface handle
+    (``agent_init_session.agent_interface``), else the store it was given."""
+    from agent.agent_init_session import agent_interface
+
+    return agent_interface(agent) or getattr(agent, "_session_db", None)
+
+
+def _session_row(db: Any, session_id: str) -> Any:
+    """*session_id*'s stored row as a dict (``SessionRecord.as_session_row``), or ``None``."""
+    store = _interface(db)
+    if store is None:
+        return db.get_session(session_id)
+    record = store.sessions.get(session_id)
+    return None if record is None else record.as_session_row()
+
+
 def foreign_import_view(db: Any, row: Any) -> Any:
     """*row* as :func:`continues_without_prompt` reads it: a CLI import of a foreign transcript carries no ``origin_json``
     (``hermes --resume`` refuses a row with one), so its ``imported_from`` record, kept beside the row
-    (``hermes_state_portability.FOREIGN_IMPORT_META_PREFIX``), is shown in a copy. Any other row is returned as is."""
+    (``persistence.housekeeping.maintenance.FOREIGN_IMPORT_META_PREFIX``), is shown in a copy. Any other row is returned
+    as is."""
     if not isinstance(row, dict) or row.get("origin_json") or not isinstance(row.get("id"), str):
         return row
-    from hermes_state_portability import FOREIGN_IMPORT_META_PREFIX
-    get_meta = getattr(db, "get_meta", None)
+    from persistence.housekeeping.maintenance import FOREIGN_IMPORT_META_PREFIX
+    store = _interface(db)
+    get_meta = store.state_meta.get if store is not None else getattr(db, "get_meta", None)
     record = get_meta(FOREIGN_IMPORT_META_PREFIX + row["id"]) if callable(get_meta) else None
     try:
         imported = json.loads(record) if record else None
@@ -508,7 +535,13 @@ def stored_messages(db: Any, session_id: str) -> list:
     need not keep a reply live (a context engine may return any valid list), but the rows it summarized still belong to
     the conversation; rows the user took back (undo, rewind) or a reset in place ended
     (:func:`forget_stored_prompt`) do not."""
-    return db.get_messages_as_conversation(session_id, include_row_ids=True, include_compacted=True)
+    store = _interface(db)
+    if store is None:
+        return db.get_messages_as_conversation(session_id, include_row_ids=True, include_compacted=True)
+    from persistence.conversation.messages import ConversationRequest, TranscriptView
+
+    request = ConversationRequest(view=TranscriptView.DISPLAY, include_row_ids=True)
+    return [message.as_openai_message() for message in store.messages.read_conversation(session_id, request)]
 
 
 def adopt_stored_prompt(agent: Any) -> None:
@@ -524,12 +557,12 @@ def adopt_stored_prompt(agent: Any) -> None:
     without one whose transcript is under way (:func:`continues_without_prompt`: a repaired prompt, a failed write):
     :func:`restore_home_guidance` marks that conversation, and one whose row cannot be read, as one whose decision is
     not shown. Any other session (a new one, a reset one, or one holding no reply) leaves the first build to decide."""
-    db = getattr(agent, "_session_db", None)
+    db = _agent_store(agent)
     session_id = getattr(agent, "session_id", None)
     if db is None or not session_id or not callable(getattr(agent, "_build_system_prompt", None)):
         return
     try:
-        row = foreign_import_view(db, db.get_session(session_id))
+        row = foreign_import_view(db, _session_row(db, session_id))
         prompt = row.get("system_prompt") if isinstance(row, dict) else None
         prompt = prompt if isinstance(prompt, str) else None
         continuing = (isinstance(row, dict) and not prompt
@@ -544,27 +577,33 @@ def adopt_stored_prompt(agent: Any) -> None:
 def forget_stored_prompt(agent: Any, *session_ids: str) -> None:
     """A reset in place (ACP /reset) ended the conversation but keeps its session: drop the stored prompt that recorded
     the ended conversation's decision, so no later restore or reconnect adopts it, and take the ended conversation's
-    rows out of the session's conversation (``SessionDB.end_conversation_in_place``), so neither its live rows (an
+    rows out of the session's conversation (``messages.end_conversation_in_place``), so neither its live rows (an
     agent that persists its own turns leaves them in place) nor those compaction summarized away read as a
     conversation under way. The next build stores the new prompt. *session_ids* are the session's rows besides the
     agent's own (the ACP-facing id after an internal rotation). For each, the conversation ends where it is read
-    back: the id itself, the session every resume reads for it (``SessionDB.resolve_resume_session_id``: after a
+    back: the id itself, the session every resume reads for it (``lineage.resolve_resume_target``: after a
     rotation the tip, even once a reconnect reopened the id and so cut it from its compression lineage), and every
-    compression segment of both (``SessionDB.get_compression_lineage``: after more than one rotation, the
+    compression segment of both (``lineage.lineage``: after more than one rotation, the
     intermediate ones too), so neither the model history nor the display lineage of a resume holds the ended
     conversation. Each segment ends in its own transaction, the agent's own first. A failed read of what a resume
     selects, or a failed write, raises: the caller must not report a reset whose old decision a reconnect would bring
     back; a retry ends the rest."""
-    db = getattr(agent, "_session_db", None)
+    db = _agent_store(agent)
     if db is None:
         return
+    store = _interface(db)
+    if store is not None:  # the storage interface's verbs; a client store (a managed worker's) keeps its own
+        resolve, lineage, end = (lambda sid: store.lineage.resolve_resume_target(sid, strict=True),
+                                 store.lineage.lineage, store.messages.end_conversation_in_place)
+    else:
+        resolve, lineage, end = (lambda sid: db.resolve_resume_session_id(sid, strict=True),
+                                 db.get_compression_lineage, db.end_conversation_in_place)
     segments = []
     for session_id in dict.fromkeys(filter(None, (getattr(agent, "session_id", None), *session_ids))):
-        resumed = db.resolve_resume_session_id(session_id, strict=True)
-        segments += [session_id, *reversed(db.get_compression_lineage(session_id)),
-                     resumed, *reversed(db.get_compression_lineage(resumed))]
+        resumed = resolve(session_id)
+        segments += [session_id, *reversed(lineage(session_id)), resumed, *reversed(lineage(resumed))]
     for session_id in dict.fromkeys(segments):
-        db.end_conversation_in_place(session_id)
+        end(session_id)
 
 
 def end_conversation(agent: Any) -> None:
