@@ -52,8 +52,15 @@ def test_restore_refuses_live_authority_without_changing_data(tmp_path):
             await rpc(ws, 'prompt.submit', session_id=session, input_id='started', text='BLOCK_STARTED')
             assert await asyncio.to_thread(peer.blocked.wait, 25)
             await rpc(ws, 'prompt.submit', session_id=session, input_id='queued', text='FOLLOWER')
+            # Fork: every message steers (Eric 2026-11-04). The follower is handed to the running claim
+            # (terminal/steering, bound to it) instead of waiting as a FIFO row.
+            await async_wait_until(lambda: dict(rows()).get('queued') == 'terminal', timeout=30, interval=.05,
+                                   what='the follower to be handed to the running turn')
             before = rows()
-            assert dict(before) == {'warm': 'terminal', 'started': 'started', 'queued': 'queued'}
+            assert dict(before) == {'warm': 'terminal', 'started': 'started', 'queued': 'terminal'}
+            with closing(sqlite3.connect(f'file:{home / "state.db"}?mode=ro', uri=True)) as db:
+                assert db.execute("SELECT outcome FROM session_admissions WHERE request_id='queued'").fetchone() == (
+                    'steering',)
             import hashlib
             bundle = [Path(str(home / 'state.db') + suffix) for suffix in ('', '-wal', '-shm')]
             hashes = {str(p): hashlib.sha256(p.read_bytes()).hexdigest() for p in bundle if p.exists()}

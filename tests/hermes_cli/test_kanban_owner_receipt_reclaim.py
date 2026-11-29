@@ -77,7 +77,7 @@ class _Board:
         self, tid: str = "t_ghost", *, worker_pid=None, worker_fingerprint=FINGERPRINT,
         worker_bound: bool = False, record_worker_pid: bool = True, owner_pid=None,
         owner_birth=None, admission=("terminal", "interrupted"), dead_hours: int = 15,
-        expires_age_seconds=None, lock_host=None, heartbeat_age=None,
+        expires_age_seconds=None, lock_host=None, heartbeat_age=None, session_id="sess-1",
     ) -> int:
         """A ``running`` card whose worker died the way t_5ea03658's did."""
         worker_pid = _absent_pid() if worker_pid is None else worker_pid
@@ -108,7 +108,9 @@ class _Board:
         else:
             spawned = {}
         self.event(tid, run, "spawned", spawned, started)
-        payload = {"db": str(self.ledger), "session_id": "sess-1", "pid": owner_pid,
+        if session_id != "sess-1":
+            seed_session(self.store, session_id, "cli")
+        payload = {"db": str(self.ledger), "session_id": session_id, "pid": owner_pid,
                    "request_id": f'kanban:["default","{tid}",1]'}
         if owner_birth is not None:
             payload["birth"] = owner_birth
@@ -118,7 +120,7 @@ class _Board:
                        {"pid": worker_pid, "claim_lock": lock, "started_at": worker_fingerprint},
                        started + 60)
         if admission:
-            seed_admission(self.store, "sess-1", payload["request_id"], *admission)
+            seed_admission(self.store, session_id, payload["request_id"], *admission)
         self.conn.commit()
         return run
 
@@ -256,8 +258,8 @@ def test_an_attempt_a_live_owner_settled_terminal_is_released(board, path, max_r
     assert (row["status"], row["claim_lock"], row["worker_pid"], row["current_run_id"]) == (landing, None, None, None)
     ended = board.conn.execute("SELECT status, outcome FROM task_runs WHERE id = ?", (run,)).fetchone()
     assert ended["outcome"] in {"reclaimed", "crashed"}
-    with sqlite3.connect(board.ledger) as store:
-        assert store.execute("SELECT status, outcome FROM session_admissions").fetchall() == [("terminal", "interrupted")]
+    assert [(r.status, r.outcome) for r in board.store.admissions.match(session_id="sess-1")] == [
+        ("terminal", "interrupted")]
 
 
 def test_a_live_owners_settled_attempt_waits_for_its_worker(board):
@@ -517,11 +519,13 @@ def test_an_owner_whose_birth_cannot_be_read_is_never_proof_of_death(board, monk
 def test_a_live_epoch_receipt_owner_reads_as_the_same_owner_to_the_pause(board):
     """``owner_reclaim_paused`` applies the same identity rule: an old-format receipt of the live owner
     with a ``started`` admission reads as that owner, exactly as a current-format one does."""
-    board.dead_attempt("t_epoch", owner_pid=os.getpid(), owner_birth=_epoch_birth(), admission=("started", None))
+    # One session each: a session holds one started admission at a time (``admissions.claim``).
+    board.dead_attempt("t_epoch", owner_pid=os.getpid(), owner_birth=_epoch_birth(), admission=("started", None),
+                       session_id="sess-epoch")
     board.dead_attempt("t_boot", owner_pid=os.getpid(), owner_birth=worker_birth(psutil.Process()),
-                       admission=("started", None))
+                       admission=("started", None), session_id="sess-boot")
     board.dead_attempt("t_other", owner_pid=os.getpid(), owner_birth=_epoch_birth() - 1.0,
-                       admission=("started", None))
+                       admission=("started", None), session_id="sess-other")
     assert owner_reclaim_paused(board.conn, "t_epoch") is False
     assert owner_reclaim_paused(board.conn, "t_boot") is False
     assert owner_reclaim_paused(board.conn, "t_other") is True

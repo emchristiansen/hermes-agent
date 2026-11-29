@@ -29,6 +29,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent.parent))
 
 from agent.vault_login_classifier import (
     ClassifiedLoginControl,
+    PAGE_CLOCK_JS,
     LoginControl,
     build_fill_js,
     classify_login_control,
@@ -481,7 +482,9 @@ class TestBrowserVaultTools:
         """Patch set for the trusted-typing path: a supervisor that records keystrokes."""
         from tools import browser_vault_tool
 
-        def fake_eval(task_id, expression):
+        def fake_eval(task_id, expression, **_):
+            if expression == PAGE_CLOCK_JS:  # fork: the page-clock read of the send gate
+                return {"success": True, "result": _PAGE_CLOCK}
             if "location.href" in expression:
                 return {"success": True, "result": "https://example.com/login"}
             return {"success": True, "result": json.dumps(controls)}
@@ -583,7 +586,9 @@ class TestBrowserVaultTools:
         meta = _add_login(store, origin="https://example.com")
         controls = [_EMAIL_BOX]
 
-        def fake_eval(task_id, expression):
+        def fake_eval(task_id, expression, **_):
+            if expression == PAGE_CLOCK_JS:  # fork: the page-clock read of the send gate
+                return {"success": True, "result": _PAGE_CLOCK}
             if "location.href" in expression:
                 return {"success": True, "result": "https://example.com/login"}
             return {"success": True, "result": json.dumps(controls)}
@@ -599,7 +604,7 @@ class TestBrowserVaultTools:
                 return {"success": True, "result": json.dumps(answer(sup, expression) if callable(answer) else answer)}
             if "reverted" in expression:
                 return {"success": True, "result": json.dumps(take(verify_answers))}
-            if "cleared" in expression:
+            if "let cleared = 0" in expression:  # the clear script (the fork's fill script also says "cleared")
                 return {"success": True, "result": json.dumps({"cleared": 1})}
             return {"success": True, "result": json.dumps({"unstamped": True})}
 
@@ -720,6 +725,8 @@ class TestBrowserVaultTools:
                 return {"ok": True, "url": "https://example.com/login", "session_id": self.sid}
 
             def evaluate_runtime(self, expression, *, session_id=None, **kwargs):
+                if expression == PAGE_CLOCK_JS:  # fork: the page-clock read of the send gate
+                    return {"ok": True, "result": {"timeOrigin": 1.0, "now": 0.0}}
                 if "location.href" in expression:
                     return {"ok": True, "result": "https://example.com/login"}
                 if "s3cret-pw" not in expression:
@@ -757,6 +764,8 @@ class TestBrowserVaultTools:
             self.sent.append((expression, session_id))
             if self.sid is None or (session_id is not None and session_id != self.sid):
                 return {"ok": False, "error": "the page session changed since it was validated"}
+            if expression == PAGE_CLOCK_JS:  # fork: the page-clock read of the send gate
+                return {"ok": True, "result": {"timeOrigin": 1.0, "now": 0.0}}
             if "location.href" in expression:
                 return {"ok": True, "result": "https://example.com/login"}
             if "unstamped" in expression:
@@ -798,6 +807,8 @@ class TestBrowserVaultTools:
 
         class _Reconnecting(self._RecordingSup):
             def evaluate_runtime(self, expression, **kwargs):
+                if expression == PAGE_CLOCK_JS:  # fork: the page-clock read of the send gate
+                    return {"ok": True, "result": {"timeOrigin": 1.0, "now": 0.0}}
                 self.sid = self.sid or "S2"  # the reconnect lands on some tab once the fill is underway
                 return super().evaluate_runtime(expression, **kwargs)
 
@@ -847,6 +858,8 @@ class TestBrowserVaultTools:
                 return {"ok": False, "error": "no open page"}
 
             def evaluate_runtime(self, expression, **kwargs):
+                if expression == PAGE_CLOCK_JS:  # fork: the page-clock read of the send gate
+                    return {"ok": True, "result": {"timeOrigin": 1.0, "now": 0.0}}
                 out = super().evaluate_runtime(expression, **kwargs)
                 if "location.href" in expression:
                     self.sid = "S2"  # the reconnect lands right after the origin read
@@ -941,7 +954,9 @@ class TestBrowserVaultTools:
                      "label": "", "name": "pw", "type": "password"}]
         samples = [{"landed": 1, "reverted": 0, "missing": []}]
 
-        def fake_eval(task_id, expression):
+        def fake_eval(task_id, expression, **_):
+            if expression == PAGE_CLOCK_JS:  # fork: the page-clock read of the send gate
+                return {"success": True, "result": _PAGE_CLOCK}
             if "location.href" in expression:
                 return {"success": True, "result": "https://example.com/login"}
             return {"success": True, "result": json.dumps(controls)}
@@ -992,7 +1007,9 @@ class TestBrowserVaultTools:
                      "label": "", "name": "pw", "type": "password"}]
         reads = []
 
-        def fake_eval(task_id, expression):
+        def fake_eval(task_id, expression, **_):
+            if expression == PAGE_CLOCK_JS:  # fork: the page-clock read of the send gate
+                return {"success": True, "result": _PAGE_CLOCK}
             if "location.href" in expression:
                 return {"success": True, "result": "https://example.com/login"}
             return {"success": True, "result": json.dumps(controls)}
@@ -1031,6 +1048,8 @@ class TestBrowserVaultTools:
                 return {"ok": True, "url": "https://example.com/login", "session_id": "S1"}
 
             def evaluate_runtime(self, expression, *, session_id=None, **kwargs):
+                if expression == PAGE_CLOCK_JS:  # fork: the page-clock read of the send gate
+                    return {"ok": True, "result": {"timeOrigin": 1.0, "now": 0.0}}
                 if "location.href" in expression:
                     return {"ok": True, "result": "https://example.com/login"}
                 if "s3cret-pw" not in expression:
@@ -1062,7 +1081,9 @@ class TestBrowserVaultTools:
             {"autocomplete": "current-password", "formIndex": 0, "index": 1, "label": "", "name": "pw", "type": "password"},
         ]
 
-        def fake_eval(task_id, expression):
+        def fake_eval(task_id, expression, **_):
+            if expression == PAGE_CLOCK_JS:  # fork: the page-clock read of the send gate
+                return {"success": True, "result": _PAGE_CLOCK}
             if "location.href" in expression:
                 return {"success": True, "result": "https://example.com/login"}
             return {"success": True, "result": json.dumps(controls)}
@@ -1074,7 +1095,7 @@ class TestBrowserVaultTools:
             if "reverted" in expression:
                 return {"success": True, "result": json.dumps(
                     {"landed": expression.count('"index"'), "reverted": 0, "missing": []})}
-            if "cleared" in expression:
+            if "let cleared = 0" in expression:  # the clear script (the fork's fill script also says "cleared")
                 return {"success": True, "result": json.dumps({"cleared": 1})}
             return {"success": True, "result": json.dumps({"filled": expression.count('"index"')})}
 
@@ -1101,7 +1122,9 @@ class TestBrowserVaultTools:
             {"autocomplete": "current-password", "formIndex": 0, "index": 1, "label": "", "name": "pw", "type": "password"},
         ]
 
-        def fake_eval(task_id, expression):
+        def fake_eval(task_id, expression, **_):
+            if expression == PAGE_CLOCK_JS:  # fork: the page-clock read of the send gate
+                return {"success": True, "result": _PAGE_CLOCK}
             if "location.href" in expression:
                 return {"success": True, "result": "https://example.com/login"}
             return {"success": True, "result": json.dumps(controls)}
@@ -1145,7 +1168,9 @@ class TestBrowserVaultTools:
             controls.append({"autocomplete": "", "formIndex": 0, "index": 2, "label": "Username", "name": "user",
                              "type": "text"})
 
-        def fake_eval(task_id, expression):
+        def fake_eval(task_id, expression, **_):
+            if expression == PAGE_CLOCK_JS:  # fork: the page-clock read of the send gate
+                return {"success": True, "result": _PAGE_CLOCK}
             if "location.href" in expression:
                 return {"success": True, "result": "https://example.com/login"}
             return {"success": True, "result": json.dumps(controls)}
@@ -1184,7 +1209,9 @@ class TestBrowserVaultTools:
              "type": "email"},
         ]
 
-        def fake_eval(task_id, expression):
+        def fake_eval(task_id, expression, **_):
+            if expression == PAGE_CLOCK_JS:  # fork: the page-clock read of the send gate
+                return {"success": True, "result": _PAGE_CLOCK}
             if "location.href" in expression:
                 return {"success": True, "result": "https://example.com/login"}
             return {"success": True, "result": json.dumps(controls)}
@@ -1226,7 +1253,9 @@ class TestBrowserVaultTools:
         page = ('stamp(add(document, "input", { type: "text", value: "+48 600 100 200" }), 0);'
                 'stamp(add(document, "input", { type: "password", value: "s3cret-pw" }), 1);')
 
-        def fake_eval(task_id, expression):
+        def fake_eval(task_id, expression, **_):
+            if expression == PAGE_CLOCK_JS:  # fork: the page-clock read of the send gate
+                return {"success": True, "result": _PAGE_CLOCK}
             if "location.href" in expression:
                 return {"success": True, "result": "https://example.com/login"}
             return {"success": True, "result": json.dumps(controls)}
@@ -1259,7 +1288,9 @@ class TestBrowserVaultTools:
         controls = boxes + [{"autocomplete": "current-password", "formIndex": 0, "index": 1, "label": "",
                              "name": "pw", "type": "password"}]
 
-        def fake_eval(task_id, expression):
+        def fake_eval(task_id, expression, **_):
+            if expression == PAGE_CLOCK_JS:  # fork: the page-clock read of the send gate
+                return {"success": True, "result": _PAGE_CLOCK}
             if "location.href" in expression:
                 return {"success": True, "result": "https://example.com/login"}
             return {"success": True, "result": json.dumps(controls)}
@@ -1293,7 +1324,9 @@ class TestBrowserVaultTools:
                     {"autocomplete": "current-password", "formIndex": 0, "index": 1, "label": "", "name": "pw",
                      "type": "password"}]
 
-        def fake_eval(_task_id, expression):
+        def fake_eval(_task_id, expression, **_):
+            if expression == PAGE_CLOCK_JS:  # fork: the page-clock read of the send gate
+                return {"success": True, "result": _PAGE_CLOCK}
             if "location.href" in expression:
                 return {"success": True, "result": "https://example.com/login"}
             return {"success": True, "result": json.dumps(controls)}
@@ -1317,7 +1350,9 @@ class TestBrowserVaultTools:
         ]
         typed, secret_exprs = [], []
 
-        def fake_eval(task_id, expression):
+        def fake_eval(task_id, expression, **_):
+            if expression == PAGE_CLOCK_JS:  # fork: the page-clock read of the send gate
+                return {"success": True, "result": _PAGE_CLOCK}
             if "location.href" in expression:
                 return {"success": True, "result": "https://example.com/login"}
             return {"success": True, "result": json.dumps(controls)}
@@ -1333,7 +1368,7 @@ class TestBrowserVaultTools:
             if "reverted" in expression:
                 return {"success": True, "result": json.dumps(
                     {"landed": expression.count('"index"'), "reverted": 0, "missing": []})}
-            if "cleared" in expression:
+            if "let cleared = 0" in expression:  # the clear script (the fork's fill script also says "cleared")
                 return {"success": True, "result": json.dumps({"cleared": 1})}
             return {"success": True, "result": json.dumps({"filled": expression.count('"index"')})}
 
@@ -1372,7 +1407,9 @@ class TestBrowserVaultTools:
         typed = []
         verifies = []
 
-        def fake_eval(task_id, expression):
+        def fake_eval(task_id, expression, **_):
+            if expression == PAGE_CLOCK_JS:  # fork: the page-clock read of the send gate
+                return {"success": True, "result": _PAGE_CLOCK}
             if "location.href" in expression:
                 return {"success": True, "result": "https://example.com/login"}
             return {"success": True, "result": json.dumps(controls)}
@@ -1388,7 +1425,7 @@ class TestBrowserVaultTools:
                 return {"success": True, "result": json.dumps(
                     {"landed": 0, "reverted": 1, "missing": []} if first
                     else {"landed": 1, "reverted": 0, "missing": []})}
-            if "cleared" in expression:
+            if "let cleared = 0" in expression:  # the clear script (the fork's fill script also says "cleared")
                 return {"success": True, "result": json.dumps({"cleared": 1})}
             return {"success": True, "result": json.dumps({"filled": 1})}
 
@@ -1825,6 +1862,8 @@ class TestTwoFactor:
                          "type": "password"}]
 
         def run(expression):
+            if expression == PAGE_CLOCK_JS:  # fork: the page-clock read of the send gate
+                return {"success": True, "result": _PAGE_CLOCK}
             if 'setAttribute("data-hermes-vault-slot-"' in expression:
                 page["stamped"] = True
                 return {"success": True, "result": json.dumps(controls)}
@@ -1834,7 +1873,9 @@ class TestTwoFactor:
             if "location.href" in expression:
                 return {"success": True, "result": "https://example.com/login"}
             if "filled }" in expression:
-                return {"success": True, "result": {"filled": 1 if path == "enter_code" else 0}}
+                # fork: the code counts as entered only when the script also reports it written
+                n = 1 if path == "enter_code" else 0
+                return {"success": True, "result": {"filled": n, "written": n}}
             return {"success": True, "result": False}
 
         meta = _add_login(store, origin="https://example.com")
@@ -1843,8 +1884,8 @@ class TestTwoFactor:
             with patch("agent.vault_store.get_vault_store", return_value=store), \
                  patch("agent.vault_backends.unlock.can_prompt_here", return_value=True), \
                  patch.object(browser_vault_tool, "_focus_bound_origin", lambda *a, **k: None), \
-                 patch.object(browser_vault_tool, "_eval_js", side_effect=lambda t, e: run(e)), \
-                 patch.object(browser_vault_tool, "_eval_js_secret", side_effect=lambda t, e: run(e)):
+                 patch.object(browser_vault_tool, "_eval_js", side_effect=lambda t, e, **_: run(e)), \
+                 patch.object(browser_vault_tool, "_eval_js_secret", side_effect=lambda t, e, **_: run(e)):
                 if path == "enter_code":
                     out = json.loads(browser_vault_tool.browser_vault_enter_code(task_id="t"))
                 else:
@@ -1908,9 +1949,11 @@ class TestTwoFactor:
                 out = json.loads(browser_vault_tool.browser_vault_enter_code(task_id="t"))
         finally:
             unlock_mod.set_code_prompt_callback(None)
-        assert out["success"] is False
+        # Fork: the page-clock read just before the code is sent (the send gate) is refused on the moved
+        # session, so the code is never sent at all, and the refusal names the move.
+        assert out["success"] is False and out["error_type"] == "supervisor_required", out
         writes = [sid for expr, sid in sup.sent if "246810" in expr]
-        assert writes == ["S1"]
+        assert writes == []
 
     def test_a_reconnecting_supervisor_refuses_the_code(self, store):
         """enter_code with no page session to pin refuses before the inspection and before anyone is

@@ -16,6 +16,7 @@ from unittest.mock import patch
 
 import pytest
 
+from agent.vault_login_classifier import PAGE_CLOCK_JS
 from agent.vault_store import VaultStore
 
 PASSWORD = "s3cret-pw"
@@ -30,14 +31,16 @@ _CONTROLS = {
 
 
 def _answer(expression: str, controls: list[dict]) -> str:
+    if expression == PAGE_CLOCK_JS:  # fork: the page-clock read of the send gate
+        return json.dumps({"timeOrigin": 1.0, "now": 0.0})
     if "location.href" in expression:
         return "https://example.com/login"
     if "unstamped" in expression:
         return json.dumps({"unstamped": True})
     if "reverted" in expression:
         return json.dumps({"landed": 1, "reverted": 0, "missing": []})
-    if "filled" in expression:
-        return json.dumps({"filled": 1})
+    if "filled" in expression:  # fork: a code counts as entered only when also reported written
+        return json.dumps({"filled": 1, "written": 1})
     return json.dumps(controls)
 
 

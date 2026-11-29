@@ -37,6 +37,7 @@ import os
 import sqlite3
 import subprocess
 import time
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -46,6 +47,9 @@ from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_active_pr as kap
 from hermes_cli import kanban_db_connect as kbc
 from hermes_cli import kanban_db_dispatch as kbd
+from persistence_assembly import open_persistence, profile_scope
+from tests.fixtures.storage_holder import raw_holder
+from tests.fixtures.storage_seed import seed_admission, seed_session
 
 PR_COMMENT = "DRAFT PR OPEN: https://github.com/example/repo/pull/597 (head t-1/ops)."
 
@@ -76,19 +80,27 @@ def _dead_pid() -> int:
     return proc.pid
 
 
+_STORE_STATUS = {"running": "started"}  # the owner's in-flight row is a claimed (started) admission
+
+
 def _admission(tmp_path: Path, status: str = "terminal", outcome: str = "interrupted") -> dict:
-    """The owner's ``session_admissions`` row an ``owner_admitted`` payload names."""
-    db = tmp_path / f"owner-{len(list(tmp_path.glob('owner-*.db')))}.db"
-    with sqlite3.connect(db) as owner:
-        owner.execute("CREATE TABLE session_admissions (target_session_id TEXT, request_id TEXT, "
-                      "status TEXT, outcome TEXT)")
-        owner.execute("INSERT INTO session_admissions VALUES ('s1', 'r1', ?, ?)", (status, outcome))
-    return {"db": str(db), "session_id": "s1", "request_id": "r1", "pid": _dead_pid(), "birth": 1.0}
+    """The owner's admission row an ``owner_admitted`` payload names, in a real owner store (the
+    reader opens it through ``open_persistence_reader``)."""
+    home = tmp_path / f"owner-{len(list(tmp_path.glob('owner-*')))}"
+    home.mkdir()
+    with closing(open_persistence(profile_scope(home=home), eager=True)) as owner:
+        seed_session(owner, "s1", "cli")
+        seed_admission(owner, "s1", "r1", _STORE_STATUS.get(status, status), outcome)
+    return {"db": str(home / "state.db"), "session_id": "s1", "request_id": "r1", "pid": _dead_pid(),
+            "birth": 1.0}
 
 
 def _set_admission(binding: dict, status: str, outcome) -> None:
-    with sqlite3.connect(binding["db"]) as owner:
-        owner.execute("UPDATE session_admissions SET status=?, outcome=?", (status, outcome))
+    """Move the owner's row to ``status``/``outcome`` directly (the row keeps its claim's epoch and
+    generation), as the owner's own settlement or a restart's recovery leaves it."""
+    with closing(open_persistence(profile_scope(home=Path(binding["db"]).parent), eager=True)) as owner:
+        raw_holder(owner)._execute_write(lambda c: c.execute(
+            "UPDATE session_admissions SET status=?, outcome=?", (_STORE_STATUS.get(status, status), outcome)))
 
 
 def _owner_run(conn, tmp_path: Path, tid: str, *, admitted=True, comment=True) -> tuple[int, str, dict | None]:

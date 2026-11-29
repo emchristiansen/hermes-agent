@@ -17,6 +17,7 @@ from unittest.mock import patch
 
 import pytest
 
+from agent.vault_login_classifier import PAGE_CLOCK_JS
 from agent.vault_store import VaultStore
 from tests.bot_desktop_lease import reset_lease
 from tools.bot_desktop import lease, runtime
@@ -54,6 +55,8 @@ class _Supervisor:
         return {"ok": True, "result": result, "document": document}
 
     def _answer(self, expression):
+        if expression == PAGE_CLOCK_JS:  # fork: the page-clock read of the send gate
+            return {"timeOrigin": 1.0, "now": 0.0}
         if "location.href" in expression:
             return "https://example.com/login"
         if "ok: true" in expression:

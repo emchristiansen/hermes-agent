@@ -297,8 +297,9 @@ def _cmd_fill(args) -> None:
                  "error": f"Could not attach to the tab: {exc}{blocked}. Nothing was resolved, sent or written."})
     try:
         with supervisor_only():
-            raw = _fenced_page_op(task_id, lambda: browser_vault_fill(args.handle, task_id, require_empty=True,
-                                                                        backend=backend))
+            # Password only: upstream's fill types the identifier by default, and this tab is someone else's.
+            raw = _fenced_page_op(task_id, lambda: browser_vault_fill(args.handle, task_id, with_identifier=False,
+                                                                        require_empty=True, backend=backend))
     finally:
         SUPERVISOR_REGISTRY.stop(task_id)
     try:

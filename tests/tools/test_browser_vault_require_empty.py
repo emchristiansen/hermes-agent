@@ -27,24 +27,33 @@ def _controls(has_value: bool):
 
 
 class _Page:
+    """The supervisor of one tab on page session ``S1`` (the session the fill pins after its origin check).
+    Page scripts are answered by kind: the clock read, the origin read, the fill script (recorded), the
+    read-back, the inspection-stamp cleanup (counted) and the inspection."""
+
     def __init__(self, controls, fill_result=None):
         self.controls, self.writes, self.cleared = controls, [], 0
         self.fill_result = fill_result or {"filled": 1, "written": 1, "roles": ["current-password"]}
 
+    def current_page_session(self):
+        return "S1"
+
     def focus_page(self, origin, accept=None):
-        return {"ok": origin == _ORIGIN, "url": _ORIGIN + "/login"}
+        return {"ok": origin == _ORIGIN, "url": _ORIGIN + "/login", "session_id": "S1"}
 
     def evaluate_runtime(self, expression, **_):
-        if expression == PAGE_CLOCK_JS:  # the page-clock read before the fill script
+        if expression == PAGE_CLOCK_JS:  # the page-clock read before inspection and before the fill script
             return {"ok": True, "result": json.dumps({"timeOrigin": 1.0, "now": 0.0})}
         if expression.strip() == "window.location.href":
             return {"ok": True, "result": _ORIGIN + "/login"}
-        if "expectedOrigin" in expression:
+        if "unstamped" in expression:  # build_unstamp_js: this inspection's stamps removed
+            self.cleared += 1
+            return {"ok": True, "result": {"unstamped": True}}
+        if "reverted" in expression:  # build_fill_verify_js: the page kept every written value
+            return {"ok": True, "result": {"landed": expression.count('"index"'), "reverted": 0, "missing": []}}
+        if "report({ filled })" in expression:  # build_fill_js
             self.writes.append(expression)
             return {"ok": True, "result": json.dumps(self.fill_result)}
-        if 'removeAttribute("data-hermes-vault-slot")' in expression:
-            self.cleared += 1
-            return {"ok": True, "result": True}
         return {"ok": True, "result": json.dumps(self.controls)}
 
 
@@ -91,7 +100,8 @@ def _fill(meta, page, **kwargs):
     from tools import browser_vault_tool
 
     with _on_page(page):
-        return json.loads(browser_vault_tool.browser_vault_fill(meta.id, task_id="t", **kwargs))
+        # As ``hermes vault fill`` calls it: the password only (the identifier is never typed).
+        return json.loads(browser_vault_tool.browser_vault_fill(meta.id, task_id="t", with_identifier=False, **kwargs))
 
 
 def test_non_empty_password_field_is_refused_before_resolution(vault):
@@ -150,8 +160,8 @@ def test_explicit_backend_is_the_only_store_consulted(vault, tmp_path):
     page = _Page(_controls(has_value=False))
     with patch("agent.vault_backends.backend_for_handle", side_effect=AssertionError("enumerated backends")), \
          _on_page(page):
-        out = json.loads(browser_vault_tool.browser_vault_fill(meta.id, task_id="t", require_empty=True,
-                                                               backend=backend))
+        out = json.loads(browser_vault_tool.browser_vault_fill(meta.id, task_id="t", with_identifier=False,
+                                                               require_empty=True, backend=backend))
     assert out["success"] is True and backend.resolved == ["password"]
 
 

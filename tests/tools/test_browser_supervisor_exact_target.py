@@ -109,7 +109,8 @@ class TestFocusExactTarget:
     def test_on_origin_with_form_focuses_without_new_attach(self, monkeypatch):
         sup, cdp = self._ready(monkeypatch)
         out = asyncio.run(sup._focus_exact_target("https://mail.example", "probe()", timeout=1))
-        assert out == {"ok": True, "url": "https://mail.example/login"}
+        # The page session is returned like upstream focus_page's, so the vault can pin it.
+        assert out == {"ok": True, "url": "https://mail.example/login", "session_id": "S-LOGIN"}
         assert "Target.attachToTarget" not in cdp.methods() and "Target.getTargets" not in cdp.methods()
 
     def test_other_origin_fails_even_if_another_tab_matches(self, monkeypatch):

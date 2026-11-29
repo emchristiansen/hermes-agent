@@ -12,6 +12,7 @@ from unittest.mock import patch
 
 import pytest
 
+from agent.vault_login_classifier import PAGE_CLOCK_JS
 from agent.vault_store import VaultStore
 
 
@@ -52,6 +53,8 @@ def test_every_exit_after_the_inspection_removes_its_stamps(store, path, control
     page = {"stamped": False, "nonce": None}
 
     def run(expression):
+        if expression == PAGE_CLOCK_JS:  # fork: the page-clock read of the send gate
+            return {"success": True, "result": {"timeOrigin": 1.0, "now": 0.0}}
         if 'setAttribute("data-hermes-vault-slot-"' in expression:
             page["stamped"] = True
             page["nonce"] = re.search(r'const nonce = "(\w+)"', expression).group(1)
@@ -59,7 +62,8 @@ def test_every_exit_after_the_inspection_removes_its_stamps(store, path, control
         if "removeAttribute(slot)" in expression and "unstamped" in expression:
             if expected == "unstamp_failed":
                 return {"success": False, "error": "the page went away"}
-            if f'"data-hermes-vault-slot-{page["nonce"]}"' in expression:  # this inspection's own stamps
+            # this inspection's own stamps (fork cleanup: the nonce, its registry and per-nonce attribute)
+            if f'const nonce = "{page["nonce"]}";' in expression:
                 page["stamped"] = False
             return {"success": True, "result": {"unstamped": True}}
         if "location.href" in expression:
@@ -79,8 +83,8 @@ def test_every_exit_after_the_inspection_removes_its_stamps(store, path, control
              patch("agent.vault_backends.unlock.can_prompt_here", return_value=expected != "prompt_unavailable"), \
              patch.object(browser_vault_tool, "_focus_bound_origin", lambda *a, **k: None), \
              patch.object(browser_vault_tool, "_FILL_VERIFY_STABLE_S", 0), \
-             patch.object(browser_vault_tool, "_eval_js", side_effect=lambda t, e: run(e)), \
-             patch.object(browser_vault_tool, "_eval_js_secret", side_effect=lambda t, e: run(e)):
+             patch.object(browser_vault_tool, "_eval_js", side_effect=lambda t, e, **_: run(e)), \
+             patch.object(browser_vault_tool, "_eval_js_secret", side_effect=lambda t, e, **_: run(e)):
             if path == "enter_code":
                 out = json.loads(browser_vault_tool.browser_vault_enter_code(task_id="t"))
             else:
@@ -106,11 +110,13 @@ def test_an_operation_that_raises_after_the_inspection_removes_its_stamps(store)
     page = {"stamped": False, "nonce": None}
 
     def run(expression):
+        if expression == PAGE_CLOCK_JS:  # fork: the page-clock read of the send gate
+            return {"success": True, "result": {"timeOrigin": 1.0, "now": 0.0}}
         if 'setAttribute("data-hermes-vault-slot-"' in expression:
             page["stamped"] = True
             page["nonce"] = re.search(r'const nonce = "(\w+)"', expression).group(1)
             return {"success": True, "result": json.dumps([_USER_BOX, _PW_BOX])}
-        if "removeAttribute(slot)" in expression and f'"data-hermes-vault-slot-{page["nonce"]}"' in expression:
+        if "removeAttribute(slot)" in expression and f'const nonce = "{page["nonce"]}";' in expression:
             page["stamped"] = False
             return {"success": True, "result": {"unstamped": True}}
         if "location.href" in expression:
@@ -121,8 +127,8 @@ def test_an_operation_that_raises_after_the_inspection_removes_its_stamps(store)
     with patch("agent.vault_store.get_vault_store", return_value=store), \
          patch.object(LocalLoginBackend, "resolve_password", side_effect=PluginBackendError("manager failed")), \
          patch.object(browser_vault_tool, "_focus_bound_origin", lambda *a, **k: None), \
-         patch.object(browser_vault_tool, "_eval_js", side_effect=lambda t, e: run(e)), \
-         patch.object(browser_vault_tool, "_eval_js_secret", side_effect=lambda t, e: run(e)):
+         patch.object(browser_vault_tool, "_eval_js", side_effect=lambda t, e, **_: run(e)), \
+         patch.object(browser_vault_tool, "_eval_js_secret", side_effect=lambda t, e, **_: run(e)):
         out = json.loads(browser_vault_tool.browser_vault_fill(meta.id, task_id="t"))
     assert out["error_type"] == "backend_unavailable", out
     assert page["nonce"] is not None and page["stamped"] is False

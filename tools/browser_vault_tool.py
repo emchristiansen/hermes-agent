@@ -521,6 +521,18 @@ def _page_clock(task_id: str) -> Optional[dict[str, float]]:
     return {"timeOrigin": float(values[0]), "now": float(values[1])}
 
 
+def _moved_since_check(task_id: str) -> Optional[dict[str, Any]]:
+    """``_MOVED`` when, inside a pinned block, the channel is no longer the one the origin check ran on (a
+    plugin page came or went, or the supervisor left the checked CDP session), else None."""
+    pin = _fill_pin.get()
+    if pin is None:
+        return None
+    _, _, moved = _eval_channel(task_id)
+    if moved is None and pin.page is None and not _holds_checked_session(task_id, pin.session):
+        moved = dict(_MOVED)
+    return moved
+
+
 def _send_gate(task_id: str, *, nothing: str = "the value was not sent; nothing was written"
                ) -> tuple[Optional[dict[str, float]], Optional[dict[str, Any]]]:
     """``(anchor, None)`` when the page is free now, else ``(None, refusal)``: a dialog recorded open on the
@@ -536,6 +548,9 @@ def _send_gate(task_id: str, *, nothing: str = "the value was not sent; nothing 
                       "error": ("Refused: the page moved to a new document (the vault's isolated world for the "
                                 f"inspected page is gone); {nothing}. Inspect the new page again.")}
     if anchor is None:
+        moved = _moved_since_check(task_id)
+        if moved is not None:  # the clock read was refused because the channel moved: name that cause
+            return None, moved
         return None, {"success": False, "error_type": "page_unresponsive",
                       "error": (f"Refused: the page did not answer within {_PAGE_CLOCK_WAIT_S:g} s "
                                 f"({_dialog_note(task_id)}; a dialog, a debugger pause, a print dialog or a "
@@ -1213,10 +1228,10 @@ def _trusted_typing_fill(supervisor: Any, task_id: str, type_fills: list[dict[st
     # have navigated between the inspection and the first keystroke.
     origin = _script(build_origin_check_js(page_origin))
     if not isinstance(origin, dict) or origin.get("refused") == "origin_changed":
-        found = origin.get("found") if isinstance(origin, dict) else None
+        # FB-4: the page-reported origin is page text and is never repeated in the result.
         return _abort("origin_changed",
                       f"Refused: the page navigated away from the bound origin ({page_origin}) "
-                      f"before the value could be typed (now on {found or 'unknown'}). Nothing was written.")
+                      "before the value could be typed. Nothing was written.")
 
     filled = 0
     # The password and non-text controls (select, checkbox, radio) go by the JS write.
@@ -1267,8 +1282,7 @@ def _trusted_typing_fill(supervisor: Any, task_id: str, type_fills: list[dict[st
             if isinstance(focus, dict) and focus.get("refused") == "origin_changed":
                 return _abort("origin_changed",
                               f"Refused: the page navigated away from the bound origin ({page_origin}) "
-                              f"while the value was being typed (now on {focus.get('found') or 'unknown'}). "
-                              "Nothing further was typed.")
+                              "while the value was being typed. Nothing further was typed.")  # FB-4
             tag = focus.get("tag") if isinstance(focus, dict) else None
             found = focus.get("found") if isinstance(focus, dict) else None
             return _abort("focus_lost",
@@ -1394,6 +1408,9 @@ def _js_write(task_id: str, fills: list[dict[str, Any]], page_origin: str, nonce
                     "error": (f"{_written_clause(parsed, before=False)} None of the targeted fields held a value after "
                               "the page's own events (the page emptied or changed it); nothing is filled. Do not "
                               "submit this form.")}
+        if written is None:  # FC-1: the script reported no write count, so "nothing was written" is not known
+            return {"success": False, "error_type": "fill_not_written", "filled_fields": 0,
+                    "error": "No targeted field holds a value; whether anything was written is not established."}
         return {"success": False, "error_type": "fill_not_written", "filled_fields": 0,
                 "error": "No field accepted the write: nothing was filled on this page."}
     return {"success": True}
@@ -1431,7 +1448,7 @@ def _read_back(task_id: str, fills: list[dict[str, Any]], nonce: str, page_origi
         if isinstance(verified, dict) and verified.get("refused") == "origin_changed":
             return {"success": False, "error_type": "origin_changed", "filled_fields": 0,
                     "error": (f"The page left the bound origin ({page_origin}) before the fill could be read "
-                              f"back (now on {verified.get('found') or 'unknown'}); treating it as failed.")}
+                              "back; treating it as failed.")}  # FB-4: the page-reported origin is not repeated
         if not isinstance(verified, dict):
             return {"success": False, "error_type": "fill_unverified", "filled_fields": 0,
                     "error": "The page could not be read back; treating the fill as failed rather than claiming it landed."}
@@ -1683,8 +1700,9 @@ def _in_page_refusal(parsed: Any, page_origin: str) -> Optional[dict[str, Any]]:
     if refused == "origin_changed":
         # The origin guard is the script's first statement: its refusal carries no count, and nothing ran.
         written = written if "written" in parsed else "Nothing was written."
+        # FB-4: the page-reported origin (``found``) is page text and is never repeated in the result.
         error = ("Refused: the page navigated away from the bound origin "
-                 f"({page_origin}) before the fill could run (now on {parsed.get('found') or 'unknown'}). " + written)
+                 f"({page_origin}) before the fill could run. " + written)
         return {"success": False, "error_type": refused, "error": error}
     if refused == "value_mismatch":
         cleared = parsed.get("cleared") is True and parsed.get("intact") is True

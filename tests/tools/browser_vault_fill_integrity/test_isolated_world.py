@@ -12,7 +12,7 @@ from unittest.mock import patch
 
 import pytest
 
-from agent.vault_login_classifier import build_clear_stamps_js, build_fill_js, build_inspection_js
+from agent.vault_login_classifier import build_fill_js, build_inspection_js, build_unstamp_js
 from tests.tools.test_browser_vault_fill_integrity import (
     _GONE_CROSS_SITE,
     _GONE_SAME_SITE,
@@ -23,12 +23,12 @@ from tests.tools.test_browser_vault_fill_integrity import (
     _cli_process,
     _cli_result,
     _evaluate,
+    _fill_outcome,
     _integration,
     _navigate,
     _registries,
     _state,
 )
-from tools.browser_vault_tool import _fill_outcome
 
 
 class _WorldConn:
@@ -81,8 +81,8 @@ def test_a_second_command_cannot_see_the_first_commands_registry(browser):
                              "second", require_empty=True)
         assert json.loads(w.eval(again, fill)) == {"refused": "target_changed", "written": 0, "roles": []}
         assert w.eval(first, f"JSON.stringify({_REGISTRIES})") == '["hermesVaultSlots:first"]'  # untouched
-        w.eval(first, build_clear_stamps_js("first"))
-        w.eval(second, build_clear_stamps_js("second"))
+        w.eval(first, build_unstamp_js("first"))
+        w.eval(second, build_unstamp_js("second"))
         assert w.eval(first, f"{_REGISTRIES}.length") == 0 and w.eval(second, f"{_REGISTRIES}.length") == 0
         assert _state(browser) == {"slots": 0, "email": "human@example.invalid", "pw": "", "submits": 0}
     finally:

@@ -12,6 +12,7 @@ import types
 import pytest
 
 import tui_gateway.server as srv
+from agent.vault_login_classifier import PAGE_CLOCK_JS
 
 PASSWORD = "synthetic-key-button-pw"
 ORIGIN = "https://login.example.test"
@@ -49,7 +50,9 @@ def window(monkeypatch):
         if req["operation"] == "close":
             return {"value": json.dumps({"success": True})}
         expr = req["expression"]
-        if "location.href" in expr:
+        if expr == PAGE_CLOCK_JS:  # fork: the page-clock read of the send gate
+            result = json.dumps({"timeOrigin": 1.0, "now": 0.0})
+        elif "location.href" in expr:
             result = state["origin"] + "/signin"
         elif 'setAttribute("data-hermes-vault-slot-" + nonce' in expr:
             result = json.dumps(CONTROLS)

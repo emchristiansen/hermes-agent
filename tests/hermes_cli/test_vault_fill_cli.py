@@ -60,6 +60,7 @@ def test_fill_attaches_the_exact_target_without_bridge_and_stops(monkeypatch, ca
     [(handle, fill_task, fill_kwargs)] = wired["fill"]
     assert handle == "vault_abc" and fill_task == task_id
     assert fill_kwargs["require_empty"] is True and fill_kwargs["backend"].name == "local"
+    assert fill_kwargs["with_identifier"] is False  # a password fill: the identifier is never typed
 
 
 def test_scope_conflict_refuses_before_any_fill(monkeypatch, capsys, wired):

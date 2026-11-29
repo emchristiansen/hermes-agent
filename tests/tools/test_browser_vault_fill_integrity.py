@@ -40,13 +40,23 @@ from agent.vault_login_classifier import (
     LoginControl,
     _render_js,
     best_password_control,
-    build_clear_stamps_js,
+    build_unstamp_js,
     build_fill_js,
     build_inspection_js,
     select_password_fill,
 )
 from agent.vault_store import VaultStore
 from tests.waiting import wait_until
+
+
+def _fill_outcome(parsed, backend, meta, page_origin, fills):
+    """The tool's verdict on a fill script's report (the fork's ``_fill_outcome`` before the v0.23.5 merge): the
+    merged fill hands the report to ``_js_write`` (refusals, the FC-1 written-but-not-held wording), whose success
+    the read-back then confirms. Returns the tool's JSON."""
+    from tools import browser_vault_tool
+
+    with patch.object(browser_vault_tool, "_eval_js_secret", return_value={"success": True, "result": parsed}):
+        return json.dumps(browser_vault_tool._js_write("t", fills, page_origin, "n", {"password": ""}))
 
 _REGISTRIES = "Object.getOwnPropertyNames(window).filter(x=>x.startsWith('hermesVaultSlots:'))"
 
@@ -99,24 +109,26 @@ def test_template_and_values_must_match():
 
 
 def test_stamp_cleanup_is_scoped_to_its_own_inspection():
-    js = build_clear_stamps_js("feedc0de")
-    assert 'return retireInspection("feedc0de");' in js
-    assert 'const prefix = nonce + ":";' in js and "startsWith(prefix)" in js
+    # Merged design: build_unstamp_js removes this inspection's per-nonce attribute and retires its registry
+    # (the fork's retireInspection/"<nonce>:" prefix form is gone).
+    js = build_unstamp_js("feedc0de")
+    assert 'const nonce = "feedc0de";' in js and 'const slot = "data-hermes-vault-slot-" + nonce;' in js
+    assert 'window["hermesVaultSlots:" + nonce]' in js and "unstamped: true" in js
     # The retained original nodes are cleaned too, connected or not, before the tree walk.
-    assert js.index("registry.nodes.forEach") < js.index('querySelectorAll("*")', js.index("function retireInspection"))
+    assert js.index("registry.nodes.forEach") < js.index('querySelectorAll("*")')
 
 
 def test_fill_script_rechecks_after_focus_before_the_write():
     js = build_fill_js([{"index": 0, "token": "current-password", "value": "v"}], "https://m.example", "n",
                        require_empty=True)
     focus = js.index("el.focus();")
-    write = js.index("setter.set.call(el, f.value)")
-    assert focus < js.index("const still = el.isConnected", focus) < write
+    write = js.index("write(el, f.value)")
+    assert focus < js.index("const still = original(f, el)", focus) < write
     # N-d: each field's budget gate also runs before its focus listeners
     assert js.rindex('if (late()) return report({ refused: "expired" });', 0, focus) > js.index("for (const f of fills)")
     assert focus < js.index('if (requireEmpty && current(el).length > 0) return report({ refused: "field_not_empty" });', focus) < write
-    assert js.index("} finally {") > write
-    assert js.index("retireInspection(nonce);", js.index("} finally {")) > write and "startsWith(prefix)" in js
+    # Merged design: the stamps stay for the read-back; the caller removes them (build_unstamp_js, _stamps_removed).
+    assert "retireInspection" not in js and "removeAttribute" not in js
 
 
 def _ctrl(**kw):
@@ -149,8 +161,11 @@ class _Page:
         self.controls, self.writes, self.cleared, self.inspections = controls, [], [], []
         self.fill_result = fill_result or _FILLED
 
+    def current_page_session(self):  # the page session the fill pins after its origin check
+        return "S1"
+
     def focus_page(self, origin, accept=None):
-        return {"ok": origin == _ORIGIN, "url": _ORIGIN + "/login"}
+        return {"ok": origin == _ORIGIN, "url": _ORIGIN + "/login", "session_id": "S1"}
 
     def evaluate_runtime(self, expression, **_):
         from agent.vault_login_classifier import PAGE_CLOCK_JS
@@ -159,12 +174,14 @@ class _Page:
             return {"ok": True, "result": json.dumps({"timeOrigin": 1.0, "now": 0.0})}
         if expression.strip() == "window.location.href":
             return {"ok": True, "result": _ORIGIN + "/login"}
-        if "expectedOrigin" in expression:
+        if "unstamped" in expression:  # build_unstamp_js
+            self.cleared.append(expression)
+            return {"ok": True, "result": {"unstamped": True}}
+        if "reverted" in expression:  # build_fill_verify_js: the page kept every written value
+            return {"ok": True, "result": {"landed": expression.count('"index"'), "reverted": 0, "missing": []}}
+        if "report({ filled })" in expression:  # build_fill_js
             self.writes.append(expression)
             return {"ok": True, "result": json.dumps(self.fill_result)}
-        if "return retireInspection(" in expression:
-            self.cleared.append(expression)
-            return {"ok": True, "result": 0}
         self.inspections.append(expression)
         return {"ok": True, "result": json.dumps(self.controls)}
 
@@ -199,8 +216,9 @@ def _fill(meta, page, backend):
     from tools.browser_supervisor import SUPERVISOR_REGISTRY
 
     with patch.object(SUPERVISOR_REGISTRY, "get", return_value=page), browser_vault_tool.supervisor_only():
-        return json.loads(browser_vault_tool.browser_vault_fill(meta.id, task_id="t", require_empty=True,
-                                                                backend=backend))
+        # As ``hermes vault fill`` calls it: the password only.
+        return json.loads(browser_vault_tool.browser_vault_fill(meta.id, task_id="t", with_identifier=False,
+                                                                require_empty=True, backend=backend))
 
 
 _EMAIL = {"autocomplete": "username", "formIndex": 0, "index": 0, "name": "e", "type": "email", "hasValue": True}
@@ -222,8 +240,10 @@ _FAKE_PW = {"autocomplete": "current-password", "formIndex": 0, "index": 0, "nam
         ([_EMAIL, _PW], {"refused": "origin_changed", "found": "https://other.example"}, "origin_changed", True),
         ([_EMAIL, _PW], {"refused": "value_mismatch", "intact": True, "cleared": True}, "value_mismatch", True),
         ([_EMAIL, _PW], {"refused": "value_mismatch", "intact": True, "cleared": False}, "value_mismatch", True),
-        ([_EMAIL, _PW], {"filled": 0}, None, True),
-        ([_EMAIL, _PW], {"filled": 1}, "partial_fill", True),  # N-k: no written count reported, so not complete
+        ([_EMAIL, _PW], {"filled": 0}, "fill_not_written", True),  # merged _js_write types this refusal
+        # Merged design: upstream's read-back decides success (the fork's count-based N-k rule was replaced),
+        # so a report without a written count whose value the read-back finds held is a fill.
+        ([_EMAIL, _PW], {"filled": 1}, None, True),
         ([_EMAIL, _PW], _FILLED, None, True),
     ],
 )
@@ -231,17 +251,16 @@ def test_every_exit_after_inspection_removes_its_stamps(item, controls, fill_res
     page, backend = _Page(controls, fill_result), _Recording()
     out = _fill(item, page, backend)
     assert out.get("error_type") == error_type
-    assert out["success"] is (fill_result == _FILLED)
+    assert out["success"] is (fill_result in (_FILLED, {"filled": 1}))
     assert ("next" in out) is out["success"]  # no "Submit" hint when nothing was filled
     assert backend.resolved == ([item.id] if resolves else [])
     assert len(page.writes) == (1 if resolves else 0)
     [inspection] = page.inspections
-    if fill_result is None:  # the fill script never ran: the tool removes this inspection's stamps
-        [cleanup] = page.cleared
-        [nonce] = re.findall(r'const nonce = "([0-9a-f]+)";', inspection)
-        assert f'return retireInspection("{nonce}");' in cleanup  # only this inspection's stamps
-    else:  # the fill script ran to completion and removed them in its own finally
-        assert page.cleared == []
+    # Merged design: on every exit, fill script or not, the tool removes this inspection's stamps afterwards
+    # (_stamps_removed with build_unstamp_js; the fill script no longer cleans up in its own finally).
+    [cleanup] = page.cleared
+    [nonce] = re.findall(r'const nonce = "([0-9a-f]+)";', inspection)
+    assert f'const nonce = "{nonce}";' in cleanup  # only this inspection's stamps
     assert _PASSWORD not in json.dumps(out)
 
 
@@ -283,7 +302,7 @@ _FORM = (b'<html><body><form onsubmit="window.submits++;return false">'
          b'<input id="p" type="password" autocomplete="current-password"><button>Submit</button></form>'
          b'<script>window.submits=0</script></body></html>')
 
-_STATE = ("JSON.stringify({slots:document.querySelectorAll('[data-hermes-vault-slot]').length,"
+_STATE = ("JSON.stringify({slots:Array.from(document.querySelectorAll('*')).filter(e=>Array.from(e.attributes).some(a=>a.name.startsWith('data-hermes-vault-slot'))).length,"
           "email:document.getElementById('e').value,pw:document.getElementById('p').value,submits:window.submits})")
 
 
@@ -533,7 +552,7 @@ def test_cli_without_an_actual_password_field_resolves_nothing_and_leaves_no_sta
     code, out, resolved = _cli_fill(browser, store, "vault-value-4", capsys)
     assert code == 1 and out["success"] is False and out.get("error_type") == error_type
     assert resolved == [] and "next" not in out
-    assert _evaluate(browser.page, "document.querySelectorAll('[data-hermes-vault-slot]').length") == 0
+    assert _evaluate(browser.page, "Array.from(document.querySelectorAll('*')).filter(e=>Array.from(e.attributes).some(a=>a.name.startsWith('data-hermes-vault-slot'))).length") == 0
     assert _evaluate(browser.page, "document.getElementById('p').value") == ""
 
 
@@ -641,7 +660,7 @@ def test_cleanup_retains_detached_node_reference(browser, mode):
                        "roles": ["current-password"]}, out
     else:
         _evaluate(browser.page, "window.old=document.getElementById('p');old.remove()")
-        _evaluate(browser.page, build_clear_stamps_js(nonce))
+        _evaluate(browser.page, build_unstamp_js(nonce))
     data = json.loads(_evaluate(browser.page, "JSON.stringify({stamp:old.getAttribute('data-hermes-vault-slot'),"
                                               f"value:old.value,registries:{_REGISTRIES},submits:window.submits}})"))
     assert data["registries"] == [] and data["submits"] == 0, data
@@ -652,11 +671,11 @@ def test_cleanup_retains_detached_node_reference(browser, mode):
 def test_clear_only_own_nonce(browser):
     _evaluate(browser.page, build_inspection_js("first"))
     _evaluate(browser.page, build_inspection_js("second"))
-    _evaluate(browser.page, build_clear_stamps_js("first"))
+    _evaluate(browser.page, build_unstamp_js("first"))
     assert _evaluate(browser.page, "document.getElementById('p').getAttribute('data-hermes-vault-slot')") == "second:1"
     assert _evaluate(browser.page, "!!window['hermesVaultSlots:second']") is True
-    _evaluate(browser.page, build_clear_stamps_js("second"))
-    assert _evaluate(browser.page, "document.querySelectorAll('[data-hermes-vault-slot]').length") == 0
+    _evaluate(browser.page, build_unstamp_js("second"))
+    assert _evaluate(browser.page, "Array.from(document.querySelectorAll('*')).filter(e=>Array.from(e.attributes).some(a=>a.name.startsWith('data-hermes-vault-slot'))).length") == 0
 
 
 @_integration
@@ -666,10 +685,10 @@ def test_detached_cleanup_keeps_another_inspections_stamp(browser):
     _evaluate(browser.page, build_inspection_js("first"))
     _evaluate(browser.page, build_inspection_js("second"))
     _evaluate(browser.page, "window.old=document.getElementById('p');old.remove()")
-    _evaluate(browser.page, build_clear_stamps_js("first"))
+    _evaluate(browser.page, build_unstamp_js("first"))
     assert _evaluate(browser.page, "old.getAttribute('data-hermes-vault-slot')") == "second:1"
     assert _evaluate(browser.page, f"JSON.stringify({_REGISTRIES})") == '["hermesVaultSlots:second"]'
-    _evaluate(browser.page, build_clear_stamps_js("second"))
+    _evaluate(browser.page, build_unstamp_js("second"))
     assert _evaluate(browser.page, "old.getAttribute('data-hermes-vault-slot')") is None
     assert _evaluate(browser.page, f"{_REGISTRIES}.length") == 0
 
@@ -765,8 +784,6 @@ def test_rollback_change_replacing_original_with_an_empty_clone_is_still_not_est
 # marked extra assertions on the exact report. A customized built-in input observing the stamp attribute runs
 # page code synchronously when the cleanup removes the stamp, after the rollback's notifications.
 
-from tools.browser_vault_tool import _fill_outcome
-
 
 @_integration
 @pytest.mark.parametrize('mutation', ['move','shadow-replace','clone-reinsert','ancestor-move','shadow-host-reinsert'])
@@ -789,7 +806,7 @@ def test_rollback_invalidations(browser,mutation):
     controls=json.loads(_evaluate(browser.page,build_inspection_js(nonce)))
     index=next(x['index'] for x in controls if x['type']=='password')
     fill=build_fill_js([{'index':index,'token':'current-password','value':'before\nafter'}],browser.origin,nonce,require_empty=True)
-    observed=json.loads(_evaluate(browser.page,"(()=>{const result="+fill+";return JSON.stringify({result:JSON.parse(result),original:old.value,connected:old.isConnected,current:live.value,slots:[old,live].filter(x=>x.hasAttribute('data-hermes-vault-slot')).length,submits:window.submits,registries:Object.getOwnPropertyNames(window).filter(x=>x.startsWith('hermesVaultSlots:')).length})})()"))
+    observed=json.loads(_evaluate(browser.page,"(()=>{const result="+fill+";return JSON.stringify({result:result,original:old.value,connected:old.isConnected,current:live.value,slots:[old,live].filter(x=>x.hasAttribute('data-hermes-vault-slot')).length,submits:window.submits,registries:Object.getOwnPropertyNames(window).filter(x=>x.startsWith('hermesVaultSlots:')).length})})()"))
     out=json.loads(_fill_outcome(observed['result'],None,None,browser.origin,[]))
     print('IDENTITY_OBSERVATION='+json.dumps(dict(observed,mutation=mutation,tool=out)))
     # FB-1 (this round): every report now also carries written/roles; the reviewer's exact dict is checked on the
@@ -811,7 +828,7 @@ def test_finally_cleanup_preserves_report_truth_at_script_return(browser,mutatio
     controls=json.loads(_evaluate(browser.page,build_inspection_js(nonce)))
     index=next(x['index'] for x in controls if x['type']=='password')
     fill=build_fill_js([{'index':index,'token':'current-password','value':'before\nafter'}],browser.origin,nonce,require_empty=True)
-    observed=json.loads(_evaluate(browser.page,"(()=>{const result="+fill+";return JSON.stringify({result:JSON.parse(result),original:window.reviewOriginal.value,connected:window.reviewOriginal.isConnected,current:document.getElementById('p').value,submits:window.submits,registries:Object.getOwnPropertyNames(window).filter(x=>x.startsWith('hermesVaultSlots:')).length})})()"))
+    observed=json.loads(_evaluate(browser.page,"(()=>{const result="+fill+";return JSON.stringify({result:result,original:window.reviewOriginal.value,connected:window.reviewOriginal.isConnected,current:document.getElementById('p').value,submits:window.submits,registries:Object.getOwnPropertyNames(window).filter(x=>x.startsWith('hermesVaultSlots:')).length})})()"))
     out=json.loads(_fill_outcome(observed['result'],None,None,browser.origin,[]))
     print('FINALLY_OBSERVATION='+json.dumps(dict(observed,mutation=mutation,tool=out)))
     assert observed['current']=='REVIEW-CLEANUP',observed
@@ -832,7 +849,7 @@ def test_cli_finally_cleanup_report(browser,store,capsys,mutation):
     setup = "customElements.define('review-password',class extends HTMLInputElement {static get observedAttributes(){return ['data-hermes-vault-slot'];} attributeChangedCallback(name,oldValue,newValue){if(oldValue!==null && newValue===null){"+effect+"}}},{extends:'input'});const old=document.getElementById('p');const custom=document.createElement('input',{is:'review-password'});custom.id='p';custom.name=old.name;custom.type='password';custom.autocomplete='current-password';old.replaceWith(custom);window.reviewOriginal=custom;"
     _evaluate(browser.page,setup)
     code,out,_=_cli_fill(browser,store,'before\nafter',capsys)
-    state=json.loads(_evaluate(browser.page,"JSON.stringify({original:window.reviewOriginal.value,connected:window.reviewOriginal.isConnected,current:document.getElementById('p').value,slots:document.querySelectorAll('[data-hermes-vault-slot]').length,submits:window.submits})"))
+    state=json.loads(_evaluate(browser.page,"JSON.stringify({original:window.reviewOriginal.value,connected:window.reviewOriginal.isConnected,current:document.getElementById('p').value,slots:Array.from(document.querySelectorAll('*')).filter(e=>Array.from(e.attributes).some(a=>a.name.startsWith('data-hermes-vault-slot'))).length,submits:window.submits})"))
     print('CLI_FINALLY_OBSERVATION='+json.dumps(dict(state,result=out)))
     assert code==1 and out['success'] is False and out['error_type']=='value_mismatch' and 'next' not in out
     assert state['current']=='REVIEW-CLEANUP' and state['slots']==state['submits']==0,state
@@ -847,7 +864,7 @@ def test_cli_finally_cleanup_report(browser,store,capsys,mutation):
 _FRESH_FIELD = ("const n=document.createElement('input');n.type='password';n.id='p';"
                 "n.setAttribute('autocomplete','current-password');")
 _STAMPS_ANYWHERE = ("(function w(r){let n=0;for(const e of r.querySelectorAll('*')){"
-                    "if(e.hasAttribute('data-hermes-vault-slot'))n++;if(e.shadowRoot)n+=w(e.shadowRoot)}return n})(document)")
+                    "if(Array.from(e.attributes).some(a=>a.name.startsWith('data-hermes-vault-slot')))n++;if(e.shadowRoot)n+=w(e.shadowRoot)}return n})(document)")
 
 
 @_integration
@@ -911,7 +928,7 @@ def test_the_budget_is_the_last_gate_before_the_write():
     js = build_fill_js([{"index": 0, "token": "current-password", "value": "v"}], "https://m.example", "n",
                        require_empty=True, anchor=anchor)
     assert f"const anchor = {json.dumps(anchor)};" in js and f"const budgetMs = {FILL_PAGE_BUDGET_S * 1000.0};" in js
-    focus, write = js.index("el.focus();"), js.index("setter.set.call(el, f.value)")
+    focus, write = js.index("el.focus();"), js.index("write(el, f.value)")  # merged: the write goes through write()
     gate = js.index('if (late()) return report({ refused: "expired" });', focus)
     assert js.index('if (requireEmpty && current(el).length > 0) return report({ refused: "field_not_empty" });',
                     focus) < gate < write
@@ -954,7 +971,7 @@ class _BlockedPage(_Page):
         self.waits.append((expression[:24], kw.get("timeout")))
         if expression == PAGE_CLOCK_JS and not self.clock:
             return {"ok": False, "error": "TimeoutError: "}
-        if "expectedOrigin" in expression and self.fill_error:
+        if "report({ filled })" in expression and self.fill_error:
             self.writes.append(expression)
             return {"ok": False, "error": self.fill_error, "timed_out": True}
         return super().evaluate_runtime(expression, **kw)
@@ -1038,7 +1055,7 @@ def test_every_failure_after_sending_is_not_established(item, error, error_type)
     original = page.evaluate_runtime
 
     def evaluate_runtime(expression, **kw):
-        if "expectedOrigin" in expression:
+        if "report({ filled })" in expression:
             page.writes.append(expression)
             return {"ok": False, "error": error}
         return original(expression, **kw)
@@ -1054,7 +1071,8 @@ def test_every_failure_after_sending_is_not_established(item, error, error_type)
 
 _GONE_SAME_SITE = {"code": -32000, "message": "Cannot find context with specified id"}
 _GONE_CROSS_SITE = {"code": -32602, "message": "uniqueContextId not found"}
-_WORLD_U7 = {"session_id": "S", "context_id": 7, "unique_id": "u-7"}
+# On the page session the fill pins (merged design: a world on another session is refused as a move).
+_WORLD_U7 = {"session_id": "S1", "context_id": 7, "unique_id": "u-7"}
 
 
 def _world_page(fill_reply, cleanup_reply=None):
@@ -1065,10 +1083,10 @@ def _world_page(fill_reply, cleanup_reply=None):
 
     def evaluate_runtime(expression, **kw):
         page.seen.append(kw.get("world"))
-        if "expectedOrigin" in expression:
+        if "report({ filled })" in expression:
             page.writes.append(expression)
             return fill_reply
-        if "return retireInspection(" in expression and cleanup_reply is not None:
+        if "unstamped" in expression and cleanup_reply is not None:
             page.cleared.append(expression)
             return cleanup_reply
         return original(expression, **kw)
@@ -1129,7 +1147,7 @@ def test_a_world_lost_before_the_second_gate_is_a_navigation_not_an_unresponsive
             clocks.append(1)
             if len(clocks) == 2:
                 return gone
-        if "return retireInspection(" in expression and len(clocks) >= 2:
+        if "unstamped" in expression and len(clocks) >= 2:
             page.cleared.append(expression)
             return gone
         return original(expression, **kw)
@@ -1153,7 +1171,6 @@ def test_the_supervisor_types_protocol_errors():
 
 def test_fill_outcome_says_what_was_written_when_nothing_held_a_value():
     """FC-1: a field written (or attempted) that holds no value after the page's events is named in the result."""
-    from tools.browser_vault_tool import _fill_outcome
 
     backend, login = SimpleNamespace(name="local"), SimpleNamespace(kind="login", has_otp=False)
     fills = [{"index": 1, "token": "current-password", "value": "x"}]
@@ -1163,7 +1180,8 @@ def test_fill_outcome_says_what_was_written_when_nothing_held_a_value():
     assert written["error"].startswith("1 field was written (or a write was attempted) and was not cleared: the password "
                                        "field. None of the targeted fields held a value"), written
     none = json.loads(_fill_outcome({"filled": 0, "written": 0, "roles": []}, backend, login, _ORIGIN, fills))
-    assert none["error"] == "No targeted field was written.", none
+    # Merged wording for a reported zero count (_js_write); still never a fill.
+    assert none["error"] == "No field accepted the write: nothing was filled on this page.", none
     unknown = json.loads(_fill_outcome({"filled": 0}, backend, login, _ORIGIN, fills))
     assert "not established" in unknown["error"], unknown
 
@@ -1173,7 +1191,7 @@ def test_a_failure_before_sending_keeps_its_own_refusal(item):
     page, backend = _BlockedPage([_EMAIL, _PW]), _Recording()
     original = page.evaluate_runtime
     page.evaluate_runtime = lambda expression, **kw: ({"ok": False, "error": "supervisor is not active", "sent": False}
-                                                      if "expectedOrigin" in expression else original(expression, **kw))
+                                                      if "report({ filled })" in expression else original(expression, **kw))
     out = _fill(item, page, backend)
     assert out["success"] is False and out["error_type"] == "supervisor_required" and "may_complete_later" not in out
 

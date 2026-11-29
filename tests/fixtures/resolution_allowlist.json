@@ -505,6 +505,18 @@
     "kind": "bare_which"
   },
   {
+    "path": "tools/process_registry_scope_custody.py",
+    "symbol": "_journal_records_oom_kill",
+    "kind": "bare_which",
+    "reason": "asks the host's own systemd journal (journalctl --user) whether the process registry's transient scope was OOM-killed, beside process_registry's systemd-run/systemctl sites; absent journalctl means unknown"
+  },
+  {
+    "path": "tools/process_registry_scope_custody.py",
+    "symbol": "_scope_cgroup",
+    "kind": "bare_which",
+    "reason": "asks the host's own systemd user manager (systemctl --user show) for the registry scope's cgroup, beside process_registry's systemd-run/systemctl sites; absent systemctl raises _ScopeUnknown"
+  },
+  {
     "path": "tools/read_extract.py",
     "symbol": "_pdf_page_texts",
     "kind": "bare_which"
