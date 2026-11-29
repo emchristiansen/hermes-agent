@@ -9,6 +9,7 @@ import time
 from typing import Any, Callable, Mapping, Optional
 
 from persistence import JsonValue, ProfileScope, SessionId
+from persistence.core.errors import CapabilityUnsupported
 from persistence.conversation.sessions import (
     CANONICAL_BOT_CHAT_TITLE,
     END_REASON_COMPRESSION,
@@ -339,6 +340,11 @@ class SessionTitlesConfigMixin:
         row = self._table(scope).get(session_id) if session_id else None
         if row is not None:
             self._set_config(row, {**row["model_config"], YOLO_KEY: bool(enabled)})
+
+    def seed_review_continuity(self, session_id: SessionId, intent: Mapping[str, JsonValue], *, epoch: int, owner_db: str) -> Mapping[str, JsonValue]:
+        # Fork verb (Kanban reviewer continuity): the copy is recorded in the session's creation receipt under the
+        # owner's store path, which the in-memory reference does not model; no contract test uses it.
+        raise CapabilityUnsupported("sessions.seed_review_continuity")
 
     def update_system_prompt(self, session_id: SessionId, system_prompt: Optional[str]) -> None:
         scope = self._backend.scope

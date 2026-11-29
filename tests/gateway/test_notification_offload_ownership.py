@@ -278,6 +278,10 @@ async def test_process_watcher_admission_recheck_keeps_session_db_open_when_canc
     runner, authority, key, _root = await _owner(tmp_path, monkeypatch)
     exited = SimpleNamespace(output_buffer="done\n", exited=True, exit_code=0, command="echo", started_at=1.0)
     monkeypatch.setattr(pr_module, "process_registry", _FakeRegistry([exited] * 20, consumed=False))
+    # The fake session is already settled. The fork's watcher reads that under the real session's lock
+    # (tools/process_registry_awaiting.completion_settled), which a SimpleNamespace does not carry.
+    import tools.process_registry_awaiting as awaiting
+    monkeypatch.setattr(awaiting, "completion_settled", lambda session: session.exited)
     monkeypatch.setattr(rn, "_MAX_COMPLETION_INJECTION_ATTEMPTS", 1)
     runner._enqueue_process_completion_notification = AsyncMock(return_value=False)  # refused: recheck
     park = _Park(monkeypatch, authority.persistence, inside=inside)
@@ -478,7 +482,7 @@ EXPECTED_SITES = {  # module -> enclosing function -> owner expression per owned
         "_admit_folded_completion": ["authority.runner"],  # the completion fold's tail read
     },
     "gateway/wake.py": {  # API adapter SessionDB open, continuation resolve, delivery-row write
-        "persist_delegation_delivery": ["getattr(adapter, 'gateway_runner', None)"] * 3,
+        "persist_delegation_delivery": ["getattr(adapter, 'gateway_runner', None)", "runner", "runner"],  # runner: that getattr, bound once
     },
     "gateway/run_notifications_ownership.py": {"_requeue_uncertain_completion": ["runner"]},  # ledger requeue
 }

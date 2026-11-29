@@ -7,6 +7,7 @@ import asyncio
 import os
 import sys
 import threading
+from tests.fixtures.storage_seed import seed_session
 from tests.gateway.test_hosted_group_members import _gateway
 
 
@@ -49,9 +50,11 @@ def test_unloaded_registry_at_retirement_cannot_become_successor_fence(tmp_path,
                 return 'Unloaded registry successor witness'
             monkeypatch.setattr(tg, 'generate_title', model)
             from gateway.session_authorities import owner_scope
-            successor.db.create_session('unloaded-title-probe', source='test')
+            seed_session(successor.persistence, 'unloaded-title-probe', 'test')
             with owner_scope(successor):
-                title = tg.maybe_auto_title(successor.db, 'unloaded-title-probe', 'Investigate unloaded title registry race')
+                title = tg.maybe_auto_title(successor.persistence, 'unloaded-title-probe',
+                                            'Investigate unloaded title registry race',
+                                            persistence=successor.persistence)
             assert title is not None
             if title.ident is not None:
                 title.join(5)

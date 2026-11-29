@@ -119,9 +119,11 @@ async def test_redelivery_after_restart_is_answered_once_not_refused(tmp_path, m
 
 
 @pytest.mark.asyncio
-async def test_redelivery_of_a_turn_lost_mid_run_tells_the_chat_it_is_paused(tmp_path, monkeypatch):
-    """Killed mid-turn: the turn is ``unknown`` and never replayed (GW-10). The redelivery is that
-    admission, so the chat gets the pause notice naming the way out, not a generic refusal."""
+async def test_redelivery_of_a_turn_lost_mid_run_before_any_tool_runs_it_once(tmp_path, monkeypatch):
+    """Killed mid-turn before any tool step: the fork's lost-turn redelivery ("msg-retry", Eric: every
+    message is delivered at least once; gateway/session_message_redelivery.py) queues the turn again at
+    the next owner instead of upstream's paused ``unknown`` (GW-10). The provider's redelivery is that
+    same admission, so the message runs once more, is answered once, and no pause notice is sent."""
     from gateway.platforms.event import MessageEvent
     from gateway.session_authority import admission_row
     runner, adapter, sent, calls = await _gateway(tmp_path, monkeypatch)
@@ -134,9 +136,10 @@ async def test_redelivery_of_a_turn_lost_mid_run_tells_the_chat_it_is_paused(tmp
             session_id=receipt.ref.session_id, pending_only=False)]
     finally:
         runner.session_store.close_all_db_handles()
-    assert calls == [], 'a turn lost mid-run is never replayed'
-    assert [row['status'] for row in rows] == ['unknown']
-    assert len(sent) == 1 and 'paused' in sent[0] and '/discard' in sent[0], sent
+    assert calls == ['hello'], 'a turn lost before any tool runs again, once'
+    assert [(row['status'], row['outcome']) for row in rows] == [('terminal', 'completed')], rows
+    replies = [text for text in sent if 'home channel' not in text]  # the first-contact /sethome tip is not a reply
+    assert replies == ['the answer'], sent
 
 
 @pytest.mark.asyncio

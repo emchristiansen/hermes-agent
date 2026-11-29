@@ -94,9 +94,13 @@ def test_identity_read_failure_omits_optional_receipt(monkeypatch, tmp_path, pro
     try:
         assert result['completed'] is True
         assert receipts(agent, history, result)[producer]['user_row_id']
-        def failed_read(*args):
+        def failed_read(*args, **kwargs):
             raise sqlite3.OperationalError('reviewer synthetic identity read failure')
-        monkeypatch.setattr(db, 'get_message_identity', failed_read)
+        # The storage interface has no per-row identity verb (upstream v0.23.5 dropped
+        # get_message_identity): the receipt reads identities through messages.read_transcript, so the
+        # failure is injected under it, where the store translates it into its PersistenceError.
+        import persistence.sqlite.conversation.messages as sqlite_messages
+        monkeypatch.setattr(sqlite_messages, 'get_messages', failed_read)
         from gateway.run_turn_runner import _persisted_turn
         from tui_gateway.prompt_turn import _persisted_turn_receipt
         if producer == 'gateway':

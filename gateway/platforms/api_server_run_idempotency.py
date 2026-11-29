@@ -391,7 +391,7 @@ class RunIdempotencyStore:
                      _encode_status({"status": "cancelled"}), retention_until, now, now))
             elif row[0] == _CLOSED_FINGERPRINT:
                 self._conn.execute(_EXTEND_RETENTION_BY_KEY,
-                                   (retention_until, scope, key, _CLOSED_FINGERPRINT))
+                                   (retention_until, scope, key, _CLOSED_FINGERPRINT, retention_until))
             self._conn.commit()
         if row is None or row[0] == _CLOSED_FINGERPRINT:
             return "closed", None

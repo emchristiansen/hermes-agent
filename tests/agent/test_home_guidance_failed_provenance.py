@@ -16,8 +16,11 @@ import pytest
 
 from agent import home_guidance as hg
 from tests.agent.test_home_guidance import CORE_B, _agent, _expected_block, _turn
-from tests.agent.test_home_guidance_boundaries import (MIRROR_ROW, MIRRORS, USER_Q, _mirror, _mirror_store, _next_turn,
+from tests.agent.test_home_guidance_boundaries import (MIRROR_ROW, MIRRORS, USER_Q, _append, _compact, _conv, _create,
+                                                       _mirror, _mirror_store, _next_turn, _rows, _set_prompt,
                                                        _unavailable_only)
+from tests.fixtures.storage_holder import raw_holder
+from tests.fixtures.storage_read import session_row
 
 pytest_plugins = ["tests.agent.test_home_guidance"]
 
@@ -78,7 +81,7 @@ def _gateway_close(store, session_id, notice):
 
 def _decided_with_q(home, db, session_id, *, big=False):
     """A real first build decides A and stores its prompt; the turn's own flush persists Q."""
-    agent = _agent(session_id=session_id, session_db=db)
+    agent = _agent(session_id=session_id, persistence=db)
     assert _turn(agent, []).count(_expected_block(home.core)) == 1
     messages = [{"role": "user", "content": "question " + ("long pasted log line " * 3000 if big else "")}]
     agent._persist_session(messages, [])
@@ -98,9 +101,10 @@ def _late_partial(agent, messages, partial="Here is the first half of the answer
 
 def _unattended_notice(db, session_id):
     from agent.turn_failure_copy import AUTOMATION_INTERRUPTED_NOTICE
-    from gateway.session_results import close_discarded_turn
-    assert db._execute_write(lambda conn: close_discarded_turn(
-        db, conn, {"target_session_id": session_id}, AUTOMATION_INTERRUPTED_NOTICE))
+    from persistence.sqlite.authority._admission_owner import close_discarded_turn
+    holder = raw_holder(db)  # the unattended owner's closer runs on the backend's own write
+    assert holder._execute_write(lambda conn: close_discarded_turn(
+        holder, conn, {"target_session_id": session_id}, AUTOMATION_INTERRUPTED_NOTICE))
 
 
 def _verification_candidate(agent, messages):
@@ -115,8 +119,8 @@ def _produce(home, store, session_id, shape, *, big=False):
     partial P), ``partial-then-notice`` (P, then the unattended notice on the closed tail), ``verification-notice``
     (V, then the unattended notice), ``notice-only`` (the gateway closer's notice, no agent output)."""
     from agent.turn_failure_copy import FAILED_TURN_NOTICE
-    db = store._db
-    db.create_session(session_id, source="telegram")
+    db = store.persistence
+    _create(db, session_id, source="telegram")
     agent, messages = _decided_with_q(home, db, session_id, big=big)
     try:
         if shape == "late-partial":
@@ -132,7 +136,7 @@ def _produce(home, store, session_id, shape, *, big=False):
             _gateway_close(store, session_id, FAILED_TURN_NOTICE)
     finally:
         agent.close()
-    roles = [(m["role"], m.get("display_kind")) for m in db.get_messages(session_id)]
+    roles = [(m["role"], m.get("display_kind")) for m in _rows(db, session_id)]
     # after the turn harness's own opening user row
     expected = {"late-partial": [("user", None), ("assistant", "failed_turn"), ("assistant", None)],
                 "partial-then-notice": [("user", None), ("assistant", None), ("assistant", "failed_turn")],
@@ -142,13 +146,13 @@ def _produce(home, store, session_id, shape, *, big=False):
 
 
 def _compact_live_tail(db, session_id, tail):
-    """In-place compaction carrying the live-replay tail (``archive_and_compact`` retires the carried originals)."""
-    live = db.get_messages_as_conversation(session_id, repair_alternation=True, include_row_ids=True)
+    """In-place compaction carrying the live-replay tail (``messages.compact`` retires the carried originals)."""
+    live = _conv(db, session_id, repair_alternation=True, include_row_ids=True)
     assert [m["role"] for m in live] == ["user", "assistant"]
     compacted = [{"role": "user", "content": "[summary] earlier facts"}, *live[-tail:]]
     if tail == 1:
         compacted.insert(1, {"role": "user", "content": "continue"})
-    db.archive_and_compact(session_id, compacted, tail_count=tail)
+    _compact(db, session_id, compacted, tail_count=tail)
 
 
 def _compress_through_the_facade(db, session_id, live):
@@ -156,7 +160,7 @@ def _compress_through_the_facade(db, session_id, live):
     only the engine's returned list substituted, tagging its tail as the compressor does."""
     from unittest.mock import MagicMock
     from agent.conversation_compression import CompressionCommitFence
-    agent = _agent(session_id=session_id, session_db=db)
+    agent = _agent(session_id=session_id, persistence=db)
     try:
         _turn(agent, live)
         engine = agent.context_compressor
@@ -171,19 +175,19 @@ def _compress_through_the_facade(db, session_id, live):
         assert engine.compress.called
     finally:
         agent.close()
-    return db.get_compression_tip(session_id) or session_id
+    return db.lineage.tip(session_id) or session_id
 
 
 def _carry(store, session_id, carried):
     """Leave the conversation raw, compact its live-replay tail in place, or compress it through the facade over
     the turn lease's read (row ids) or the gateway's read (``load_transcript``). Returns the session read next."""
-    db = store._db
+    db = store.persistence
     if carried in ("tail-1", "tail-2"):
         _compact_live_tail(db, session_id, int(carried[-1]))
     elif carried.startswith("facade"):
-        db.append_message(session_id, "user", "continue the same task")
+        _append(db, session_id, "user", "continue the same task")
         live = (store.load_transcript(session_id) if carried == "facade-gateway" else
-                db.get_messages_as_conversation(session_id, repair_alternation=True, include_row_ids=True))
+                _conv(db, session_id, repair_alternation=True, include_row_ids=True))
         return _compress_through_the_facade(db, session_id, live)
     return session_id
 
@@ -203,10 +207,11 @@ def test_a_reply_behind_a_notice_keeps_the_conversation_under_way(home, no_netwo
     session_id = f"{shape}-{carried}"
     try:
         _produce(home, store, session_id, shape, big=carried.startswith("facade"))
-        assert hg.continues_without_prompt(store._db.get_session(session_id), store.load_transcript(session_id))
+        assert hg.continues_without_prompt(session_row(store.persistence, session_id),
+                                           store.load_transcript(session_id))
         target = _carry(store, session_id, carried)
-        db = store._db
-        db.update_system_prompt(target, None)
+        db = store.persistence
+        _set_prompt(db, target, None)
         home.core.write_text(CORE_B, encoding="utf-8")
         sent, decided = _next_turn(db, target, entry)
         assert "Fixture rule B" not in sent and _unavailable_only(sent) and isinstance(decided, hg.Unavailable)
@@ -224,11 +229,11 @@ def test_notices_and_mirrors_alone_leave_the_first_decision_open(home, no_networ
     up the configured file."""
     from agent.turn_failure_copy import FAILED_TURN_NOTICE
     store = _mirror_store(home, monkeypatch)
-    db = store._db
+    db = store.persistence
     session_id = f"{shape}-{carried}"
     try:
-        db.create_session(session_id, source="telegram")
-        db.append_message(session_id, "user", "first request")
+        _create(db, session_id, source="telegram")
+        _append(db, session_id, "user", "first request")
         if shape == "notice-only":
             _gateway_close(store, session_id, FAILED_TURN_NOTICE)
         else:
@@ -237,7 +242,7 @@ def test_notices_and_mirrors_alone_leave_the_first_decision_open(home, no_networ
         assert [m["role"] for m in store.load_transcript(session_id)] == ["user", "assistant"]
         if carried == "tail-1":
             _compact_live_tail(db, session_id, 1)
-        db.append_message(session_id, "user", "First actual request to this agent")
+        _append(db, session_id, "user", "First actual request to this agent")
         sent, decided = _next_turn(db, session_id, entry)
         assert sent.count(_expected_block(home.core)) == 1 and isinstance(decided, hg.Carried)
     finally:
@@ -251,14 +256,14 @@ def test_the_mark_reaches_no_provider_request(home, no_network, monkeypatch):
     from agent.message_metadata import STANDS_FOR_TURN_ROW
     from agent.turn_context import build_api_messages
     store = _mirror_store(home, monkeypatch)
-    db = store._db
+    db = store.persistence
     try:
         _produce(home, store, "wire", "late-partial")
-        db.append_message("wire", "user", "next question")
+        _append(db, "wire", "user", "next question")
         history = store.load_transcript("wire")
         survivor = history[-2]
         assert survivor["display_kind"] == "failed_turn" and survivor["display_metadata"] == {STANDS_FOR_TURN_ROW: True}
-        agent = _agent(session_id="wire", session_db=db)
+        agent = _agent(session_id="wire", persistence=db)
         try:
             prompt = _turn(agent, history)
             api, _system = build_api_messages(agent, history, current_turn_user_idx=len(history) - 1,

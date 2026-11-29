@@ -233,6 +233,18 @@ class AdmissionWritesMixin:
                 rows.bump_revision(authority, session_id)
             return moved
 
+    def redeliver_recovered(self, *, epoch: int, notice: str) -> int:
+        # The reference does not model message redelivery (``mark_unknown`` ignores ``owe_redelivery``): nothing is
+        # ever owed, so a boot's redelivery pass checks the epoch and queues nothing.
+        state = self._state()
+        with state.transaction() as staged:
+            state.require_epoch(staged.authority, epoch)
+        return 0
+
+    def owes_redelivery(self, *, admission_id: str) -> bool:
+        # See ``redeliver_recovered``: no claim is ever owed a redelivery here.
+        return False
+
     def recover(self, *, epoch: int) -> int:
         state = self._state()
         with state.transaction() as staged:

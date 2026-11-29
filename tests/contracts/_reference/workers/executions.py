@@ -10,10 +10,11 @@ from __future__ import annotations
 import hmac
 from typing import Any, Mapping
 
-from persistence.core.errors import FenceStale, StaleFenceKind, UnknownExecution
+from persistence.core.errors import AuthorityRefusal, FenceStale, StaleFenceKind, UnknownExecution
 from persistence.core.fences import AuthorityEpoch, ExecutionGeneration
 from persistence.core.identity import JsonValue, SessionId
 from persistence.workers.executions import WorkerExecutionId, WorkerExecutionRecord, WorkerKind, WorkerMainUsage, WorkerAuxiliaryUsage, WorkerStatus, WorkerTurnLease
+from persistence.workers.vocabulary import CHILD_SEPARATOR
 from typing import Unpack
 
 from .._authority import authority_state, session_runtime
@@ -263,6 +264,22 @@ class InMemoryWorkerExecutionRepository(
     def execution_session(self, *, execution_id: WorkerExecutionId) -> SessionId | None:
         row = authority_state(self._backend, self._backend.scope).snapshot["workers"].get(rows._bound_id(execution_id))
         return None if row is None else SessionId(row["session_id"])
+
+    def execution_root_session(self, *, execution_id: WorkerExecutionId) -> SessionId:
+        # Fork verb: follow stored ``child`` rows only (a child id is its parent's id plus ``CHILD_SEPARATOR`` and a
+        # suffix); a lineage that does not end at a non-child row is ``admission_conflict``.
+        workers = authority_state(self._backend, self._backend.scope).snapshot["workers"]
+        current = rows._bound_id(execution_id)
+        while True:
+            row = workers.get(current)
+            if row is None:
+                raise AuthorityRefusal("admission_conflict")
+            if row["kind"] != "child":
+                return SessionId(row["session_id"])
+            parent, separator, _suffix = current.rpartition(CHILD_SEPARATOR)
+            if not separator:
+                raise AuthorityRefusal("admission_conflict")
+            current = parent
 
     def has_live_worker(self) -> bool:
         return any(row["status"] != "terminal" for row in authority_state(self._backend, self._backend.scope).snapshot["workers"].values())

@@ -122,15 +122,31 @@ def admissions(home, text):
     return [(sid, status) for sid, status, payload in rows if json.loads(payload).get('text') == text]
 
 
+def _outcomes(home, text):
+    with sqlite3.connect(home / 'state.db') as db:
+        rows = db.execute('SELECT outcome, payload_json FROM session_admissions ORDER BY seq').fetchall()
+    return [outcome for outcome, payload in rows if json.loads(payload).get('text') == text]
+
+
 def landed_once(home, peer, text):
-    """The one session ``text`` was queued into, once its turn ran; the model saw it exactly once."""
+    """The one session ``text`` was queued into, once its turn ran; the model saw it exactly once. A text
+    injected while its session is busy is first handed to the running turn (terminal, outcome
+    ``steering``: every message steers, Eric 2026-11-04) and settles with it, so wait past that: either
+    that turn took it at a tool boundary (``steered``: it reaches the model inside the running turn, once)
+    or it runs as its own turn afterwards (the model's last user message, once)."""
     def ran():
         rows = admissions(home, text)
-        return rows if rows and all(status == 'terminal' for _, status in rows) else None
+        settled = rows and all(status == 'terminal' for _, status in rows) and 'steering' not in _outcomes(home, text)
+        return rows if settled else None
     rows = wait_until(ran, timeout=30, what=f'the turn for {text!r}')
+    if _outcomes(home, text) == ['steered']:
+        seen = [r for r in peer.requests if text in json.dumps(r['messages'])]
+        assert len(rows) == 1 and seen and json.dumps(seen[-1]['messages']).count(text) == 1, (rows, len(seen))
+        return rows[0][0]
     asked = [r for r in peer.requests
              if next((m.get('content') for m in reversed(r['messages']) if m['role'] == 'user'), None) == text]
-    assert len(rows) == 1 and len(asked) == 1, (rows, len(asked))
+    assert len(rows) == 1 and len(asked) == 1, (rows, len(asked), _outcomes(home, text), [
+        [m.get('content') for m in r['messages'] if m['role'] in ('user', 'tool')][-3:] for r in peer.requests])
     return rows[0][0]
 
 

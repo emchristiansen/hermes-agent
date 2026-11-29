@@ -2,7 +2,7 @@
 
 With ``compression.in_place: false`` a rotation moves the live agent to a compression child. A reconnect restores the
 ACP-facing root and reopens it (clearing its compression end marker), so the root's compression lineage no longer
-reaches the old tip, while the resume selector (``SessionDB.resolve_resume_session_id``) still resolves the root to
+reaches the old tip, while the resume selector (``lineage.resolve_resume_target``) still resolves the root to
 that tip. ``/reset`` must end that tip and its lineage too: no resume may bring back the ended conversation or its A
 decision, and unrelated sessions and branch children stay untouched.
 """
@@ -14,7 +14,11 @@ import pytest
 
 from agent import home_guidance as hg
 from tests.agent.test_home_guidance import CORE_B, SOURCE, _agent, _expected_block, _turn
-from tests.agent.test_home_guidance_boundaries import _next_turn, _real_db, _rotate_by_publication, _write_config
+from tests.agent.test_home_guidance_boundaries import (_append, _conv, _create, _next_turn, _real_db,
+                                                       _rotate_by_publication, _rows, _set_prompt, _write_config)
+from tests.fixtures.storage_holder import raw_holder
+from tests.fixtures.storage_read import session_row
+from tests.fixtures.storage_seed import seed_usage
 
 pytest_plugins = ["tests.agent.test_home_guidance"]
 
@@ -28,11 +32,11 @@ def _conversation(home, db, rotations, factory):
     assert _turn(agent, []).count(_expected_block(home.core)) == 1
     agent._persist_session([{"role": "user", "content": "hello"}, {"role": "assistant", "content": "old reply"}], [])
     for other, parent in (("unrelated", None), ("branch", ROOT)):
-        db.create_session(other, source="acp", parent_session_id=parent,
-                          model_config={"_branched_from": ROOT} if parent else None)
-        db.append_message(other, "user", f"{other} question")
-        db.append_message(other, "assistant", f"{other} reply")
-        db.update_system_prompt(other, f"{other} prompt")
+        _create(db, other, source="acp", parent_session_id=parent,
+                model_config={"_branched_from": ROOT} if parent else None)
+        _append(db, other, "user", f"{other} question")
+        _append(db, other, "assistant", f"{other} reply")
+        _set_prompt(db, other, f"{other} prompt")
     segments = [ROOT]
     for i in range(rotations):
         _rotate_by_publication(db, segments[-1], f"{ROOT}-{i + 1}", agent)
@@ -41,8 +45,14 @@ def _conversation(home, db, rotations, factory):
 
 
 def _untouched(db):
-    return {sid: (db.get_session(sid)["system_prompt"], db.get_messages_as_conversation(sid))
+    return {sid: (session_row(db, sid)["system_prompt"], _conv(db, sid))
             for sid in ("unrelated", "branch")}
+
+
+def _resume_empty(db, session_id):
+    """Both resume projections of *session_id* (``messages.read_resume_conversations``) are empty."""
+    resume = db.messages.read_resume_conversations(session_id)
+    return resume.model == () and resume.display == ()
 
 
 def _manager_with(db, factory, agent, reconnect):
@@ -51,7 +61,7 @@ def _manager_with(db, factory, agent, reconnect):
     from acp_adapter.session import SessionManager
     manager = SessionManager(db=db, agent_factory=factory)
     state = SimpleNamespace(agent=agent, session_id=ROOT, cwd="", model=None,
-                            history=db.get_messages_as_conversation(agent.session_id))
+                            history=_conv(db, agent.session_id))
     manager._sessions[ROOT] = state
     if not reconnect:
         return manager, state
@@ -73,28 +83,28 @@ def test_a_reset_after_a_reconnect_ends_the_conversation_every_resume_reads(home
     db = _real_db(tmp_path)
 
     def factory():
-        created = _agent(platform="acp", session_id=ROOT, session_db=db)
+        created = _agent(platform="acp", session_id=ROOT, persistence=db)
         created.compression_enabled = False
         return created
     agent = None
     try:
         agent, segments = _conversation(home, db, rotations, factory)
         for sid in segments:
-            db.update_token_counts(sid, input_tokens=5, output_tokens=2, api_call_count=1, source="claude-code")
-        on_disk = {sid: len(db.get_messages(sid, include_inactive=True)) for sid in segments}
+            seed_usage(db, sid, input_tokens=5, output_tokens=2, api_call_count=1, source="claude-code")
+        on_disk = {sid: len(_rows(db, sid, include_inactive=True)) for sid in segments}
         others = _untouched(db)
         manager, state = _manager_with(db, factory, agent, reconnect)
         agent = state.agent
         if reconnect and rotations:  # the shape the reset must cover: root cut from its lineage, resume at the tip
-            assert db.get_compression_lineage(ROOT) == [ROOT] and db.resolve_resume_session_id(ROOT) == segments[-1]
+            assert db.lineage.lineage(ROOT) == (ROOT,) and db.lineage.resolve_resume_target(ROOT) == segments[-1]
         assert SlashCommandsMixin._cmd_reset(SimpleNamespace(session_manager=manager), "", state) \
             == "Conversation history cleared."
-        resumed = db.resolve_resume_session_id(ROOT)
-        assert db.get_resume_conversations(resumed) == ([], [])
+        resumed = db.lineage.resolve_resume_target(ROOT)
+        assert _resume_empty(db, resumed)
         for sid in segments:
-            row = db.get_session(sid)
-            assert row["system_prompt"] is None and db.get_messages_as_conversation(sid, include_compacted=True) == []
-            assert len(db.get_messages(sid, include_inactive=True)) == on_disk[sid]
+            row = session_row(db, sid)
+            assert row["system_prompt"] is None and _conv(db, sid, include_compacted=True) == []
+            assert len(_rows(db, sid, include_inactive=True)) == on_disk[sid]
             assert (row["api_call_count"], row["input_tokens"], row["output_tokens"]) == (1, 5, 2)
         assert _untouched(db) == others
         home.core.write_text(CORE_B, encoding="utf-8")
@@ -115,28 +125,29 @@ def test_a_reconnected_reset_that_cannot_end_the_tip_reports_failure_and_a_retry
     db = _real_db(tmp_path)
 
     def factory():
-        return _agent(platform="acp", session_id=ROOT, session_db=db)
+        return _agent(platform="acp", session_id=ROOT, persistence=db)
     agent = None
     try:
         agent, segments = _conversation(home, db, 2, factory)
         manager, state = _manager_with(db, factory, agent, True)
         agent = state.agent
-        end = db.end_conversation_in_place
+        repository = type(db.messages)
+        end = repository.end_conversation_in_place
         refuse = {segments[-1]}
 
-        def end_or_refuse(session_id):
+        def end_or_refuse(self, session_id):
             if session_id in refuse:
                 raise RuntimeError("database is locked")
-            end(session_id)
-        monkeypatch.setattr(db, "end_conversation_in_place", end_or_refuse)
+            end(self, session_id)
+        monkeypatch.setattr(repository, "end_conversation_in_place", end_or_refuse)
         reset = SimpleNamespace(session_manager=manager)
         assert SlashCommandsMixin._cmd_reset(reset, "", state) \
             == "Conversation history was not cleared: agent session state reset failed; see logs."
-        assert db.get_session(segments[-1])["system_prompt"]
+        assert session_row(db, segments[-1])["system_prompt"]
         refuse.clear()
         assert SlashCommandsMixin._cmd_reset(reset, "", state) == "Conversation history cleared."
-        assert db.get_resume_conversations(db.resolve_resume_session_id(ROOT)) == ([], [])
-        assert all(db.get_session(sid)["system_prompt"] is None for sid in segments)
+        assert _resume_empty(db, db.lineage.resolve_resume_target(ROOT))
+        assert all(session_row(db, sid)["system_prompt"] is None for sid in segments)
     finally:
         if agent is not None:
             agent.close()
@@ -147,7 +158,7 @@ def _reconnected_after_two_rotations(home, db, factory):
     """Two rotations, then a reconnect: returns (manager, state, segments, rows on disk per segment)."""
     agent, segments = _conversation(home, db, 2, factory)
     manager, state = _manager_with(db, factory, agent, True)
-    return manager, state, segments, {sid: len(db.get_messages(sid, include_inactive=True)) for sid in segments}
+    return manager, state, segments, {sid: len(_rows(db, sid, include_inactive=True)) for sid in segments}
 
 
 def test_a_reset_that_cannot_read_what_a_resume_selects_reports_failure(home, tmp_path, no_network, monkeypatch):
@@ -160,12 +171,13 @@ def test_a_reset_that_cannot_read_what_a_resume_selects_reports_failure(home, tm
     db = _real_db(tmp_path)
 
     def factory():
-        return _agent(platform="acp", session_id=ROOT, session_db=db)
+        return _agent(platform="acp", session_id=ROOT, persistence=db)
     state = None
     try:
         manager, state, segments, on_disk = _reconnected_after_two_rotations(home, db, factory)
         history = list(state.history)
-        read = db._read_ctx
+        holder = raw_holder(db)  # the resume selector reads on the SQLite backend's own connections
+        read = holder._read_ctx
 
         class FailingChildQuery:
             def __init__(self, conn):
@@ -183,17 +195,17 @@ def test_a_reset_that_cannot_read_what_a_resume_selects_reports_failure(home, tm
         def failing_read(*args, **kwargs):
             with read(*args, **kwargs) as conn:
                 yield FailingChildQuery(conn)
-        monkeypatch.setattr(db, "_read_ctx", failing_read)
-        assert db.resolve_resume_session_id(ROOT) == ROOT
+        monkeypatch.setattr(holder, "_read_ctx", failing_read)
+        assert db.lineage.resolve_resume_target(ROOT) == ROOT
         reset = SimpleNamespace(session_manager=manager)
         assert SlashCommandsMixin._cmd_reset(reset, "", state) \
             == "Conversation history was not cleared: agent session state reset failed; see logs."
-        monkeypatch.setattr(db, "_read_ctx", read)
-        assert db.get_session(segments[-1])["system_prompt"] and state.history == history
-        assert {sid: len(db.get_messages(sid, include_inactive=True)) for sid in segments} == on_disk
+        monkeypatch.setattr(holder, "_read_ctx", read)
+        assert session_row(db, segments[-1])["system_prompt"] and state.history == history
+        assert {sid: len(_rows(db, sid, include_inactive=True)) for sid in segments} == on_disk
         assert SlashCommandsMixin._cmd_reset(reset, "", state) == "Conversation history cleared."
-        resumed = db.resolve_resume_session_id(ROOT)
-        assert db.get_resume_conversations(resumed) == ([], [])
+        resumed = db.lineage.resolve_resume_target(ROOT)
+        assert _resume_empty(db, resumed)
         home.core.write_text(CORE_B, encoding="utf-8")
         sent, decided = _next_turn(db, resumed, "construction")
         assert "Fixture rule B" in sent and isinstance(decided, hg.Carried)
@@ -213,25 +225,25 @@ def test_a_reset_the_database_refuses_keeps_every_row_and_a_retry_finishes(home,
     db = _real_db(tmp_path)
 
     def factory():
-        return _agent(platform="acp", session_id=ROOT, session_db=db)
+        return _agent(platform="acp", session_id=ROOT, persistence=db)
     state = None
     try:
         manager, state, segments, on_disk = _reconnected_after_two_rotations(home, db, factory)
         assert on_disk[ROOT] > 0
         history = list(state.history)
-        db._execute_write(lambda conn: conn.execute(
+        raw_holder(db)._execute_write(lambda conn: conn.execute(
             "CREATE TRIGGER refuse_reset BEFORE UPDATE OF system_prompt ON sessions "
             f"WHEN OLD.id = '{ROOT}' AND NEW.system_prompt IS NULL BEGIN SELECT RAISE(ABORT, 'refused'); END"))
         reset = SimpleNamespace(session_manager=manager)
         reply = SlashCommandsMixin._cmd_reset(reset, "", state)
-        assert {sid: len(db.get_messages(sid, include_inactive=True)) for sid in segments} == on_disk
+        assert {sid: len(_rows(db, sid, include_inactive=True)) for sid in segments} == on_disk
         assert reply == "Conversation history was not cleared: agent session state reset failed; see logs."
         assert state.history == history
-        db._execute_write(lambda conn: conn.execute("DROP TRIGGER refuse_reset"))
+        raw_holder(db)._execute_write(lambda conn: conn.execute("DROP TRIGGER refuse_reset"))
         assert SlashCommandsMixin._cmd_reset(reset, "", state) == "Conversation history cleared."
-        assert {sid: len(db.get_messages(sid, include_inactive=True)) for sid in segments} == on_disk
-        assert db.get_resume_conversations(db.resolve_resume_session_id(ROOT)) == ([], [])
-        assert all(db.get_session(sid)["system_prompt"] is None for sid in segments)
+        assert {sid: len(_rows(db, sid, include_inactive=True)) for sid in segments} == on_disk
+        assert _resume_empty(db, db.lineage.resolve_resume_target(ROOT))
+        assert all(session_row(db, sid)["system_prompt"] is None for sid in segments)
     finally:
         if state is not None:
             state.agent.close()

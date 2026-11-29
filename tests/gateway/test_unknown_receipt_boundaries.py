@@ -11,7 +11,6 @@ from gateway.session_contract import SessionActor, SessionRef, Submission
 from gateway.session_results import admission_result, finish_result
 from persistence.conversation.lineage import CompressionChild
 from persistence.conversation.messages import NewMessage
-from persistence.core.errors import AuthorityRefusal
 from persistence_assembly import store_location
 from tests.fixtures.storage_read import conversation
 from tests.fixtures.storage_seed import seed_messages, seed_session
@@ -53,8 +52,14 @@ async def test_discard_closure_failure_keeps_unknown_fence_and_retry_is_exact(ow
     assert owner.persistence.admissions.get(admission_id=first.admission_id).status == 'unknown'
     assert owner.persistence.messages.latest_conversation_role(target) == 'user'
     assert Path(references[0]['path']).exists()
-    with pytest.raises(AuthorityRefusal, match='unknown_execution'):
+    # The fork claims the follower past the unknown head, closing the lost turn's open tail in the
+    # claim's own write (persistence/sqlite/authority/_admission_store.claim_session_input; port-portB 1c):
+    # the failing closure rolls the claim back, so the follower stays queued and nothing ran.
+    with pytest.raises(OSError, match='closure failed'):
         owner.persistence.admissions.claim(epoch=owner.epoch, session_id='s')
+    statuses = {r.request_id: r.status for r in owner.persistence.admissions.list(session_id='s', pending_only=False)}
+    assert statuses == {'lost': 'unknown', 'next': 'queued'}, statuses
+    assert owner.persistence.messages.latest_conversation_role(target) == 'user'
     monkeypatch.setattr('persistence.sqlite.authority._admission_store.close_discarded_turn', close)
     settled = await owner.resolve_unknown(actor, ref, first.admission_id, claim.generation)
     from gateway.session_runtime_workers import mutation_tasks

@@ -200,13 +200,33 @@ original_load = runner.session_store.load_transcript
 
 
 raw_reads = []
+# Fork home guidance (agent/home_guidance.py, fork-only): an agent built for a session with no stored prompt reads
+# the conversation's live and compaction-summarized rows (``stored_messages``, DISPLAY view) to decide whether the
+# conversation continues. That deliberate read is the fork's, not the failure writer's, so it is not counted here.
+import threading
+import agent.home_guidance as home_guidance
+
+_guidance_read = threading.local()
+_stored_messages = home_guidance.stored_messages
+
+
+def guidance_stored_messages(db, session_id):
+    _guidance_read.active = True
+    try:
+        return _stored_messages(db, session_id)
+    finally:
+        _guidance_read.active = False
+
+
+home_guidance.stored_messages = guidance_stored_messages
 
 
 def observed(read):
     """``read`` noting every read past the live rows (rewound or compaction-archived rows)."""
     def observed_read(self, session_id, *args, **kwargs):
         request = kwargs.get("request", args[0] if args else None)
-        if request is not None and request.view is not TranscriptView.ACTIVE:
+        if (request is not None and request.view is not TranscriptView.ACTIVE
+                and not getattr(_guidance_read, "active", False)):
             raw_reads.append(session_id)
         return read(self, session_id, *args, **kwargs)
     return observed_read

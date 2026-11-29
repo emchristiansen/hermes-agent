@@ -40,9 +40,14 @@ class _DeadReapedAgent:
 
     def __init__(self):
         self.interrupts = []
+        self.steers = []
 
     def interrupt(self, text):
         self.interrupts.append(text)
+
+    def steer(self, text):
+        self.steers.append(text)
+        return True
 
     def get_activity_summary(self):
         # Recently active — the pre-existing idle-staleness eviction must NOT
@@ -145,8 +150,9 @@ async def test_reaped_session_message_reaches_cold_path(tmp_path):
 
 @pytest.mark.asyncio
 async def test_alive_session_keeps_priority_interrupt_path(tmp_path):
-    """Control: with the durable row still open, the PRIORITY interrupt
-    fast-path must behave exactly as before (no eviction)."""
+    """Control: with the durable row still open, the PRIORITY fast-path must behave exactly as before
+    (no eviction). In the fork the message steers into the running turn instead of interrupting it
+    (Eric, 2026-11-04: every message steers; gateway/run_config_loaders.py _effective_busy_input_mode)."""
     store = _store(tmp_path)
     src = _source(chat_id="555002")
     store.get_or_create_session(src)
@@ -176,7 +182,8 @@ async def test_alive_session_keeps_priority_interrupt_path(tmp_path):
 
     assert result is None
     assert cold_path.await_count == 0
-    assert agent.interrupts == ["follow-up while running"]
+    assert agent.interrupts == []
+    assert len(agent.steers) == 1 and agent.steers[0].endswith("follow-up while running")
 
 
 @pytest.mark.asyncio
@@ -207,7 +214,9 @@ async def test_guard_is_inert_with_stubbed_session_store(tmp_path):
     ):
         result = await runner._handle_message(event)
 
-    # Slot untouched; the message took the normal busy path.
+    # Slot untouched; the message took the normal busy path, which steers it into the running turn
+    # (Eric, 2026-11-04: every message steers).
     assert runner._is_session_running(key) is True
     assert result is None
-    assert agent.interrupts == ["stub store follow-up"]
+    assert agent.interrupts == []
+    assert len(agent.steers) == 1 and agent.steers[0].endswith("stub store follow-up")

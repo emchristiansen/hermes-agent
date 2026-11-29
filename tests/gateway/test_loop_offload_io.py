@@ -803,6 +803,10 @@ async def test_process_watcher_lost_ack_recheck_runs_off_loop_in_the_owner_scope
 
     exited = SimpleNamespace(output_buffer="done\n", exited=True, exit_code=0, command="echo", started_at=1.0)
     monkeypatch.setattr(pr_module, "process_registry", _FakeRegistry([exited] * 20, consumed=False))
+    # The fake session is already settled. The fork's watcher reads that under the real session's lock
+    # (tools/process_registry_awaiting.completion_settled), which a SimpleNamespace does not carry.
+    import tools.process_registry_awaiting as awaiting
+    monkeypatch.setattr(awaiting, "completion_settled", lambda session: session.exited)
     monkeypatch.setattr(rn, "_MAX_COMPLETION_INJECTION_ATTEMPTS", 1)
     runner = _build_runner(monkeypatch, tmp_path, "concise")
     runner._enqueue_process_completion_notification = AsyncMock(return_value=False)

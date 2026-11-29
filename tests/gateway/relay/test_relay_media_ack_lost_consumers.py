@@ -76,7 +76,9 @@ def test_cron_marks_an_unconfirmed_attachment_unverified(ack_lost_relay, tmp_pat
     assert record is not None
 
     assert len(connector.ops("send_media")) == 1
-    assert error is None                                  # possibly delivered: not a failed run
-    assert record["last_delivery_unverified"], record     # ...but not a confirmed one either
+    # Fork (bc3494596d, MR-DELIVERY-16, at least once): unconfirmed is not delivered, so the lost ack is
+    # an error that keeps a queued message retryable (a duplicate is acceptable, a loss is not).
+    assert error is not None and "unconfirmed (acknowledgment lost)" in error
+    assert record["last_delivery_unverified"], record     # ...and the target is marked unverified
     assert any(CHAT in target for target in record["last_delivery_unverified"])
     assert _no_fallback_notice(connector)

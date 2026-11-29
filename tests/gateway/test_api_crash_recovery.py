@@ -78,14 +78,11 @@ def test_api_crash_queue_and_identified_result_retry(tmp_path):
 
     async def restarted():
         async with aiohttp.ClientSession(headers=headers, timeout=aiohttp.ClientTimeout(total=8)) as client:
-            await async_wait_until(lambda: rows()[runs['safe']] == 'terminal', timeout=20, interval=.05,
-                                   what='the recovered safe run to settle')
-            assert rows()[runs['started']] == 'unknown' and rows()[runs['follower']] == 'queued', rows()
-            async with client.post(url + '/chat/completions',
-                json={'messages': [{'role': 'user', 'content': 'BLOCK_STARTED'}]},
-                headers={'X-Hermes-Session-Id': 'unknown', 'Idempotency-Key': 'started'}) as response:
-                unknown = await response.json()
-                assert response.status == 409 and unknown['error']['code'] == 'unknown_execution', unknown
+            # Fork (rb4765): the SIGKILLed turn reached no tool, so the next owner redelivers it once (msg-retry,
+            # persistence/sqlite/authority/_redelivery.py, Eric's at-least-once rule) instead of fencing it
+            # ``unknown``, and the follower behind it runs after it (followers claimed past an unknown head).
+            await async_wait_until(lambda: all(rows()[runs[name]] == 'terminal' for name in ('safe', 'started', 'follower')),
+                                   timeout=40, interval=.05, what='the recovered runs to settle')
             before = len(peer.requests)
             await run(client, 'safe', 'SAFE_QUEUE', 'safe')
             async with client.get(url + '/runs/' + runs['safe']) as response:
@@ -115,7 +112,8 @@ def test_api_crash_queue_and_identified_result_retry(tmp_path):
         texts = [next((m.get('content', '') for m in reversed(req['messages']) if m['role'] == 'user'), '') for req in peer.requests]
         assert sum('SAFE_QUEUE' in str(t) for t in texts) == 1, texts
         assert sum('RESULT_ONCE' in str(t) for t in texts) == 1, texts
-        assert texts.count('BLOCK_STARTED') == 1 and not any('NEVER_REPLAY' in str(t) for t in texts), texts
+        # The lost turn ran twice (once lost, once redelivered); the follower once; nothing more on either restart.
+        assert texts.count('BLOCK_STARTED') == 2 and sum('NEVER_REPLAY' in str(t) for t in texts) == 1, texts
         assert epochs == sorted(set(epochs)) and len(set(pids)) == 3
         print(json.dumps({'pids': pids, 'epochs': epochs, 'rows': rows(), 'inference_texts': texts}))
     finally:

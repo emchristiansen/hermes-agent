@@ -106,6 +106,9 @@ def _stock_interrupt(runner, monkeypatch, held):
     after the compression-lock read."""
     runner._busy_input_mode = "interrupt"
     runner._busy_text_mode = "interrupt"
+    # Every message steers (Eric, 2026-11-04, run_config_loaders._effective_busy_input_mode); only a clarify
+    # takeover still reaches this interrupt path, which is the one exercised here.
+    runner._effective_busy_input_mode = lambda _source: "interrupt"
     runner._session_db = held
     monkeypatch.setattr(GatewayRunner, "persistence", SimpleNamespace(coordination=held))
 

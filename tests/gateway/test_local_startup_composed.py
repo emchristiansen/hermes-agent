@@ -96,6 +96,12 @@ async def test_two_home_restart_and_hot_reserve_keep_recovery_contract(tmp_path,
                     ids[kind + '_admission'] = row.admission_id
                     if kind != 'queued':
                         authority.persistence.admissions.claim(epoch=authority.epoch, session_id=sid)
+                        # Fork msg-retry (rb4765, persistence/sqlite/authority/_redelivery.py, Eric's at-least-once
+                        # rule): a person's lost turn that reached no tool is redelivered, not left unknown. These
+                        # turns ran a tool, so the restart fences them unknown (and the stored close resolves its own).
+                        authority.persistence.messages.append(sid, NewMessage.from_live(
+                            {'role': 'assistant', 'content': '', 'tool_calls': [{'id': 'call_lost', 'type': 'function',
+                             'function': {'name': 'terminal', 'arguments': '{}'}}]}))
                 _persist_close(authority, ids['close'], _PendingClose('cli_close').record)
                 assert authority.persistence.bindings.end_idle(epoch=authority.epoch,
                     session_id=ids['ended'], target_id=ids['ended'], reason='cli_close')

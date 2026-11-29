@@ -108,10 +108,15 @@ async def probe(mode, peer):
         os.utime(retained, (1, 1))
         cleanup_document_cache(max_age_hours=0)
         assert retained.read_text() == 'ORIGINAL_DOCUMENT_BYTES'
-        # A separate started row becomes unknown; neither it nor its file is reclaimed.
+        # A separate started row becomes unknown; neither it nor its file is reclaimed. It ran a tool: in the
+        # fork a lost turn that reached no tool step is queued again at the next owner (lost-turn redelivery,
+        # "msg-retry"; persistence/sqlite/authority/_redelivery), and only a business turn stays unknown.
         unknown_event = replace(restored, source=replace(restored.source, chat_id='unknown-media'), message_id='unknown-1')
         unknown = await authority.admit_native(unknown_event)
         assert authority.persistence.admissions.claim(epoch=authority.epoch, session_id=unknown.ref.session_id)
+        from tests.fixtures.storage_seed import seed_messages
+        seed_messages(authority.persistence, unknown.ref.session_id,
+                      {'role': 'tool', 'content': 'done', 'tool_call_id': 'c1', 'tool_name': 'terminal'})
         evidence = dict(sid=receipt.ref.session_id, saved=saved, unknown_sid=unknown.ref.session_id,
                         retained=str(retained), unknown=rows(unknown.ref.session_id))
         # Published by rename: the parent SIGKILLs this process the moment the file exists.

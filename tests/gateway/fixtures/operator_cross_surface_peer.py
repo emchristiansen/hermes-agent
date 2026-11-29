@@ -134,7 +134,15 @@ async def probe(peer, creator):
             followup = dict(session_id=sid, input_id='followup', text='WS_SHARED followup')
             accepted = await rpc(viewer, 'prompt.submit', **followup)
             assert accepted['status'] == 'queued', accepted
-            assert await rpc(viewer, 'prompt.submit', **followup) == accepted
+            # Every message steers (Eric, 2026-11-04; gateway/session_busy_ingress.py): the follow-up is
+            # handed to the running claim, so its retry answers the same admission as started under that
+            # claim's generation (the fork's receipt timing for a steered row), never a second admission.
+            async def handed_receipt():
+                retry = await rpc(viewer, 'prompt.submit', **followup)
+                return retry if retry['status'] == 'started' else None
+            handed = await async_wait_until(handed_receipt, timeout=20, what='the follow-up handed to the running turn')
+            assert handed == {**accepted, 'status': 'started', 'execution_generation': handed['execution_generation']}, handed
+            assert handed['execution_generation'] is not None, handed
             rows = [admission_row(record) for record in authority.persistence.admissions.list(session_id=sid, pending_only=False)]
             assert len(rows) == 2, rows
             # Hermes is single-user: the dashboard login is the machine owner, so both surfaces'
@@ -149,7 +157,7 @@ async def probe(peer, creator):
             # No connected viewer owns this accepted work. A new surface sees the same queue.
             viewer = await (dashboard() if creator == 'native' else native())
             assert (await rpc(viewer, 'session.resume', session_id=sid))['stored_session_id'] == sid
-            assert await rpc(viewer, 'prompt.submit', **followup) == accepted
+            assert await rpc(viewer, 'prompt.submit', **followup) == handed
             peer.release.set()
             def settled():
                 rows = [admission_row(record) for record in authority.persistence.admissions.list(session_id=sid, pending_only=False)]

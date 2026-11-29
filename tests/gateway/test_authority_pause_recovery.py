@@ -59,18 +59,23 @@ async def test_unknown_managed_execution_releases_all_observers_without_false_se
     rows = [owner.persistence.admissions.admit(epoch=owner.epoch, principal_id='human', session_id='s',
         request_id=name, payload={'text': name})[0] for name in ('lost', 'follower')]
     waiters = [owner.waiters.setdefault(row.admission_id, asyncio.get_running_loop().create_future()) for row in rows]
+    executed = []
     async def execute(authority, ref, row):
+        executed.append(row['request_id'])
         authority.epoch = authority.persistence.runtime.begin_epoch(instance_id='recovery')
         authority.persistence.admissions.recover(epoch=authority.epoch)
         raise lost_execution('worker lost')
     monkeypatch.setattr('gateway.session_finite.execute_finite_admission', execute)
     await owner._drain(ref)
+    # Fork (rb4765, followers claimed past an unknown head; portB 1c): the follower is not fenced behind the lost
+    # head. It is claimed and runs; this execution loses it the same way, so it too ends unknown, not settled.
+    assert executed == ['lost', 'follower']
     for waiter in waiters:
         assert waiter.done()
         with pytest.raises(AuthorityRefusal, match='unknown_execution'):
             await waiter
     assert owner.sessions['s'].event_stream.execution == {}
-    assert [owner.persistence.admissions.get(admission_id=row.admission_id).status for row in rows] == ['unknown', 'queued']
+    assert [owner.persistence.admissions.get(admission_id=row.admission_id).status for row in rows] == ['unknown', 'unknown']
 
 
 @pytest.mark.asyncio

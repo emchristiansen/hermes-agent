@@ -93,7 +93,16 @@ def test_ordinary_daemon_slash_skill_uses_durable_fifo(tmp_path):
                 retry = await rpc(ws, 'prompt.submit', session_id=sid,
                                   input_id=marker, text=directive['result']['message'])
                 assert retry['result']['admission_id'] == admitted['result']['admission_id']
-            assert [r[:2] for r in rows()] == [('warm', 'terminal'), ('block', 'started'), ('TASK_ONE', 'queued'), ('TASK_TWO', 'queued')]
+            # Every message steers (Eric, 2026-11-04; gateway/session_busy_ingress.py admitted): each
+            # admission behind the running claim is handed to it (terminal, outcome ``steering``) and,
+            # not consumed by that turn, still runs as its own turn after it (the model texts below).
+            def handed():
+                with sqlite3.connect(f'file:{home / "state.db"}?mode=ro', uri=True) as db:
+                    return list(db.execute('SELECT request_id,status,outcome FROM session_admissions ORDER BY seq'))
+            await async_wait_until(lambda: handed()[2:] == [('TASK_ONE', 'terminal', 'steering'),
+                                                            ('TASK_TWO', 'terminal', 'steering')],
+                                   timeout=30, interval=.05, what='the busy admissions handed to the running turn')
+            assert [r[:2] for r in rows()] == [('warm', 'terminal'), ('block', 'started'), ('TASK_ONE', 'terminal'), ('TASK_TWO', 'terminal')]
             busy_title = await command(command='title forbidden-while-busy')
             assert 'mid-turn' in busy_title['result']['output'], busy_title
             for params, reason in [({'command': 'help', 'profile': 'foreign'}, 'profile_mismatch'),

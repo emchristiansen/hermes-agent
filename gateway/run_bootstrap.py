@@ -47,7 +47,7 @@ STOP_PATH_MODULES = (
     "gateway.stuck_loop_counts",
     "hermes_cli._launchers", "hermes_cli.nous_auth_keepalive", "hermes_cli.observability.shared_metrics_process",
     "persistence_assembly",
-    "tools.async_delegation", "tools.browser_session_lifecycle", "tools.environments.base",
+    "tools.async_delegation", "tools.browser_session_lifecycle", "tools.detached_writers", "tools.environments.base",
     "tools.environments.local", "tools.process_registry", "tools.terminal_tool_lifecycle",
     "tools.delegate_tool_resumable", "persistence.sqlite.services", "tools.browser_session",
     "tools.browser_session_cloud", "tools.browser_launcher", "tui_gateway.launch_profile_policy",

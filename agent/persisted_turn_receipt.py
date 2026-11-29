@@ -14,6 +14,7 @@ from typing import Any, Callable
 from agent.context_compressor import _DB_PERSISTED_MARKER
 from agent.conversation_compression_archive import MERGED_DURABLE_ROWS
 from agent.message_metadata import ABSORBED_MESSAGE_UIDS, MERGED_TURN_PREFIX, message_uid_or_none
+from persistence.core.errors import PersistenceError
 from session_rules.turns import uid_list
 
 logger = logging.getLogger(__name__)
@@ -43,7 +44,8 @@ RowIdentity = Callable[[int], "tuple[str, str | None] | None"]
 def row_identity_lookup(session_db: Any, session_id: Any) -> RowIdentity | None:
     """``row id -> (role, message_uid)`` of an ACTIVE stored row of ``session_id`` (None when absent);
     None when there is no store to ask. Anything but that pair reads as absent. A store error
-    (``sqlite3.Error``) propagates to the one receipt boundary, ``verified_persisted_turn_receipt``."""
+    (``sqlite3.Error``, or the storage interface's ``PersistenceError``) propagates to the one receipt
+    boundary, ``verified_persisted_turn_receipt``."""
     if not session_id:
         return None
     get = getattr(session_db, "get_message_identity", None)
@@ -204,15 +206,16 @@ def verified_persisted_turn_receipt(
 ) -> dict | None:
     """The receipt every completion producer publishes: ``persisted_turn_receipt`` proven against the
     store, then ``verify_receipt_rows``. This is the ONE store-failure boundary for both phases: a
-    ``sqlite3.Error`` from an absorbed-row proof read or from a verification read publishes no
-    receipt (it is optional), and never reaches the caller's turn completion."""
+    ``sqlite3.Error`` (or the storage interface's ``PersistenceError``, which wraps it) from an
+    absorbed-row proof read or from a verification read publishes no receipt (it is optional), and
+    never reaches the caller's turn completion."""
     try:
         rows = row_identity_lookup(session_db, session_id)
         return verify_receipt_rows(persisted_turn_receipt(
             messages, start, history, raw, status, compression_unchanged=compression_unchanged,
             prefix_row_matches=prefix_row_matches, turn_message=turn_message, turn_override=turn_override,
             row_identity=rows), rows)
-    except sqlite3.Error as exc:
+    except (sqlite3.Error, PersistenceError) as exc:
         logger.warning("persisted_turn receipt omitted for session %s: store identity read failed: %s",
                        session_id, exc)
         return None

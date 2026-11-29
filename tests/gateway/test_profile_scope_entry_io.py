@@ -127,12 +127,15 @@ def test_warm_scope_entry_walks_no_home_path_and_opens_the_env_twice(homes, monk
     # 0a71c6d1: 0 lstat, 2 .env opens, 2 stat; but its identity was a remembered resolution, which a
     # retargeted alias turned into another home's authority (test_profile_scope_identity_binding.py).
     # The identity now costs, per entry: one open + fstat of the home directory the .env is read
-    # relative to, and one stat of the launch home (3 stat in all). Still no path walk. The budget:
+    # relative to, and one stat of the launch home (3 stat in all). Still no path walk. v0.23.5's
+    # run-elsewhere guard (hermes_cli.profiles_run_elsewhere.home_runs_elsewhere, which _read_profile_home
+    # asks before it opens the .env) adds one stat of the home and one of the marker folder (5 in all,
+    # never a walk). The budget:
     assert per_entry.get("lstat", 0) == 0, per_entry
     assert per_entry.get("open .env", 0) == 2, per_entry
     assert per_entry.get("open home dir", 0) <= 1, per_entry
     assert per_entry.get("fstat", 0) <= 1, per_entry
-    assert per_entry.get("stat", 0) <= 3, per_entry
+    assert per_entry.get("stat", 0) <= 5, per_entry
 
 
 def test_edited_env_is_seen_by_the_next_entry_even_same_size_in_one_tick(homes):

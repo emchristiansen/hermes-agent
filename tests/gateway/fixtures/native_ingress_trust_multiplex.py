@@ -117,18 +117,19 @@ async def multiplex_probe(runner, authority, primary, state, mode, peer):
         queued = MessageEvent(text='MULTIPLEX_QUEUED', source=source, message_id='busy-2')
         task = asyncio.create_task(adapter.handle_message(queued))
         try:
-            # A durable FIFO row, not an adapter-local queue: the bound is wall-clock only (the
-            # admission commits on the owner's writer, which a loaded runner can delay), like the
-            # model-gate and drain waits above.
-            await async_wait_until(lambda: any(row['request_id'] == 'busy-2' for row in rows(entry.session_id)),
-                                   timeout=10, what='the queued busy-2 FIFO row')
+            # Every message steers (Eric, 2026-11-04; gateway/run_config_loaders.py
+            # _effective_busy_input_mode): busy-2 is steered into the running turn (its steer ack is
+            # the reply), not queued as a FIFO row; never an adapter-local queue. Not consumed by that
+            # turn, it still runs as its own turn after it, under the fresh key (the worker scopes below).
+            await async_wait_until(lambda: any(d.get('reply_to') == 'busy-2' for d in adapter.deliveries),
+                                   timeout=10, what='the busy-2 steer ack')
             assert not adapter._pending_messages, 'callback wrapper restored adapter-local queue'
             (state / '.env').write_text('TELEGRAM_ALLOWED_USERS=runtime-only\nOPENAI_API_KEY=runtime-fresh-key\n')
         finally:
             peer.release.set()
             await task
             await async_wait_until(lambda: not adapter._active_sessions, timeout=10, what='the adapter to finish its session')
-            # The busy receive returned at commit; the queued turn finishes on the FIFO drain.
+            # The busy receive returned at the steer; the steered message's own turn finishes after it.
             if authority.sessions[entry.session_id].task is not None:
                 await asyncio.wait_for(authority.sessions[entry.session_id].task, 10)
         assert all(row['outcome'] == 'completed' for row in rows(entry.session_id))

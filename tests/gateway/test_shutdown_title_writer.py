@@ -14,8 +14,11 @@ import time
 import pytest
 
 from tests.agent.test_run_agent import _mock_response
+from tests.fixtures.storage_holder import raw_holder
 from tests.gateway.test_hosted_group_members import _gateway
 from tests.gateway.test_profile_store_release import _let_go
+from tests.gateway.test_profile_store_release import _voice_modes_in_the_test_home  # noqa: F401  (autouse)
+from tests.gateway.test_profile_unserve_title_writer import _alpha_store, _observe
 from tests.gateway.test_shutdown_async_delegation_writers import _make_agent
 from tests.gateway.test_shutdown_hosted_room_writers import _contender, _probe
 
@@ -35,33 +38,30 @@ def test_title_writer_cannot_outlive_store_ownership(tmp_path, monkeypatch, reti
         return 'Bounded independent shutdown witness'
     monkeypatch.setattr(tg, 'generate_title', model)
     with _gateway(tmp_path, monkeypatch, served=('alpha',)) as (runner, homes, call):
-        home = homes['alpha']; db = runner.session_authorities.for_home(home).db
+        home = homes['alpha']; _persistence, db = _alpha_store(runner, home)
         child, child_db = _make_agent(monkeypatch, home)
-        assert child_db is db
+        assert raw_holder(child_db) is db
         child.platform = 'api_server'
         child.context_compressor.threshold_tokens = 10**9
         child._interruptible_api_call = lambda _kwargs: _mock_response(content='Completed independent turn', finish_reason='stop')
         sid = child.session_id
-        real_write = db._execute_write; real_close = db.close
 
-        def write(fn, *a, **kw):
-            row = {'thread': threading.current_thread().name, 'owned': process_ownership.owns(home),
-                   'connection_absent': db._conn is None, 'after_close': bool(closes), 'probe': _probe(home)}
-            writes.append(row)
-            result = real_write(fn, *a, **kw); row['returned'] = True
-            return result
+        # Per store file (the storage interface's holders; see test_profile_unserve_title_writer._observe).
+        def write(holder):
+            writes.append({'thread': threading.current_thread().name, 'owned': process_ownership.owns(home),
+                           'connection_absent': holder._conn is None, 'after_close': bool(closes),
+                           'probe': _probe(home)})
 
-        def close(*a, **kw):
-            closes.append({'thread_live': upgrade.is_alive() if upgrade else None})
-            return real_close(*a, **kw)
-        monkeypatch.setattr(db, '_execute_write', write)
+        def close(holder):
+            if upgrade is not None:   # observed from the title's registration on, as before
+                closes.append({'thread_live': upgrade.is_alive()})
+        _observe(monkeypatch, db, write, close)
         turn = call(runner._run_in_executor_with_context(child.run_conversation, 'Investigate bounded shutdown ownership'))
         assert turn['final_response'] == 'Completed independent turn', turn
         assert entered.wait(15)
         upgrades = [t for t in tg._UPGRADE_THREADS if t.is_alive()]
         assert len(upgrades) == 1, upgrades
         upgrade = upgrades[0]
-        monkeypatch.setattr(db, 'close', close)
         try:
             if retire_before_stop:
                 release.set(); upgrade.join(20); assert not upgrade.is_alive()
@@ -73,7 +73,8 @@ def test_title_writer_cannot_outlive_store_ownership(tmp_path, monkeypatch, reti
                               'contender': json.loads(contender.stdout.readline())['contender']}
             release.set(); upgrade.join(20)
             obs.update(writes=writes, closes=closes, writer_alive_after_join=upgrade.is_alive(),
-                       connection_reopened=db._conn is not None, title=db.get_session_title(sid))
+                       connection_reopened=db._conn is not None,
+                       title=child_db.sessions.get_title(sid) if db._conn is not None else None)
             (tmp_path / 'observation.json').write_text(json.dumps(obs, indent=2))
             assert not upgrade.is_alive(), obs
             assert all(w['owned'] and not w['after_close'] for w in writes), obs
@@ -88,7 +89,8 @@ def test_title_writer_cannot_outlive_store_ownership(tmp_path, monkeypatch, reti
             release.set(); upgrade.join(20)
             for contender in contenders:
                 _let_go(contender)
-            db.close()
+            if not db._shared_registry_owned:
+                db.close()
 
 
 def _held_upgrade(tg):

@@ -166,7 +166,9 @@ def test_prompt_leading_fold_without_turn_uid_or_as_the_turn_dict_is_not_the_pro
 
 class _FaultingStore:
     """The real store, with ``get_message_identity`` raising in one receipt phase only. The
-    phase is read from the live call stack, so the test proves which phase actually failed."""
+    phase is read from the live call stack, so the test proves which phase actually failed. The storage
+    interface has no per-row identity verb (upstream v0.23.5 dropped it); outside the failing phase the
+    answer is the production interface lookup's own (``row_identity_lookup`` over ``messages``), read fresh."""
 
     def __init__(self, db, phase: str):
         self._db, self._phase, self.calls = db, phase, []
@@ -178,7 +180,8 @@ class _FaultingStore:
         self.calls.append((phase, row_id, failed))
         if failed:
             raise sqlite3.OperationalError(f'injected {phase} identity read failure')
-        return self._db.get_message_identity(session_id, row_id)
+        from agent.persisted_turn_receipt import row_identity_lookup
+        return row_identity_lookup(self._db, session_id)(row_id)
 
     def __getattr__(self, name):
         return getattr(self._db, name)

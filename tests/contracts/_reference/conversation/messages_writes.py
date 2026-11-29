@@ -265,6 +265,22 @@ class MessageWritesMixin(MessageBase):
             transcript.rows = []
             transcript.recount()
 
+    def end_conversation_in_place(self, session_id: SessionId) -> None:
+        # Fork verb (ACP ``/reset`` in place): the stored prompt dropped, live and compaction-archived rows rewound
+        # (kept for ``ALL`` reads), counters set to zero; the session row and its usage stay.
+        scope = self._backend.scope
+        transcript = self._transcript(scope, session_id)
+        if transcript is None:
+            return
+        row = self._backend.scope_store(scope).get("sessions", {}).get(session_id)
+        if row is not None:
+            row["system_prompt"] = None
+        for stored in transcript.rows:
+            if stored.visibility in (RowVisibility.ACTIVE, RowVisibility.COMPACTION_ARCHIVED):
+                stored.visibility = RowVisibility.REWOUND
+        transcript.recount()
+        self._bump_transcript_revision(scope, session_id)
+
     def _active_row(self, scope: ProfileScope, session_id: SessionId, message_id: MessageId, role: Optional[str] = None) -> Optional[_StoredRow]:
         row = self._row_in_session(scope, session_id, message_id)
         if row is None or row.visibility is not RowVisibility.ACTIVE or (role is not None and row.message.role != role):

@@ -187,9 +187,16 @@ def test_queued_delivery_error_settled_onto_job_is_length_bounded(tmp_path, monk
 
     delivery_queue.drain(lambda *_args: "refused: " + "x" * 50_000)
 
+    # Fork (bc3494596d, msg-retry-on-13f-6 / MR-RETRY-08): a refused send is never terminal; the run is
+    # told ``delivery_retrying`` with the returned error, and the payload stays queued for a resend.
     saved = jobs.get_job(job["id"])
-    assert saved["last_status"] == "delivery_failed"
+    assert saved["last_status"] == "delivery_retrying"
     assert len(saved["last_delivery_error"]) == MAX_PERSISTED_ERROR_CHARS
+    conn = delivery_queue._connect()
+    try:
+        assert [r["status"] for r in conn.execute("SELECT status FROM deliveries")] == ["pending"]
+    finally:
+        conn.close()
 
 
 def test_unknown_admission_reason_is_redacted_and_still_lifts_its_pause(tmp_path, monkeypatch):

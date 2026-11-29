@@ -99,8 +99,9 @@ class _Events:
     def __init__(self):
         self.lock = threading.RLock()
         self.published = []
+        self.execution = {}  # the fork's SessionEvents stamp (gateway/session_events.py)
 
-    def publish(self, session_id, payload, event_type=None):
+    def publish(self, session_id, payload, event_type=None, execution=None):
         self.published.append(event_type)
 
 

@@ -146,8 +146,10 @@ class TestChatCFailLoudlyOnStderr:
         import hermes_cli.gateway_session_store as store_mod
 
         created = []
+        # Fork (28432c7674, SKM7): the launch's typed --skip-memory rides the creation request, frozen with the title.
         monkeypatch.setattr(store_mod, "create_titled_session",
-                            lambda title: created.append(title) or "local-" + "a" * 64, raising=False)
+                            lambda title, *, skip_memory: created.append((title, skip_memory)) or "local-" + "a" * 64,
+                            raising=False)
         args = type(
             "Args",
             (),
@@ -161,7 +163,7 @@ class TestChatCFailLoudlyOnStderr:
         main_mod._resolve_continue_arg(args, use_tui=False)
 
         assert args.resume == "local-" + "a" * 64, "resume should be set to the new session id"
-        assert created == ["Bot Chat"]
+        assert created == [("Bot Chat", False)]
         assert not (isolated_home / "state.db").exists(), "the CLI must not write the titled row itself"
 
     def test_tui_create_if_missing_keeps_the_local_titled_row(self, isolated_home):
