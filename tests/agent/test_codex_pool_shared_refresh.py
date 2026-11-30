@@ -8,9 +8,14 @@ import base64
 import contextlib
 import json
 import os
+import signal
+import threading
 import time
+import traceback
 
 import pytest
+
+from tests.waiting import wait_until
 
 _PAIR = ("fake-access-0", "fake-refresh-0")
 
@@ -38,6 +43,8 @@ class _Shared:
 
         def _post(access, refresh, **kwargs):
             self.posted.append(refresh)
+            with (self.root / "posts").open("a") as log:  # seen across processes
+                log.write(refresh + "\n")
             return self.refresh(access, refresh)
         monkeypatch.setattr(auth_mod, "refresh_codex_oauth_pure", _post)
         monkeypatch.setattr("hermes_cli.auth_codex.refresh_codex_oauth_pure", _post)
@@ -46,6 +53,10 @@ class _Shared:
         row = {"id": "acct-0", "label": "acct-0", "auth_type": "oauth", "priority": 0, "source": "manual:acct-0",
                "access_token": access, "refresh_token": refresh, **extra}
         (self.root / "auth.json").write_text(json.dumps({"version": 1, "credential_pool": {"openai-codex": [row]}}))
+
+    def posts(self):
+        path = self.root / "posts"
+        return path.read_text().split() if path.exists() else []
 
     def row(self):
         return json.loads((self.root / "auth.json").read_text())["credential_pool"]["openai-codex"][0]
@@ -172,3 +183,99 @@ def test_quota_probe_saves_its_rotation_where_the_row_lives(shared, monkeypatch)
         auth_codex._probe_codex_pool_entry_quota_restored(shared.row())
 
     assert shared.row()["refresh_token"] == "fake-refresh-1"
+
+
+def _in_child(fn):
+    """Run *fn* in a forked process (another profile's Hermes); returns its pid."""
+    pid = os.fork()
+    if pid == 0:
+        code = 1
+        try:
+            fn()
+            code = 0
+        except BaseException:
+            traceback.print_exc()
+        finally:
+            os._exit(code)
+    return pid
+
+
+def _reap(pid):
+    return os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1])
+
+
+def _held_until(go):
+    def _post(access, refresh):
+        wait_until(go.exists, what="the holder's release")
+        return _rotated(access, refresh)
+    return _post
+
+
+@pytest.mark.platforms("linux")
+def test_two_profiles_racing_send_the_refresh_token_once(shared):
+    """b holds the row mid-POST; a waits for the row, then adopts b's pair without a POST of its own."""
+    a, b = shared.pool("a"), shared.pool("b")
+    go = shared.root / "go"
+    shared.refresh = _held_until(go)
+    pid = _in_child(lambda: shared.force("b", b))
+    wait_until(shared.posts, what="b's refresh POST")
+    threading.Timer(0.5, go.touch).start()
+
+    adopted = shared.force("a", a)
+
+    assert _reap(pid) == 0
+    assert adopted.access_token == "fake-access-1"
+    assert shared.posts() == ["fake-refresh-0"]
+    assert shared.row().get("last_status") != "dead"
+
+
+@pytest.mark.platforms("linux")
+@pytest.mark.parametrize("probe", ["pool", "runtime"])
+def test_a_quota_probe_and_a_worker_racing_send_the_refresh_token_once(shared, monkeypatch, probe):
+    import hermes_cli.auth as auth_mod
+    from hermes_cli import auth_codex
+    monkeypatch.setattr(auth_mod, "_probe_codex_quota_restored", lambda token, **kw: None)
+    monkeypatch.setattr(auth_codex, "_probe_codex_quota_restored", lambda token, **kw: None)
+    expired = _expired_jwt()
+    _benched(shared, expired, "fake-refresh-0")
+    a, b = shared.pool("a"), shared.pool("b")
+    go = shared.root / "go"
+    shared.refresh = _held_until(go)
+
+    def _probe():
+        with shared.as_profile("b"):
+            if probe == "pool":
+                b.select()
+            else:
+                auth_codex._probe_codex_pool_entry_quota_restored(shared.row())
+    pid = _in_child(_probe)
+    wait_until(shared.posts, what="the probe's refresh POST")
+    threading.Timer(0.5, go.touch).start()
+
+    adopted = shared.force("a", a, key=expired)
+
+    assert _reap(pid) == 0
+    assert adopted.access_token == "fake-access-1"
+    assert shared.posts() == ["fake-refresh-0"]
+
+
+@pytest.mark.platforms("linux")
+def test_a_holder_that_dies_releases_the_row(shared):
+    from agent.credential_pool import codex_entry_refresh_lock
+    held = shared.root / "held"
+
+    def _hold():
+        with shared.as_profile("b"), codex_entry_refresh_lock("acct-0"):
+            held.touch()
+            wait_until(lambda: False, timeout=120, what="the kill")
+    pid = _in_child(_hold)
+    wait_until(held.exists, what="the holder")
+    with shared.as_profile("a"), pytest.raises(TimeoutError):
+        with codex_entry_refresh_lock("acct-0", timeout_seconds=1.0):
+            pass  # another profile cannot take a held row
+
+    os.kill(pid, signal.SIGKILL)
+    _reap(pid)
+
+    with shared.as_profile("a"), codex_entry_refresh_lock("acct-0", timeout_seconds=1.0):
+        pass

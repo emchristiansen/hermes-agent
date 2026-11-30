@@ -849,25 +849,32 @@ def _refresh_expired_codex_probe_token(
 
 def _probe_codex_pool_entry_quota_restored(entry: dict[str, Any]) -> Optional[bool]:
     """``_probe_codex_quota_restored`` for a persisted pool entry, refreshing an expired token first."""
-    from agent.credential_pool import _borrowed_single_use_pool_root, _profile_owns_pool_provider
-    from hermes_cli.auth import _auth_store_lock, _load_auth_store, _save_auth_store
-    token = _stripped(entry.get("access_token"))
-    fresh = _refresh_expired_codex_probe_token(token, entry.get("refresh_token"))
-    if fresh:
-        token = fresh["access_token"]
-        try:
-            # Same owner rule as ``persist_pool_entries``: a borrowed row lives in the global root, and a
-            # rotated pair saved anywhere else leaves the spent one there for every profile to replay.
-            target = None if _profile_owns_pool_provider("openai-codex") else _borrowed_single_use_pool_root()
-            with _auth_store_lock(target_path=target):
-                auth_store = _load_auth_store(target)
-                for disk_entry in _codex_pool_dicts(_pool_entries(auth_store, "openai-codex")):
-                    if disk_entry.get("id") == entry.get("id"):
-                        disk_entry.update(fresh)
-                        _save_auth_store(auth_store, target_path=target)
-                        break
-        except Exception:
-            logger.debug("Failed to persist refreshed Codex pool tokens", exc_info=True)
+    from agent.credential_pool import (
+        _borrowed_single_use_pool_root, _profile_owns_pool_provider, codex_entry_refresh_lock)
+    from hermes_cli.auth import _auth_store_lock, _load_auth_store, _save_auth_store, read_credential_pool
+    try:
+        # The row's refresh lock, as for a pool refresh: one holder spends its single-use token, and a
+        # waiter re-reads the row and probes with the holder's pair.
+        with codex_entry_refresh_lock(entry.get("id")):
+            stored = next((row for row in _codex_pool_dicts(read_credential_pool("openai-codex"))
+                           if row.get("id") == entry.get("id")), entry)
+            token = _stripped(stored.get("access_token"))
+            fresh = _refresh_expired_codex_probe_token(token, stored.get("refresh_token"))
+            if fresh:
+                token = fresh["access_token"]
+                # Same owner rule as ``persist_pool_entries``: a borrowed row lives in the global root, and a
+                # rotated pair saved anywhere else leaves the spent one there for every profile to replay.
+                target = None if _profile_owns_pool_provider("openai-codex") else _borrowed_single_use_pool_root()
+                with _auth_store_lock(target_path=target):
+                    auth_store = _load_auth_store(target)
+                    for disk_entry in _codex_pool_dicts(_pool_entries(auth_store, "openai-codex")):
+                        if disk_entry.get("id") == entry.get("id"):
+                            disk_entry.update(fresh)
+                            _save_auth_store(auth_store, target_path=target)
+                            break
+    except Exception:
+        logger.debug("Failed to refresh or persist Codex pool tokens for the probe", exc_info=True)
+        token = _stripped(entry.get("access_token"))
     if not token:
         return None
     # The row keeps the canonical URL; a gateway key belongs to its route host (#121486).

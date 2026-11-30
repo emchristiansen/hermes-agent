@@ -10,6 +10,7 @@ from agent.credential_pool_timestamps import _parse_absolute_timestamp
 from agent.credential_display_names import display_name
 from agent.credential_pool_identity import _codex_principal_identity, label_from_token
 
+import contextlib
 import logging
 import os
 import threading
@@ -906,6 +907,36 @@ _RESYNC_SOURCE = {
 }
 
 
+def codex_entry_refresh_lock_timeout() -> float:
+    """The single-use refresh lock's existing bound: the refresh POST timeout plus margin."""
+    refresh_timeout_seconds = auth_mod.env_float(_REFRESH_TIMEOUT_ENV_VARS["openai-codex"], 20)
+    return max(float(auth_mod.AUTH_LOCK_TIMEOUT_SECONDS), float(refresh_timeout_seconds) + 5.0)
+
+
+def _codex_entry_lock_path(entry_id: str) -> Path:
+    """Beside the store that owns the row: the global root for a borrowed row, else this profile's."""
+    owner = None if _profile_owns_pool_provider("openai-codex") else _borrowed_single_use_pool_root()
+    store = owner or auth_mod._auth_file_path()
+    return store.with_name(f"{store.stem}.codex-entry-{re.sub(r'[^A-Za-z0-9_.-]', '_', str(entry_id))}.lock")
+
+
+@contextlib.contextmanager
+def codex_entry_refresh_lock(entry_id: str, timeout_seconds: Optional[float] = None):
+    """One Codex pool row's refresh lock, across every profile that shares the row.
+
+    Held from the re-read of the row through the refresh POST to its write-back, so one holder at a time
+    spends the row's single-use refresh token; a waiter re-reads the row once it is released and adopts
+    the holder's pair. Per row: refreshing one account never waits on another. The kernel drops the lock
+    when its holder dies.
+    """
+    path = _codex_entry_lock_path(entry_id)
+    with auth_mod._file_lock(
+            path, auth_mod._auth_lock_holder_for(path),
+            codex_entry_refresh_lock_timeout() if timeout_seconds is None else timeout_seconds,
+            f"Timed out waiting for the Codex pool entry refresh lock ({path.name})"):
+        yield
+
+
 class _RefreshDone(Exception):
     """Raised inside a provider refresher to short-circuit ``_refresh_entry_impl`` with ``result``."""
 
@@ -1458,8 +1489,11 @@ class CredentialPool(CredentialPoolSelectionMixin, CredentialPoolAdminMixin, Cre
         # ``invalid_grant`` (for Anthropic sources other than claude_code
         # there was no recovery path at all). Serialize through the shared
         # cross-process auth-store flock; a waiter's in-lock re-sync picks up
-        # the winner's rotated token and skips the POST.
-        with _auth_store_lock(timeout_seconds=self._single_use_refresh_lock_timeout()):
+        # the winner's rotated token and skips the POST. A Codex row also takes its own lock
+        # (codex_entry_refresh_lock): profiles sharing the row hold different store locks.
+        entry_lock = (codex_entry_refresh_lock(entry.id, self._single_use_refresh_lock_timeout())
+                      if self.provider == "openai-codex" else contextlib.nullcontext())
+        with entry_lock, _auth_store_lock(timeout_seconds=self._single_use_refresh_lock_timeout()):
             if self.provider == "openai-codex":
                 # Every row re-reads the shared store first: ``manual:*`` logins have no singleton to sync
                 # from, and a pair another process rotated must be adopted, never replayed.
@@ -1882,26 +1916,15 @@ class CredentialPool(CredentialPoolSelectionMixin, CredentialPoolAdminMixin, Cre
             entry.last_error_code, entry.last_error_reason, entry.last_error_message,
         ):
             return False
-        # The probe may spend the refresh token below: never one another process already spent.
-        entry = self._sync_entry_from_pool_store(entry)
-        token = entry.access_token or ""
-        if not token:
-            return False
         try:
-            # An exhausted entry is skipped by the refresh chain, so its stored token is usually
-            # expired by probe time (401 -> None -> cooldown kept, #89415): refresh it first.
-            fresh = auth_mod._refresh_expired_codex_probe_token(token, entry.refresh_token)
-            if fresh:
-                # Persist the rotated pair on both sides the way ``_refresh_entry`` does:
-                # ``last_refresh`` plus the singleton write-back, or the next selection's
-                # auth-store sync re-adopts the consumed pair from ``providers.openai-codex``
-                # and clears the cooldown with it.
-                entry = self._adopt(
-                    entry, access_token=fresh["access_token"], refresh_token=fresh["refresh_token"],
-                    last_refresh=fresh.get("last_refresh") or entry.last_refresh,
-                )
-                self._sync_device_code_entry_to_auth_store(entry)
-                token = entry.access_token or token
+            with codex_entry_refresh_lock(entry.id):
+                # The probe may spend the refresh token below: never one another process already spent,
+                # and never while another holds the row.
+                entry = self._sync_entry_from_pool_store(entry)
+                token = entry.access_token or ""
+                if not token:
+                    return False
+                entry, token = self._refresh_for_probe(entry, token)
             # The row keeps the canonical URL; a gateway key belongs to its route host (#121486).
             from hermes_cli.auth_codex import _codex_pool_route_base_url
             return bool(auth_mod._probe_codex_quota_restored(
@@ -1909,6 +1932,24 @@ class CredentialPool(CredentialPoolSelectionMixin, CredentialPoolAdminMixin, Cre
         except Exception:
             logger.debug("Codex quota-restored probe failed", exc_info=True)
             return False
+
+    def _refresh_for_probe(self, entry: PooledCredential, token: str) -> tuple[PooledCredential, str]:
+        """Refresh an expired stored token before the probe; caller holds the row's refresh lock."""
+        # An exhausted entry is skipped by the refresh chain, so its stored token is usually
+        # expired by probe time (401 -> None -> cooldown kept, #89415): refresh it first.
+        fresh = auth_mod._refresh_expired_codex_probe_token(token, entry.refresh_token)
+        if fresh:
+            # Persist the rotated pair on both sides the way ``_refresh_entry`` does:
+            # ``last_refresh`` plus the singleton write-back, or the next selection's
+            # auth-store sync re-adopts the consumed pair from ``providers.openai-codex``
+            # and clears the cooldown with it.
+            entry = self._adopt(
+                entry, access_token=fresh["access_token"], refresh_token=fresh["refresh_token"],
+                last_refresh=fresh.get("last_refresh") or entry.last_refresh,
+            )
+            self._sync_device_code_entry_to_auth_store(entry)
+            token = entry.access_token or token
+        return entry, token
 
     def _entry_needs_refresh(self, entry: PooledCredential) -> bool:
         if entry.auth_type != AUTH_TYPE_OAUTH:
