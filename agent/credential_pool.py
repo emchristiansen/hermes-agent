@@ -1205,7 +1205,7 @@ class CredentialPool(CredentialPoolSelectionMixin, CredentialPoolAdminMixin, Cre
         return entry
 
     def _sync_entry_from_pool_store(self, entry: PooledCredential) -> PooledCredential:
-        """Adopt a token pair rotated by another pool instance (anthropic, xai-oauth).
+        """Adopt a token pair rotated by another pool instance (anthropic, openai-codex, xai-oauth).
 
         Re-reads the exact persisted row from the credential-pool store while
         the shared cross-process auth-store lock is held. Direct integrations
@@ -1219,11 +1219,11 @@ class CredentialPool(CredentialPoolSelectionMixin, CredentialPoolAdminMixin, Cre
         the pool store, is token authority for those sources; a row with no
         token material at all is refused for the same reason.
         """
-        if self.provider not in ("anthropic", "xai-oauth") and plugin_refresh_hook(self.provider) is None:
+        if self.provider not in ("anthropic", "openai-codex", "xai-oauth") and plugin_refresh_hook(self.provider) is None:
             return entry
         is_anthropic = self.provider == "anthropic"
         is_xai = self.provider == "xai-oauth"
-        display = {"anthropic": "Anthropic", "xai-oauth": "xAI"}.get(self.provider, self.provider)
+        display = {"anthropic": "Anthropic", "openai-codex": "Codex", "xai-oauth": "xAI"}.get(self.provider, self.provider)
         if is_anthropic and is_borrowed_credential_source(entry.source, self.provider):
             return entry
         try:
@@ -1240,6 +1240,9 @@ class CredentialPool(CredentialPoolSelectionMixin, CredentialPoolAdminMixin, Cre
             # No token material at all is never a "rotation" (anthropic borrowed rows, a plugin row a
             # peer blanked mid-write): adopting it would replace a usable credential with nothing.
             if not is_xai and not (stored.access_token or "").strip() and not (stored.refresh_token or "").strip():
+                return entry
+            # Our own rotation never reached disk: the stored pair is the spent one.
+            if self.provider == "openai-codex" and _singleton_predates_entry(persisted, entry):
                 return entry
             if stored.access_token != entry.access_token or stored.refresh_token != entry.refresh_token:
                 logger.debug(
@@ -1458,6 +1461,13 @@ class CredentialPool(CredentialPoolSelectionMixin, CredentialPoolAdminMixin, Cre
         # the winner's rotated token and skips the POST.
         with _auth_store_lock(timeout_seconds=self._single_use_refresh_lock_timeout()):
             if self.provider == "openai-codex":
+                # Every row re-reads the shared store first: ``manual:*`` logins have no singleton to sync
+                # from, and a pair another process rotated must be adopted, never replayed.
+                stored = self._sync_entry_from_pool_store(entry)
+                stale_key = failed_key or entry.access_token
+                if stored.access_token != stale_key and not self._entry_needs_refresh(stored):
+                    return stored
+                entry = stored
                 synced = self._sync_entry_from_auth_store(entry)
                 if synced is not entry and not force and not self._entry_needs_refresh(synced):
                     return synced
@@ -1735,6 +1745,13 @@ class CredentialPool(CredentialPoolSelectionMixin, CredentialPoolAdminMixin, Cre
             if synced.refresh_token != entry.refresh_token:
                 logger.debug("%s OAuth refresh failed but auth.json has newer tokens — adopting", display)
                 return self._adopt(synced, **_MARK_OK)
+            if self.provider == "openai-codex":
+                # A peer won the rotation while our POST was in flight: its pair is the login now, with
+                # whatever quota state it recorded.
+                stored = self._sync_entry_from_pool_store(entry)
+                if stored.refresh_token != entry.refresh_token:
+                    logger.debug("Codex OAuth refresh failed but the pool store has newer tokens — adopting")
+                    return stored
             # Terminal error with no newer tokens: the stored refresh_token is
             # dead. Clear it from auth.json so the next session does not
             # re-seed the revoked credentials, and drop singleton-seeded
@@ -1865,6 +1882,8 @@ class CredentialPool(CredentialPoolSelectionMixin, CredentialPoolAdminMixin, Cre
             entry.last_error_code, entry.last_error_reason, entry.last_error_message,
         ):
             return False
+        # The probe may spend the refresh token below: never one another process already spent.
+        entry = self._sync_entry_from_pool_store(entry)
         token = entry.access_token or ""
         if not token:
             return False
@@ -1955,6 +1974,12 @@ class CredentialPool(CredentialPoolSelectionMixin, CredentialPoolAdminMixin, Cre
         cleared_at = self._reset_cleared_after(entry)
         if cleared_at is not None:
             return self._adopt(entry, persist=False, **_MARK_OK, status_cleared_at=cleared_at)
+        if self.provider == "openai-codex":
+            # A verdict on a pair another process has since rotated is not this login's: any row, not only
+            # the singleton's, takes the stored pair and the state stored with it.
+            stored = self._sync_entry_from_pool_store(entry)
+            if stored is not entry:
+                return stored
         if entry.source != _RESYNC_SOURCE.get(self.provider):
             return entry
         if self.provider == "anthropic":
