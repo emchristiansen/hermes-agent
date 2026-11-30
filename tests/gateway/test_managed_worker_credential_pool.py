@@ -5,6 +5,7 @@ rotate it. The in-process turn passes the pool; a worker must too, unless a laun
 key is the user's choice and is never swapped for a pooled account).
 """
 import json
+import logging
 
 from tests.gateway.test_managed_worker_route_key import _constructed_agent, _execute, _routed_frame
 
@@ -27,15 +28,17 @@ def _codex_home(tmp_path, monkeypatch, n=3):
     monkeypatch.setattr(auth_mod, 'refresh_codex_oauth_pure', _dead)
 
 
-def test_worker_agent_is_built_with_the_pool_its_key_came_from(tmp_path, monkeypatch):
+def test_worker_agent_is_built_with_the_pool_its_key_came_from(tmp_path, monkeypatch, caplog):
     frame = _routed_frame(tmp_path, monkeypatch, MODEL, CODEX)
     _codex_home(tmp_path, monkeypatch)
 
-    built = _execute(frame, monkeypatch)
+    with caplog.at_level(logging.INFO, logger='gateway.session_worker_construct'):
+        built = _execute(frame, monkeypatch)
 
     pool = built['credential_pool']
     assert pool.provider == 'openai-codex'
     assert built['api_key'] in {entry.runtime_api_key for entry in pool.entries()}
+    assert 'managed worker: credential pool openai-codex attached, 3 entries' in caplog.messages
 
 
 def test_worker_fails_over_on_an_expired_token(tmp_path, monkeypatch):
@@ -59,10 +62,12 @@ def test_worker_fails_over_on_an_expired_token(tmp_path, monkeypatch):
     assert agent.api_key != failed and agent.api_key.startswith('fake-access-')
 
 
-def test_bound_launch_key_gets_no_pool(tmp_path, monkeypatch):
+def test_bound_launch_key_gets_no_pool(tmp_path, monkeypatch, caplog):
     frame = _routed_frame(tmp_path, monkeypatch, MODEL, CODEX, api_key='fake-launch-key')
     _codex_home(tmp_path, monkeypatch)
 
-    built = _execute(frame, monkeypatch)
+    with caplog.at_level(logging.INFO, logger='gateway.session_worker_construct'):
+        built = _execute(frame, monkeypatch)
 
     assert built['api_key'] == 'fake-launch-key' and built.get('credential_pool') is None
+    assert 'managed worker: no credential pool, a bound launch key is used as is' in caplog.messages
