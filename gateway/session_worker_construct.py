@@ -6,7 +6,10 @@ worker must never reload the profile), so the owner resolves them per turn, mode
 and they ride the hydrated request beside ``turn_v1``. The child validates the closed shape.
 """
 import json
+import logging
 from pathlib import Path
+
+logger = logging.getLogger(__name__)
 
 KEYS = frozenset({'fallback_model', 'ephemeral_system_prompt', 'prefill_messages'})
 
@@ -222,8 +225,16 @@ def worker_route(policy, construct):
         api_mode = None
     # The pool the key was picked from comes with it, as in the in-process turn: without it the worker's
     # agent can never refresh or rotate. A bound launch key is the user's choice, never swapped for a pooled one.
+    pool = None if construct['api_key'] else runtime.get('credential_pool')
+    # One line at worker start says whether the worker can rotate: the pool attached and its entry count, or why not.
+    if pool is not None:
+        logger.info("managed worker: credential pool %s attached, %d entries", pool.provider, len(pool.entries()))
+    elif construct['api_key']:
+        logger.info("managed worker: no credential pool, a bound launch key is used as is")
+    else:
+        logger.info("managed worker: no credential pool for provider %s", runtime.get('provider'))
     return {'api_key': construct['api_key'] or runtime.get('api_key'), 'base_url': runtime.get('base_url'),
-            'api_mode': api_mode, 'credential_pool': None if construct['api_key'] else runtime.get('credential_pool')}
+            'api_mode': api_mode, 'credential_pool': pool}
 
 
 def checkpoint_agent_kwargs(config):
