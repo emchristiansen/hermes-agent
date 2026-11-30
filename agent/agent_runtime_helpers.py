@@ -547,6 +547,31 @@ def _recover_rate_limit(pool, *, has_retried_429, error_context, api_key_hint, c
     return (True, False) if rotate_and_swap(429, "rate limit") else (False, True)
 
 
+_POOL_RECOVERY_REASONS = (FailoverReason.auth, FailoverReason.billing, FailoverReason.rate_limit)
+
+
+def _warn_unpooled_recovery(agent, status_code, classified_reason) -> None:
+    """A credential failure reached pool recovery with no pool attached, though the provider has one on
+    disk: the session cannot fail over, so name the session and the step (theseus-implementer 401,
+    2026-11-29 15:47, ended its session with no pool activity logged)."""
+    reason = classified_reason or _STATUS_TO_FAILOVER_REASON.get(status_code)
+    provider = (getattr(agent, "provider", "") or "").strip().lower()
+    if reason not in _POOL_RECOVERY_REASONS or not provider:
+        return
+    try:
+        from hermes_cli.auth import read_credential_pool
+        pooled = bool(read_credential_pool(provider))
+    except Exception:
+        pooled = False
+    if pooled:
+        _ra().logger.warning(
+            "%sCredential pool recovery skipped: session %s has no %s pool attached (status=%s, reason=%s); "
+            "it cannot fail over to another entry",
+            getattr(agent, "log_prefix", ""), getattr(agent, "session_id", None) or "?", provider, status_code,
+            getattr(reason, "value", reason),
+        )
+
+
 def recover_with_credential_pool(
     agent, *, status_code: Optional[int], has_retried_429: bool,
     classified_reason: Optional[FailoverReason] = None,
@@ -558,6 +583,7 @@ def recover_with_credential_pool(
     usage"); ``billing_unverified`` gives the entry a short cooldown, not the one-hour bench."""
     pool = agent._credential_pool
     if pool is None:
+        _warn_unpooled_recovery(agent, status_code, classified_reason)
         return False, has_retried_429
     # The pool belongs to the PRIMARY provider: acting on fallback errors would corrupt its state
     # and reset base_url to the primary endpoint. Empty pool provider means unscoped; empty agent
@@ -604,6 +630,10 @@ def recover_with_credential_pool(
             kwargs["model"] = model
         next_entry = pool.mark_exhausted_and_rotate(**kwargs)
         if next_entry is None:
+            _ra().logger.warning(
+                "%sCredential pool %s exhausted: no free entry to fail over to after %s (%s)",
+                getattr(agent, "log_prefix", ""), pool.provider or "?", rotate_status, label,
+            )
             return False
         if not credential_pool_entry_serves_endpoint(next_entry, getattr(agent, "base_url", None)):
             # Mixed same-provider pool (#68237): the entry serves another endpoint and _swap_credential
