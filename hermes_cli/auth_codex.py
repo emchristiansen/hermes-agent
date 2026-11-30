@@ -16,7 +16,7 @@ import json
 import os
 import threading
 import time
-from contextlib import suppress
+from contextlib import ExitStack, contextmanager, suppress
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict, Iterator, List, Optional, Tuple
 from hermes_cli.auth_constants import (
@@ -540,6 +540,49 @@ def refresh_codex_oauth_pure(
     return updated
 
 
+def _pool_rows_sharing_the_login(tokens: dict[str, Any]) -> list[dict[str, Any]]:
+    """Pool rows that carry the stored login's own grant: its ``device_code`` mirror, a ``manual:device_code``
+    alias of the same principal, or any row holding its refresh token. They spend one refresh chain."""
+    from agent.credential_pool import SOURCE_MANUAL_DEVICE_CODE
+    from agent.credential_pool_identity import _codex_principal_identity
+    from hermes_cli.auth import read_credential_pool
+    principal = _codex_principal_identity(tokens.get("access_token"))
+    refresh = _stripped(tokens.get("refresh_token"))
+    shared = []
+    for row in _codex_pool_dicts(read_credential_pool("openai-codex")):
+        same_principal = principal is not None and _codex_principal_identity(row.get("access_token")) == principal
+        if (row.get("source") == "device_code" or (row.get("source") == SOURCE_MANUAL_DEVICE_CODE and same_principal)
+                or (refresh and _stripped(row.get("refresh_token")) == refresh)):
+            shared.append(row)
+    return shared
+
+
+@contextmanager
+def _login_refresh_locks(tokens: dict[str, Any], timeout_seconds: float):
+    """The refresh lock of every pool row sharing the stored login's grant, in id order, taken BEFORE the
+    store locks as a pool refresh takes them, so the login and its rows refresh one at a time."""
+    from agent.credential_pool import codex_entry_refresh_lock
+    with ExitStack() as stack:
+        for entry_id in sorted({str(row["id"]) for row in _pool_rows_sharing_the_login(tokens) if row.get("id")}):
+            stack.enter_context(codex_entry_refresh_lock(entry_id, timeout_seconds))
+        yield
+
+
+def _newer_pool_pair(tokens: dict[str, Any], state: dict[str, Any]) -> Optional[dict[str, str]]:
+    """A pair a pool row rotated after the stored login last did: the login must adopt it, since its own
+    refresh token is the spent one. Provably newer only: a row a rotation behind holds a spent pair too."""
+    from agent.credential_pool import _parse_absolute_timestamp
+    stored_at = _parse_absolute_timestamp((state or {}).get("last_refresh"))
+    refresh = _stripped(tokens.get("refresh_token"))
+    for row in _pool_rows_sharing_the_login(tokens):
+        row_at = _parse_absolute_timestamp(row.get("last_refresh"))
+        row_access, row_refresh = _stripped(row.get("access_token")), _stripped(row.get("refresh_token"))
+        if (row_access and row_refresh and row_refresh != refresh and row_at is not None
+                and (stored_at is None or row_at > stored_at)):
+            return {"access_token": row_access, "refresh_token": row_refresh}
+    return None
+
+
 def _refresh_codex_auth_tokens(tokens: dict[str, str], timeout_seconds: float) -> dict[str, str]:
     """Refresh Codex access token using the refresh token.
 
@@ -558,6 +601,12 @@ def _refresh_codex_auth_tokens(tokens: dict[str, str], timeout_seconds: float) -
         if stored_at and stored_rt and stored_rt != _stripped(tokens.get("refresh_token")):
             logger.info("Codex refresh token already rotated by a peer — adopting the stored pair.")
             return {**tokens, "access_token": stored_at, "refresh_token": stored_rt}
+        if (newer := _newer_pool_pair(tokens, state)) is not None:
+            # A pool row on this login's grant rotated it: adopt, as a pool waiter adopts, never replay.
+            logger.info("Codex refresh token already rotated by a pool entry — adopting its pair.")
+            adopted = {**tokens, **newer}
+            _save_codex_tokens(adopted, write_through=True)
+            return adopted
         try:
             refreshed = refresh_codex_oauth_pure(
                 str(tokens.get("access_token", "") or ""), str(tokens.get("refresh_token", "") or ""),
@@ -703,10 +752,15 @@ def resolve_codex_runtime_credentials(
     if _should_refresh(access_token):
         # Re-read under lock to avoid racing with other Hermes processes
         lock_timeout = max(float(AUTH_LOCK_TIMEOUT_SECONDS), refresh_timeout_seconds + 5.0)
-        with _auth_store_lock(timeout_seconds=lock_timeout):
+        # Rows sharing this login's grant first, then the store: the order a pool refresh takes them.
+        with _login_refresh_locks(tokens, lock_timeout), _auth_store_lock(timeout_seconds=lock_timeout):
             data = _read_codex_tokens(_lock=False)
             tokens = dict(data["tokens"])
-            if _should_refresh(_stripped(tokens.get("access_token"))):
+            current = _stripped(tokens.get("access_token"))
+            # A pair rotated while this waited is fresh: a forced refresh adopts it rather than spending it too.
+            rotated_meanwhile = current != access_token and not (
+                refresh_if_expiring and _codex_access_token_is_expiring(current, refresh_skew_seconds))
+            if not rotated_meanwhile and _should_refresh(current):
                 tokens = _refresh_codex_auth_tokens(tokens, refresh_timeout_seconds)
             access_token = _stripped(tokens.get("access_token"))
     return _codex_runtime_result(
@@ -849,25 +903,32 @@ def _refresh_expired_codex_probe_token(
 
 def _probe_codex_pool_entry_quota_restored(entry: dict[str, Any]) -> Optional[bool]:
     """``_probe_codex_quota_restored`` for a persisted pool entry, refreshing an expired token first."""
-    from agent.credential_pool import _borrowed_single_use_pool_root, _profile_owns_pool_provider
-    from hermes_cli.auth import _auth_store_lock, _load_auth_store, _save_auth_store
-    token = _stripped(entry.get("access_token"))
-    fresh = _refresh_expired_codex_probe_token(token, entry.get("refresh_token"))
-    if fresh:
-        token = fresh["access_token"]
-        try:
-            # Same owner rule as ``persist_pool_entries``: a borrowed row lives in the global root, and a
-            # rotated pair saved anywhere else leaves the spent one there for every profile to replay.
-            target = None if _profile_owns_pool_provider("openai-codex") else _borrowed_single_use_pool_root()
-            with _auth_store_lock(target_path=target):
-                auth_store = _load_auth_store(target)
-                for disk_entry in _codex_pool_dicts(_pool_entries(auth_store, "openai-codex")):
-                    if disk_entry.get("id") == entry.get("id"):
-                        disk_entry.update(fresh)
-                        _save_auth_store(auth_store, target_path=target)
-                        break
-        except Exception:
-            logger.debug("Failed to persist refreshed Codex pool tokens", exc_info=True)
+    from agent.credential_pool import (
+        _borrowed_single_use_pool_root, _profile_owns_pool_provider, codex_entry_refresh_lock)
+    from hermes_cli.auth import _auth_store_lock, _load_auth_store, _save_auth_store, read_credential_pool
+    try:
+        # The row's refresh lock, as for a pool refresh: one holder spends its single-use token, and a
+        # waiter re-reads the row and probes with the holder's pair.
+        with codex_entry_refresh_lock(entry.get("id")):
+            stored = next((row for row in _codex_pool_dicts(read_credential_pool("openai-codex"))
+                           if row.get("id") == entry.get("id")), entry)
+            token = _stripped(stored.get("access_token"))
+            fresh = _refresh_expired_codex_probe_token(token, stored.get("refresh_token"))
+            if fresh:
+                token = fresh["access_token"]
+                # Same owner rule as ``persist_pool_entries``: a borrowed row lives in the global root, and a
+                # rotated pair saved anywhere else leaves the spent one there for every profile to replay.
+                target = None if _profile_owns_pool_provider("openai-codex") else _borrowed_single_use_pool_root()
+                with _auth_store_lock(target_path=target):
+                    auth_store = _load_auth_store(target)
+                    for disk_entry in _codex_pool_dicts(_pool_entries(auth_store, "openai-codex")):
+                        if disk_entry.get("id") == entry.get("id"):
+                            disk_entry.update(fresh)
+                            _save_auth_store(auth_store, target_path=target)
+                            break
+    except Exception:
+        logger.debug("Failed to refresh or persist Codex pool tokens for the probe", exc_info=True)
+        token = _stripped(entry.get("access_token"))
     if not token:
         return None
     # The row keeps the canonical URL; a gateway key belongs to its route host (#121486).
