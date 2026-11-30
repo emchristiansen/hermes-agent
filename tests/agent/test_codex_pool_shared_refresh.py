@@ -279,3 +279,44 @@ def test_a_holder_that_dies_releases_the_row(shared):
 
     with shared.as_profile("a"), codex_entry_refresh_lock("acct-0", timeout_seconds=1.0):
         pass
+
+
+def _jwt(generation: int) -> str:
+    """A live access token for one principal; *generation* tells the pairs apart."""
+    def part(data):
+        return base64.urlsafe_b64encode(json.dumps(data).encode()).rstrip(b"=").decode()
+    claims = {"exp": int(time.time()) + 3600, "sub": "fake-subject", "generation": generation,
+              "https://api.openai.com/auth": {"chatgpt_account_id": "fake-account"}}
+    return ".".join([part({"alg": "none"}), part(claims), "fake"])
+
+
+@pytest.mark.platforms("linux")
+@pytest.mark.parametrize("source", ["device_code", "manual:device_code"])
+def test_the_stored_login_and_its_pool_entry_racing_send_the_refresh_token_once(shared, source):
+    """The pool entry carrying the login's grant refreshes mid-POST; the login waits for the row, then adopts."""
+    from hermes_cli.auth_codex import resolve_codex_runtime_credentials
+    old, new = _jwt(0), _jwt(1)
+    row = {"id": "acct-0", "label": "acct-0", "auth_type": "oauth", "priority": 0, "source": source,
+           "access_token": old, "refresh_token": "fake-refresh-0", "last_refresh": "2020-01-01T00:00:00Z"}
+    login = {"tokens": {"access_token": old, "refresh_token": "fake-refresh-0"}, "last_refresh": "2020-01-01T00:00:00Z",
+             "auth_mode": "chatgpt"}
+    (shared.root / "auth.json").write_text(json.dumps({
+        "version": 1, "active_provider": "openai-codex", "providers": {"openai-codex": login},
+        "credential_pool": {"openai-codex": [row]}}))
+    b = shared.pool("b")
+    go = shared.root / "go"
+
+    def _post(access, refresh):
+        wait_until(go.exists, what="the holder's release")
+        return {"access_token": new, "refresh_token": "fake-refresh-1", "last_refresh": "2030-01-01T00:00:00Z"}
+    shared.refresh = _post
+    pid = _in_child(lambda: shared.force("b", b, key=old))
+    wait_until(shared.posts, what="the pool entry's refresh POST")
+    threading.Timer(0.5, go.touch).start()
+
+    with shared.as_profile("a"):
+        resolved = resolve_codex_runtime_credentials(force_refresh=True)
+
+    assert _reap(pid) == 0
+    assert resolved["api_key"] == new
+    assert shared.posts() == ["fake-refresh-0"]
