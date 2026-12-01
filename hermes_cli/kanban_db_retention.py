@@ -248,7 +248,8 @@ def _live_binding(conn: sqlite3.Connection, task_id: str) -> bool:
     return any(_binding_may_be_live(row[0]) for row in rows)
 
 
-def record_only_refusal(conn: sqlite3.Connection, task_id: str, expected_terminal_run: int) -> Optional[str]:
+def record_only_refusal(conn: sqlite3.Connection, task_id: str, expected_terminal_run: int, *,
+                        no_change_reason: str | None = None) -> Optional[str]:
     """Why *task_id* cannot be settled record-only from run *expected_terminal_run*, or None."""
     task = conn.execute(
         "SELECT status, completion_contract, current_run_id, claim_lock, claim_expires, worker_pid "
@@ -263,9 +264,10 @@ def record_only_refusal(conn: sqlite3.Connection, task_id: str, expected_termina
         return (f"status is {task['status']}; record-only settlement takes a stopped "
                 f"{' or '.join(SETTLEABLE_STATUSES)} card")
     contract = task["completion_contract"]
-    if contract and contract != "local-only":
-        return (f"its completion contract {contract[:120]!r} requires PR acceptance; "
-                "record-only settlement settles only local-only cards")
+    # Eric (2026-12-01, H2): "yes, obviously".
+    # A card that needed no code change can close on the record when it records why.
+    if contract and contract != "local-only" and not (no_change_reason or "").strip():
+        return "a PR-contract card requires a non-empty --no-change-reason for record-only settlement"
     if any(task[key] is not None for key in ("current_run_id", "claim_lock", "claim_expires", "worker_pid")):
         return f"the task still holds a run or claim (current run {task['current_run_id']})"
     if conn.execute("SELECT 1 FROM task_runs WHERE task_id=? AND ended_at IS NULL", (task_id,)).fetchone():
@@ -283,12 +285,15 @@ def record_only_refusal(conn: sqlite3.Connection, task_id: str, expected_termina
 
 def settle_record_only(conn: sqlite3.Connection, task_id: str, *, expected_terminal_run: int, result: str,
                        accepted_by: str, custody: str, author: str,
-                       metadata: Optional[dict] = None) -> tuple[bool, str]:
+                       metadata: Optional[dict] = None,
+                       no_change_reason: str | None = None) -> tuple[bool, str]:
     """Orchestrator-only ``blocked|ready`` -> ``done`` that records an accepted outcome and retains the
     workspace, with no cleanup effect.
 
     *accepted_by* names the acceptance evidence and *custody* the resources whose custody is
-    retained, both in the caller's words. Returns ``(ok, reason)``. Malformed arguments raise
+    retained, both in the caller's words.
+    *no_change_reason* records why a PR-contract card required no code change.
+    Returns ``(ok, reason)``. Malformed arguments raise
     ``ValueError``. Nothing is written on refusal."""
     from agent.swarm_capabilities import worker_board_management_enabled
     if os.environ.get("HERMES_KANBAN_TASK") and not worker_board_management_enabled():
@@ -301,6 +306,8 @@ def settle_record_only(conn: sqlite3.Connection, task_id: str, *, expected_termi
             raise ValueError(f"{name} must be nonempty")
     if metadata is not None and not isinstance(metadata, dict):
         raise ValueError("metadata must be a JSON object")
+    if no_change_reason is not None and not isinstance(no_change_reason, str):
+        raise ValueError("no_change_reason must be text")
     if metadata is not None and SETTLEMENT_KEY in metadata:
         raise ValueError(f"metadata must not supply {SETTLEMENT_KEY!r}; the settlement writes it")
     delivery = sorted(DELIVERY_METADATA_KEYS & set(metadata or {}))
@@ -314,7 +321,8 @@ def settle_record_only(conn: sqlite3.Connection, task_id: str, *, expected_termi
         if not fenced:
             return False, "a workspace removal holds the removal fence; retry"
         ok, reason, run_id, path = _settle_fenced(
-            conn, task_id, expected_terminal_run, result, accepted_by, custody, author, metadata)
+            conn, task_id, expected_terminal_run, result, accepted_by, custody, author, metadata,
+            no_change_reason=no_change_reason)
     if not ok:
         return False, reason
     # Bookkeeping only: dependents may now be ready and the failure counter is spent. No
@@ -325,12 +333,13 @@ def settle_record_only(conn: sqlite3.Connection, task_id: str, *, expected_termi
     return True, f"recorded done from run {expected_terminal_run} with bookkeeping run {run_id}{retained}"
 
 
-def _settle_fenced(conn, task_id, expected_terminal_run, result, accepted_by, custody, author, metadata):
+def _settle_fenced(conn, task_id, expected_terminal_run, result, accepted_by, custody, author, metadata, *,
+                   no_change_reason: str | None):
     """The settlement's one write transaction; the caller holds :func:`removal_fence`.
     Returns ``(ok, reason, run_id, workspace_path)``."""
     now = int(time.time())
     with _kb.write_txn(conn):
-        refusal = record_only_refusal(conn, task_id, expected_terminal_run)
+        refusal = record_only_refusal(conn, task_id, expected_terminal_run, no_change_reason=no_change_reason)
         if refusal is not None:
             return False, refusal, None, None
         row = conn.execute(
@@ -348,6 +357,8 @@ def _settle_fenced(conn, task_id, expected_terminal_run, result, accepted_by, cu
             "custody": custody.strip(), "cleanup": "none",
             "workspace_retained": ({"kind": row["workspace_kind"], "path": path} if path else None),
         }
+        if no_change_reason and no_change_reason.strip():
+            settlement["no_change_reason"] = no_change_reason
         cur = conn.execute(
             "UPDATE tasks SET status='done', result=?, completed_at=?, block_kind=NULL, block_recurrences=0 "
             "WHERE id=? AND status IN ('blocked', 'ready') AND current_run_id IS NULL AND claim_lock IS NULL "
