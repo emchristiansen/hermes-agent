@@ -339,13 +339,33 @@ def test_refuses_review_scheduled_and_todo(env, capsys):
         assert_refused(capsys, conn, tid, ws, settle_args(tid, original), f"status is {status}")
 
 
-def test_refuses_a_pr_completion_contract(env, capsys):
+@pytest.mark.parametrize("reason_args", [(), ("--no-change-reason", "  ")])
+def test_refuses_a_pr_completion_contract_without_a_reason(env, capsys, reason_args):
     conn, _, _ = env
-    tid, ws = scratch(conn)
+    tid, ws = scratch(conn, completion_contract="o/r")
     original = crashed_and_blocked(conn, tid)
-    with kb.write_txn(conn):
-        conn.execute("UPDATE tasks SET completion_contract='pr:github.com/o/r' WHERE id=?", (tid,))
-    assert_refused(capsys, conn, tid, ws, settle_args(tid, original), "requires PR acceptance")
+    assert_refused(capsys, conn, tid, ws, settle_args(tid, original, *reason_args),
+                   "requires a non-empty --no-change-reason")
+
+
+def test_settles_a_pr_completion_contract_with_a_reason(env, capsys):
+    conn, _, _ = env
+    tid, ws = scratch(conn, completion_contract="o/r")
+    original = crashed_and_blocked(conn, tid)
+    before = tree(ws)
+    reason = "The existing regression test already verifies the requested behavior."
+
+    rc, out = outcome(capsys, *settle_args(tid, original, "--no-change-reason", reason))
+
+    assert rc == 0, out
+    task = kb.get_task(conn, tid)
+    assert (task.status, task.completion_contract) == ("done", "o/r")
+    assert tree(ws) == before
+    _, runs, events, retentions = image(conn, tid)
+    settlement = json.loads(runs[-1]["metadata"])[kbr.SETTLEMENT_KEY]
+    assert settlement["no_change_reason"] == reason
+    assert json.loads(events[-1]["payload"])["settlement"] == settlement
+    assert json.loads(retentions[0]["settlement"]) == settlement
 
 
 def test_refuses_an_unfinished_parent(env, capsys):

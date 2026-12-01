@@ -1155,7 +1155,7 @@ def _cmd_settle_record_only(args: argparse.Namespace) -> int:
             ok, reason = settle_record_only(
                 conn, args.task_id, expected_terminal_run=args.expected_terminal_run, result=args.result,
                 accepted_by=args.accepted_by, custody=args.custody, author=_audit_author(),
-                metadata=metadata)
+                metadata=metadata, no_change_reason=getattr(args, "no_change_reason", None))
     except ValueError as exc:
         return _err(f"kanban settle-record-only: {exc}", 2)
     if not ok:

@@ -370,6 +370,7 @@ _SPECS = [
         _arg("--expected-terminal-run", type=int, required=True,
              help="Exact latest ended run of the card; it keeps its own profile and history"),
         _arg("--result", required=True, help="The accepted outcome being recorded"),
+        _arg("--no-change-reason", help="Why no code change was needed (required for PR-contract cards)"),
         _arg("--accepted-by", required=True,
              help="Where the outcome was accepted (comment, review or decision locator)"),
         _arg("--custody", required=True,
