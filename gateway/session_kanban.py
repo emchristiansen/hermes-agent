@@ -144,13 +144,17 @@ async def run_task(connection, params):
             # now; a reclaimed/closed task never reaches resume/submit.
             marker = conn.execute("SELECT payload FROM task_events WHERE task_id=? AND run_id=? AND kind='owner_admitted' ORDER BY id DESC LIMIT 1",
                                   (params['task_id'], params['run_id'])).fetchone()
-            if marker:
-                if json.loads(marker[0])['session_id'] != ref.session_id:
+            task = kb.get_task(conn, params['task_id'])
+            current = (task and task.status == 'running' and task.current_run_id == params['run_id']
+                       and task.claim_lock == params['claim_lock'])
+            if marker and json.loads(marker[0])['session_id'] != ref.session_id:
+                raise AuthorityRefusal('stale_kanban_claim')
+            if not current:
+                # A closed run can return its existing submission but cannot use a pre-submit marker to start one.
+                if not marker or store.admissions.find(principal_id=connection.actor.subject, session_id=ref.session_id,
+                                                       request_id=request_id) is None:
                     raise AuthorityRefusal('stale_kanban_claim')
-            else:
-                task = kb.get_task(conn, params['task_id'])
-                if not (task and task.status == 'running' and task.current_run_id == params['run_id'] and task.claim_lock == params['claim_lock']):
-                    raise AuthorityRefusal('stale_kanban_claim')
+            if not marker:
                 kb._append_event(conn, task.id, 'owner_admitted',
                     {'db': owner_db, 'session_id': ref.session_id,
                      'request_id': request_id, 'pid': os.getpid(), 'birth': worker_birth(psutil.Process())},

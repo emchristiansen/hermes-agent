@@ -21,6 +21,7 @@ import time
 import uuid
 from functools import partial
 
+from hermes_cli.kanban_owner_recovery import OrphanReap
 from gateway.session_history_mount import is_history_mount
 from gateway.session_persistence import authority_persistence
 from persistence.core.errors import AuthorityRefusal
@@ -45,7 +46,7 @@ def _busy(authority, session_id, target):
 _RESET_REASONS = frozenset({'new_session', 'tui_close'})
 # Ends nobody asked for (#143547 LC-35/LC-37): the last viewer vanished without closing (a killed
 # terminal, a dropped socket), or the previous gateway stopped under it. Both stay resumable.
-ORPHAN_REASONS = frozenset({'ws_orphan_reap', 'startup_orphan_reap'})
+ORPHAN_REASONS = frozenset(OrphanReap)
 # The legacy startup sweep's session TTL (tui_gateway ``_SESSION_TTL_S``): see arm_startup_orphan_closes.
 STARTUP_IDLE_S = 6 * 3600.0
 

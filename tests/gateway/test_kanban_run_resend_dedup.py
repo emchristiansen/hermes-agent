@@ -208,3 +208,29 @@ def test_a_resend_after_an_owner_side_cut_admits_the_attempt_once(kanban_owner, 
             await owner.close()
 
     asyncio.run(scenario())
+
+
+def test_reaped_pre_submit_receipt_cannot_restart_its_old_attempt(kanban_owner, monkeypatch):
+    from gateway.session_acp_lifecycle import end_idle_viewer_session
+    from gateway.session_kanban import run_task
+    from persistence.core.errors import AuthorityRefusal
+
+    owner = kanban_owner(_CONFIG)
+    async def scenario():
+        async def disconnect(ref, params):
+            raise ConnectionError(ref.session_id)
+
+        try:
+            with monkeypatch.context() as m:
+                m.setattr(owner.connection, 'resume', disconnect)
+                with pytest.raises(ConnectionError) as dropped:
+                    await run_task(owner.connection, owner.params)
+            sid = dropped.value.args[0]
+            assert end_idle_viewer_session(owner.authority, sid, 'ws_orphan_reap')
+            with pytest.raises(AuthorityRefusal, match='stale_kanban_claim'):
+                await run_task(owner.connection, owner.params)
+            assert owner.authority.persistence.admissions.list(session_id=sid, pending_only=False) == []
+        finally:
+            await owner.close()
+
+    asyncio.run(scenario())

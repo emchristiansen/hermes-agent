@@ -5,7 +5,9 @@ is only a viewer, so the owner stamps it when the last subscription goes or the 
 a writer, source='acp' rows stay open forever and the ended-session guard keeps prune/archive away.
 A later ``session/load`` + prompt reopens the row (``session_local_recovery.reopen_local_session``).
 """
+import json
 import logging
+from pathlib import Path
 
 from gateway.session_persistence import authority_persistence
 from persistence.core.errors import AuthorityRefusal
@@ -48,11 +50,21 @@ def end_idle_viewer_session(authority, session_id, reason):
     if receipt.policy.get('source') == 'acp':
         return end_idle_acp_session(authority, session_id)
     try:
-        return bool(store.bindings.end_idle(epoch=authority.epoch, session_id=session_id,
-                                            target_id=receipt.entry['session_id'], reason=reason))
+        ended = store.bindings.end_idle(epoch=authority.epoch, session_id=session_id,
+                                        target_id=receipt.entry['session_id'], reason=reason)
     except (AuthorityRefusal, KeyError, TypeError):
         logging.getLogger(__name__).warning('local session %s not ended', session_id, exc_info=True)
         return False
+    if ended and receipt.policy.get('source') == 'kanban':
+        from hermes_cli.kanban_owner_recovery import OrphanReap, end_reaped_run
+        from hermes_cli.kanban_db_connect import connect_closing
+        from gateway.session_viewer_close import ORPHAN_REASONS
+        if reason in ORPHAN_REASONS:
+            context = json.loads(receipt.policy['kanban_json'])
+            with connect_closing(Path(context['db'])) as conn:
+                end_reaped_run(conn, context['task_id'], context['run_id'], context['claim_lock'],
+                               session_id, OrphanReap(reason))
+    return bool(ended)
 
 
 async def reopen_if_reattached(authority, session_id, ended):
