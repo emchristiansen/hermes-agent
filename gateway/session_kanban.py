@@ -208,7 +208,9 @@ def bind_worker_context(frame):
     """Only the adopted private exec calls this, before tool discovery imports."""
     import os
     from agent.delegation_context import COCKPIT_OWNER_ENV
-    os.environ.pop(COCKPIT_OWNER_ENV, None)
+    from gateway import session_kanban_placement as placement
+    for name in (COCKPIT_OWNER_ENV, placement.ROOT_ENV, placement.ERROR_ENV):
+        os.environ.pop(name, None)
     context = json.loads(frame['policy'].get('kanban_json') or 'null')
     if context is None:
         return
@@ -254,6 +256,7 @@ def bind_worker_context(frame):
     _watch_submitter(Path(context['db']), context['run_id'])
     if receipt_dir := context.get("cockpit_owner_receipt_dir"):
         env[COCKPIT_OWNER_ENV] = receipt_dir
+        env.update(placement.worker_env())
     os.environ.update(env)
     os.chdir(context['workspace'])
 
@@ -674,7 +677,12 @@ def _run_task_turns(agent, frame, history, context):
     skills, loaded, missing = build_preloaded_skills_prompt(context['skills'], task_id=agent.session_id)
     if missing and not loaded:
         raise ValueError('kanban_skills_unavailable')
-    prompt = '\n\n'.join(p for p in (skills, context['context'], frame['text']) if p)
+    placement = ''
+    if context.get('cockpit_owner_receipt_dir'):
+        import os
+        from gateway.session_kanban_placement import worker_context
+        placement = worker_context(os.environ)
+    prompt = '\n\n'.join(p for p in (skills, context['context'], placement, frame['text']) if p)
     result = agent.run_conversation(prompt, conversation_history=history, turn_author=KANBAN_TURN_AUTHOR)
 
     def recover(nudge):

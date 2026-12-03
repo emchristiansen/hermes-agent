@@ -9,7 +9,7 @@ import sys
 import tempfile
 import unittest
 from types import SimpleNamespace
-from unittest.mock import ANY, AsyncMock, patch
+from unittest.mock import ANY, AsyncMock, Mock, patch
 
 import psutil
 
@@ -147,13 +147,94 @@ class CockpitReceipts(unittest.IsolatedAsyncioTestCase):
                            cockpit_owner_receipt_dir=receipt)
             def bind():
                 session_kanban.bind_worker_context({'policy': {'source': 'kanban', 'kanban_json': json.dumps(context)}})
-            with patch.object(session_kanban, '_watch_submitter'):
+            from gateway import session_kanban_placement as placement
+            with (patch.object(session_kanban, '_watch_submitter'),
+                  patch.object(placement, 'worker_env', return_value={placement.ROOT_ENV: placement.NATIVE})):
                 bind()
                 self.assertEqual(_make_run_env({})[COCKPIT_OWNER_ENV], receipt)
+                self.assertEqual(_make_run_env({})[placement.ROOT_ENV], placement.NATIVE)
+                self.assertEqual(os.getcwd(), str(self.home))
+            pre_custody_help = 'Commands:\n  create  Create a cockpit\n  add  Add a member\n\nOptions:\n'
+            with (patch.object(session_kanban, '_watch_submitter'),
+                  patch.object(placement, '_read', return_value=pre_custody_help)):
+                bind()
+                shell_env = _make_run_env({})
+                self.assertNotIn(placement.ROOT_ENV, shell_env)
+                self.assertIn('close-owned', shell_env[placement.ERROR_ENV])
+                self.assertEqual(shell_env[COCKPIT_OWNER_ENV], receipt)
+                self.assertEqual(shell_env['HERMES_KANBAN_WORKSPACE'], str(self.home))
+                self.assertEqual(os.getcwd(), str(self.home))
                 context['claim_lock'] = 'expired'
                 with self.assertRaises(AuthorityRefusal):
                     bind()
                 self.assertNotIn(COCKPIT_OWNER_ENV, os.environ)
+                self.assertNotIn(placement.ROOT_ENV, os.environ)
+
+    def test_placement_uses_only_the_advertised_cockpit_cli_contract(self):
+        from gateway import session_kanban_placement as placement
+        help_text = 'Commands:\n  create  Create a cockpit\n  add  Add a member\n'
+        cli = self.home / 'cockpit'
+        cli.write_text(f'#!{sys.executable}\n' + """
+import sys
+from pathlib import Path
+root = Path(__file__).parent
+key = sys.argv[1]
+with (root / 'calls').open('a') as calls:
+    print(sys.argv[1:], file=calls)
+if (root / 'fail').read_text() == key:
+    print('probe failure', file=sys.stderr)
+    sys.exit(2)
+print((root / key).read_text())
+""")
+        cli.chmod(0o700)
+        ordinary = {'root': placement.ORDINARY, 'backend': 'ordinary'}
+        native = {'root': placement.NATIVE, 'backend': 'native-zfs'}
+        options = '\nOptions:\n  -h, --help  Print help\n'
+        custody_help = help_text + '  close-owned  Close the assigned members\n'
+        placement_help = '  placement  Print the available root\n'
+        modern = custody_help + placement_help + options
+        for help_output, answer, fail, root, calls in (
+                (custody_help + options, '', '', placement.ORDINARY, ['--help']),
+                (help_text + options, '', '', None, ['--help']),
+                (help_text + placement_help + options, json.dumps(native), '', None, ['--help']),
+                (help_text, '', '', None, ['--help']),
+                (modern, json.dumps(ordinary), '', placement.ORDINARY, ['--help', 'placement']),
+                (modern, json.dumps(native), '', placement.NATIVE, ['--help', 'placement']),
+                (modern, json.dumps(dict(native, root=placement.ORDINARY)), '', None, ['--help', 'placement']),
+                (modern, '{', '', None, ['--help', 'placement']),
+                (modern, json.dumps(native), 'placement', None, ['--help', 'placement']),
+                (modern, '', '--help', None, ['--help']),
+                ('unreadable help', '', '', None, ['--help'])):
+            with self.subTest(help=help_output, answer=answer, fail=fail):
+                (self.home / '--help').write_text(help_output)
+                (self.home / 'placement').write_text(answer)
+                (self.home / 'fail').write_text(fail)
+                (self.home / 'calls').write_text('')
+                with patch.dict(os.environ, PATH=str(self.home) + os.pathsep + os.environ['PATH']):
+                    env = placement.worker_env()
+                if root is None:
+                    self.assertEqual(set(env), {placement.ERROR_ENV})
+                    self.assertTrue(env[placement.ERROR_ENV])
+                else:
+                    self.assertEqual(env, {placement.ROOT_ENV: root})
+                self.assertEqual((self.home / 'calls').read_text().splitlines(), [repr([c]) for c in calls])
+
+    def test_worker_context_preserves_supplied_paths_when_a_new_root_is_available_or_fails(self):
+        from gateway import session_kanban_placement as placement
+        context = {'context': 'Workspace: dir @ /home/eric/cockpits/existing/muninn',
+                   'skills': [], 'task_id': 'fixture', 'goal_mode': False, 'cockpit_owner_receipt_dir': '/fixture'}
+        brief = 'Use /home/eric/cockpits/existing//muninn exactly.'
+        agent = Mock(session_id='fixture')
+        agent.run_conversation.return_value = {'final_response': 'ok'}
+        for env, expected in (({placement.ROOT_ENV: placement.NATIVE}, placement.NATIVE),
+                              ({placement.ERROR_ENV: 'probe failure'}, 'unavailable (probe failure)')):
+            with self.subTest(env=env), patch.dict(os.environ, env, clear=True), (
+                    patch('agent.skill_commands.build_preloaded_skills_prompt', return_value=('', [], []))):
+                session_kanban._run_task_turns(agent, {'text': brief}, [], context)
+                self.assertEqual(agent.run_conversation.call_args.args[0],
+                                 context['context'] + '\n\nRoot for a newly chosen muninnai/muninn cockpit: ' + expected
+                                 + '\nRoot for newly chosen cockpits in other repositories: /home/eric/cockpits'
+                                 + '\n\n' + brief)
 
     def test_direct_shell_inherits_receipt_but_delegated_shell_does_not(self):
         from agent.delegation_context import delegated_child_context
