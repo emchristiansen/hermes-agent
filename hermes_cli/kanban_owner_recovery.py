@@ -46,14 +46,19 @@ def end_reaped_run(conn, task_id, run_id, claim_lock, session_id, reason: Orphan
         receipt = _owner_receipt(conn, task_id)
         if not receipt or receipt.get('session_id') != session_id:
             return False
-        if expired:
-            from hermes_cli.kanban_db_dispatch import _worker_identity
-            from hermes_cli.process_identity import Identity
-            if (current['current_run_id'] != run_id or current['claim_expires'] is None
-                    or current['claim_expires'] >= int(time.time())
-                    or any(_worker_identity(pid, birth) is not Identity.GONE
-                           for pid, birth in _run_worker_pids(conn, current, task_id))):
-                return False
+        if expired and (current['claim_expires'] is None or current['claim_expires'] >= int(time.time())):
+            return False
+        from hermes_cli.kanban_db_dispatch import _worker_identity
+        from hermes_cli.process_identity import Identity
+        if not _host_local_lock(claim_lock):
+            return False
+        try:
+            workers = _run_worker_pids(conn, current, task_id)
+        except (TypeError, ValueError, OverflowError):
+            return False
+        if not workers or any(pid <= 0 or _worker_identity(pid, birth) is not Identity.GONE
+                              for pid, birth in workers):
+            return False
         if owner_restart_recorded(conn, task_id):
             return False
         if _owner_admission_state(receipt) != ('missing',):

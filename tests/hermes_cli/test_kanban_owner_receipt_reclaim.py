@@ -687,3 +687,35 @@ def test_expired_unsubmitted_claim_counts_worker_identity_only(board, worker_ali
                        admission=None, **worker)
     assert kb.release_stale_claims(board.conn) == (0 if worker_alive else 1)
     assert board.state("t_no_turn")["status"] == ("running" if worker_alive else "ready")
+
+
+@pytest.mark.parametrize("identity", ["live", "unverifiable", "unrecorded", "reused"])
+def test_immediate_orphan_close_requires_proven_worker_death(board, identity):
+    from types import SimpleNamespace
+    from gateway.session_acp_lifecycle import end_idle_viewer_session
+    from tests.persistence_sqlite.authority.test_binding_local import make_binding
+
+    pid = os.getpid()
+    birth = kbd._process_fingerprint(pid)
+    if identity == "unverifiable":
+        birth = None
+    elif identity == "reused":
+        epoch, start = birth.rsplit("|", 1)
+        birth = f"{epoch}|{int(start) - 1}"
+    sid = "orphan-worker-identity"
+    tid = "t_identity"
+    run = board.dead_attempt(tid, worker_pid=pid, worker_fingerprint=birth,
+                             record_worker_pid=identity != "unrecorded", admission=None,
+                             session_id=sid, reserve_session=True, expires_age_seconds=-3600)
+    lock = board.state(tid)["claim_lock"]
+    context = {"db": str(board.path), "task_id": tid, "run_id": run, "claim_lock": lock}
+    epoch = board.store.runtime.begin_epoch(instance_id="owner")
+    binding = make_binding(sid, source="kanban", policy={"kanban_json": json.dumps(context)})
+    board.store.bindings.reserve(epoch=epoch, binding=binding, owner=None)
+    authority = SimpleNamespace(sessions={}, epoch=epoch, persistence=board.store)
+    gone = identity == "reused"
+    assert end_idle_viewer_session(authority, sid, "ws_orphan_reap") is gone
+    assert (board.store.sessions.get(sid).ended_at is not None) is gone
+    task = board.state(tid)
+    assert (task["current_run_id"], task["claim_lock"]) == ((None, None) if gone else (run, lock))
+    assert [event["kind"] for event in board.events(tid)].count("worker_lost") == int(gone)
