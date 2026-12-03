@@ -752,7 +752,7 @@ class SessionAuthority:
         return results
 
     async def submit(self, actor: SessionActor, request: Submission, *, queue_while_restarting=False,
-                     _kanban_card=None, replaces=None, supersedes=None, api_target=None, hosted=None):
+                     _kanban_card=None, _claim_guard=contextlib.nullcontext, replaces=None, supersedes=None, api_target=None, hosted=None):
         """``queue_while_restarting``: the caller is an interactive client attached to a restart's
         after-turn wait, which commits the input queued for the next owner. Machine callers (a2a,
         kanban, hosted rooms) keep the plain ``runtime_draining`` refusal and retry against the next
@@ -771,10 +771,10 @@ class SessionAuthority:
             from gateway.session_ingress_media import capture_lease
             with capture_lease():  # captured bytes are held from capture until commit or refusal
                 return await self._submit(actor, request, queue_only=queue_while_restarting is True,
-                                          _kanban_card=_kanban_card, replaces=replaces, supersedes=supersedes,
+                                          _kanban_card=_kanban_card, _claim_guard=_claim_guard, replaces=replaces, supersedes=supersedes,
                                           api_target=api_target, hosted=hosted)
 
-    async def _submit(self, actor, request, *, queue_only=False, _kanban_card=None, replaces=None, supersedes=None,
+    async def _submit(self, actor, request, *, queue_only=False, _kanban_card=None, _claim_guard=contextlib.nullcontext, replaces=None, supersedes=None,
                       api_target=None, hosted=None):
         self._require_admission_open(queue_only=queue_only)
         if (request.intent != 'queue' or not {'text'} <= set(request.payload) <= {
@@ -812,11 +812,12 @@ class SessionAuthority:
                 'principal_id': actor.subject}
         def admit():
             try:
-                row, _created = store.admissions.admit(
-                    epoch=self.epoch, principal_id=actor.subject, session_id=request.ref.session_id,
-                    request_id=request.request_id, payload=payload, intent=request.intent,
-                    gate=self.gate_refusal(queue_only=queue_only), replaces=replaces, supersedes=supersedes,
-                    api_target=api_target, hosted=hosted)
+                with _claim_guard():
+                    row, _created = store.admissions.admit(
+                        epoch=self.epoch, principal_id=actor.subject, session_id=request.ref.session_id,
+                        request_id=request.request_id, payload=payload, intent=request.intent,
+                        gate=self.gate_refusal(queue_only=queue_only), replaces=replaces, supersedes=supersedes,
+                        api_target=api_target, hosted=hosted)
                 return admission_row(row)
             except Exception:
                 self._release_refused_capture(request, payload)

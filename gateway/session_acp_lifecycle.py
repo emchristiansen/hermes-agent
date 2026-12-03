@@ -49,22 +49,22 @@ def end_idle_viewer_session(authority, session_id, reason):
         return False  # not a local session: nothing this verb may end
     if receipt.policy.get('source') == 'acp':
         return end_idle_acp_session(authority, session_id)
+    def stamp_idle():
+        return bool(store.bindings.end_idle(epoch=authority.epoch, session_id=session_id,
+                                            target_id=receipt.entry['session_id'], reason=reason))
+
     try:
-        ended = store.bindings.end_idle(epoch=authority.epoch, session_id=session_id,
-                                        target_id=receipt.entry['session_id'], reason=reason)
+        from hermes_cli.kanban_owner_recovery import OrphanReap, end_reaped_run
+        if receipt.policy.get('source') == 'kanban' and reason in tuple(OrphanReap):
+            from hermes_cli.kanban_db_connect import connect_closing
+            context = json.loads(receipt.policy['kanban_json'])
+            with connect_closing(Path(context['db'])) as conn:
+                return end_reaped_run(conn, context['task_id'], context['run_id'], context['claim_lock'],
+                                      session_id, OrphanReap(reason), stamp_idle=stamp_idle)
+        return stamp_idle()
     except (AuthorityRefusal, KeyError, TypeError):
         logging.getLogger(__name__).warning('local session %s not ended', session_id, exc_info=True)
         return False
-    if ended and receipt.policy.get('source') == 'kanban':
-        from hermes_cli.kanban_owner_recovery import OrphanReap, end_reaped_run
-        from hermes_cli.kanban_db_connect import connect_closing
-        from gateway.session_viewer_close import ORPHAN_REASONS
-        if reason in ORPHAN_REASONS:
-            context = json.loads(receipt.policy['kanban_json'])
-            with connect_closing(Path(context['db'])) as conn:
-                end_reaped_run(conn, context['task_id'], context['run_id'], context['claim_lock'],
-                               session_id, OrphanReap(reason))
-    return bool(ended)
 
 
 async def reopen_if_reattached(authority, session_id, ended):

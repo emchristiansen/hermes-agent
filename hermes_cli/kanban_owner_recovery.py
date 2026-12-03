@@ -32,24 +32,33 @@ class OrphanReap(str, Enum):
     STARTUP = 'startup_orphan_reap'
 
 
-def end_reaped_run(conn, task_id, run_id, claim_lock, session_id, reason: OrphanReap, *, expired=False):
+def end_reaped_run(conn, task_id, run_id, claim_lock, session_id, reason: OrphanReap, *, expired=False, stamp_idle=None):
     """Publish the loss and restore the claimed phase in one board transaction."""
     from hermes_cli import kanban_db as kb
-    from hermes_cli.kanban_db_retry_policy import reclaim_transaction
+    from hermes_cli.kanban_db_retry_policy import _owner_admission_state, reclaim_transaction
     with reclaim_transaction(conn, task_id, kb.write_txn, kb._append_event) as transition:
+        current = conn.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
+        if not current or current['current_run_id'] != run_id or current['status'] != 'running':
+            # The former session may close without touching a successor.
+            return bool(stamp_idle and stamp_idle())
+        if current['claim_lock'] != claim_lock:
+            return False
         receipt = _owner_receipt(conn, task_id)
         if not receipt or receipt.get('session_id') != session_id:
             return False
         if expired:
             from hermes_cli.kanban_db_dispatch import _worker_identity
             from hermes_cli.process_identity import Identity
-            current = conn.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
             if (current['current_run_id'] != run_id or current['claim_expires'] is None
                     or current['claim_expires'] >= int(time.time())
                     or any(_worker_identity(pid, birth) is not Identity.GONE
                            for pid, birth in _run_worker_pids(conn, current, task_id))):
                 return False
         if owner_restart_recorded(conn, task_id):
+            return False
+        if _owner_admission_state(receipt) != ('missing',):
+            return False
+        if stamp_idle and not stamp_idle():
             return False
         phase = kb._retry_status_for_run(conn, task_id, run_id)
         changed = conn.execute(

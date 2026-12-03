@@ -210,12 +210,24 @@ def test_a_resend_after_an_owner_side_cut_admits_the_attempt_once(kanban_owner, 
     asyncio.run(scenario())
 
 
+def _record_gone_worker(owner):
+    import psutil
+    from hermes_cli import kanban_db as kb
+    from hermes_cli.kanban_db_connect import connect
+    pid = 3_500_000
+    while psutil.pid_exists(pid):
+        pid += 1
+    with closing(connect(board='owned')) as conn, kb.write_txn(conn):
+        conn.execute('UPDATE tasks SET worker_pid=? WHERE id=?', (pid, owner.params['task_id']))
+
+
 def test_reaped_pre_submit_receipt_cannot_restart_its_old_attempt(kanban_owner, monkeypatch):
     from gateway.session_acp_lifecycle import end_idle_viewer_session
     from gateway.session_kanban import run_task
     from persistence.core.errors import AuthorityRefusal
 
     owner = kanban_owner(_CONFIG)
+    _record_gone_worker(owner)
     async def scenario():
         async def disconnect(ref, params):
             raise ConnectionError(ref.session_id)
@@ -231,6 +243,63 @@ def test_reaped_pre_submit_receipt_cannot_restart_its_old_attempt(kanban_owner, 
                 await run_task(owner.connection, owner.params)
             assert owner.authority.persistence.admissions.list(session_id=sid, pending_only=False) == []
         finally:
+            await owner.close()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize('reclaim', ['orphan', 'expired', 'after_stamp_crash'])
+def test_inflight_first_submit_cannot_outlive_reclaim(kanban_owner, monkeypatch, reclaim):
+    from gateway.session_acp_lifecycle import end_idle_viewer_session
+    from gateway.session_kanban import run_task
+    from hermes_cli import kanban_db as kb
+    from hermes_cli.kanban_db_connect import connect
+    from persistence.core.errors import AuthorityRefusal
+
+    owner = kanban_owner(_CONFIG)
+    _record_gone_worker(owner)
+    tid = owner.params['task_id']
+    store = owner.authority.persistence
+
+    async def scenario():
+        checked = asyncio.get_running_loop().create_future()
+        proceed = asyncio.Event()
+        resume = owner.connection.resume
+
+        async def pause(ref, params):
+            checked.set_result(ref.session_id)
+            await proceed.wait()
+            return await resume(ref, params)
+
+        monkeypatch.setattr(owner.connection, 'resume', pause)
+        attempt = asyncio.create_task(run_task(owner.connection, owner.params))
+        try:
+            sid = await checked
+            if reclaim == 'expired':
+                with closing(connect(board='owned')) as conn:
+                    with kb.write_txn(conn):
+                        conn.execute('UPDATE tasks SET claim_expires=0 WHERE id=?', (tid,))
+                    assert kb.release_stale_claims(conn) == 1
+            elif reclaim == 'after_stamp_crash':
+                assert store.bindings.end_idle(epoch=owner.authority.epoch, session_id=sid,
+                                               target_id=sid, reason='ws_orphan_reap')
+            else:
+                assert end_idle_viewer_session(owner.authority, sid, 'ws_orphan_reap')
+            proceed.set()
+            with pytest.raises(AuthorityRefusal, match='stale_kanban_claim'):
+                await attempt
+            assert store.admissions.list(session_id=sid, pending_only=False) == []
+            with closing(connect(board='owned')) as conn:
+                if reclaim == 'after_stamp_crash':
+                    with kb.write_txn(conn):
+                        conn.execute('UPDATE tasks SET claim_expires=0 WHERE id=?', (tid,))
+                    assert kb.release_stale_claims(conn) == 1
+                row = conn.execute('SELECT outcome FROM task_runs WHERE id=?', (owner.params['run_id'],)).fetchone()
+                assert row[0] == ('reclaimed' if reclaim == 'expired' else 'lost')
+                assert kb.get_task(conn, tid).current_run_id is None
+        finally:
+            proceed.set()
+            await asyncio.gather(attempt, return_exceptions=True)
             await owner.close()
 
     asyncio.run(scenario())
