@@ -492,6 +492,19 @@ asyncio.run(run())
 import json, os, sys
 from tools.process_registry import ProcessRegistry
 registry = ProcessRegistry()
+if sys.argv[2] in ('before-spawn', 'after-spawn'):
+    import signal
+    spawn = registry._spawn_job
+    def interrupt(session, argv, *args, **kw):
+        if sys.argv[2] == 'after-spawn':
+            # Hold the exec chain inside its scope, immediately before its own confirmation.
+            at = argv.index('confirm') - 4
+            gate = ['sh', '-c', ': > "$1"; read ack < "$2"; shift 2; exec "$@"', 'admission',
+                    sys.argv[3], sys.argv[4]]
+            spawn(session, argv[:at] + ['/bin/sh', *gate[1:]] + argv[at:], *args, **kw)
+        print('boundary', flush=True)
+        signal.pause()
+    registry._spawn_job = interrupt
 guard = registry.spawn_local(sys.argv[1], persist_on_release=True, owner_task_id='guard')
 ordinary = registry.spawn_local(sys.argv[1], owner_task_id='ordinary')
 from agent.delegation_context import delegated_child_context
@@ -507,18 +520,41 @@ os._exit(0)
         env = dict(os.environ, HERMES_HOME=str(self.home), HOME=str(self.home),
                    HERMES_SESSION_SOURCE='kanban', HERMES_KANBAN_TASK='landing',
                    HERMES_KANBAN_RUN_ID='7', HERMES_KANBAN_DB=str(board))
-        command = f"""read reply < {shlex.quote(str(fifo))}; echo finished; exec /bin/sh -c 'exit 17'"""
+        ready = self.home / "ready"
+        command = f""": > {shlex.quote(str(ready))}; read reply < {shlex.quote(str(fifo))}; echo finished; exec /bin/sh -c 'exit 17'"""
         with patch.dict(os.environ, env):
-            proc = subprocess.run([sys.executable, '-c', code, command], env=env, check=True,
-                                  stdout=subprocess.PIPE, text=True, timeout=40)
-            guard, stopped, killed = json.loads(proc.stdout)
-            self.assertEqual(killed, len(stopped))
-            for pid in stopped:
-                self.assertFalse(ProcessRegistry._is_host_pid_alive(pid))
             checkpoint = _checkpoint_path()
-            [entry] = json.loads(checkpoint.read_text())
+            args = [sys.executable, '-c', code, command, timing, str(ready), str(fifo)]
+            if timing in ('before-spawn', 'after-spawn'):
+                with subprocess.Popen(args, env=env, stdout=subprocess.PIPE, text=True) as owner:
+                    try:
+                        self.assertEqual(owner.stdout.readline().strip(), "boundary")
+                        if timing == 'after-spawn':
+                            deadline = time.monotonic() + 15
+                            while not ready.exists():
+                                self.assertLess(time.monotonic(), deadline)
+                                time.sleep(0.02)
+                    finally:
+                        owner.kill()
+                    owner.wait(timeout=15)
+                [entry] = json.loads(checkpoint.read_text())
+                guard = entry['session_id']
+                self.assertEqual(entry['guard_launch'], 'identified' if timing == 'after-spawn' else 'prepared')
+            else:
+                proc = subprocess.run(args, env=env, check=True, stdout=subprocess.PIPE, text=True, timeout=40)
+                guard, stopped, killed = json.loads(proc.stdout)
+                self.assertEqual(killed, len(stopped))
+                for pid in stopped:
+                    self.assertFalse(ProcessRegistry._is_host_pid_alive(pid))
+                deadline = time.monotonic() + 15
+                while True:
+                    [entry] = json.loads(checkpoint.read_text())
+                    if entry.get('guard_launch') == 'confirmed':
+                        break
+                    self.assertLess(time.monotonic(), deadline)
+                    time.sleep(0.02)
             self.assertEqual((entry['session_id'], entry['guard_owner']['run']), (guard, 7))
-            self.assertTrue(ProcessRegistry._is_host_pid_alive(entry['pid']))
+            self.assertEqual(ProcessRegistry._is_host_pid_alive(entry['pid']), timing != 'before-spawn')
             if timing in ('downtime', 'killed'):
                 if timing == 'killed':
                     import signal
@@ -538,17 +574,20 @@ os._exit(0)
                 checkpoint.write_text(json.dumps([entry]))
             registry = ProcessRegistry()
             adopted = registry.recover_from_checkpoint()
-            self.assertEqual(adopted, int(timing == 'live'))
-            self.assertEqual(registry.pending_watchers[0]['session_id'], guard)
-            if timing == 'live':
+            self.assertEqual(adopted, int(timing in ('live', 'after-spawn')))
+            if timing not in ('before-spawn', 'after-spawn'):
+                self.assertEqual(registry.pending_watchers[0]['session_id'], guard)
+            if timing == 'after-spawn':
+                os.write(gate, b'admit\n')
+            if timing in ('live', 'after-spawn'):
                 os.write(gate, b'done\n')
             session = registry.get(guard)
             self.assertTrue(session._completion_event.wait(15))
             if timing in ('reused', 'wrong-scope'):
                 self.assertIsNone(session.pid)
                 os.kill(entry['pid'], 0)
-            self.assertEqual(session.exit_code, -1 if timing in ('reused', 'killed', 'wrong-scope') else 17)
-            self.assertEqual(session.completion_reason, 'lost' if timing in ('reused', 'killed', 'wrong-scope') else 'exited')
+            self.assertEqual(session.exit_code, -1 if timing in ('reused', 'killed', 'wrong-scope', 'before-spawn') else 17)
+            self.assertEqual(session.completion_reason, 'lost' if timing in ('reused', 'killed', 'wrong-scope', 'before-spawn') else 'exited')
             ProcessRegistry().recover_from_checkpoint()
             with sqlite3.connect(board) as conn:
                 events = conn.execute("SELECT task_id,run_id,payload FROM task_events WHERE kind='terminal_finished'").fetchall()
@@ -570,3 +609,9 @@ os._exit(0)
 
     def test_matching_pid_outside_the_registered_scope_is_not_adopted(self):
         self.guard_restart('wrong-scope')
+
+    def test_owner_killed_after_spawn_before_registry_tracking(self):
+        self.guard_restart('after-spawn')
+
+    def test_owner_killed_after_intent_before_spawn_records_loss(self):
+        self.guard_restart('before-spawn')

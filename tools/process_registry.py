@@ -1122,15 +1122,23 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
         argv = [_find_shell(), "-lic", f"set +m; {safe_command}"]
         # This applies to both pipe mode and the PTY path above. See #70716.
         in_supervised_gateway = _IS_LINUX and (_is_supervised_gateway_process() or worker_spawn_outlives_unit())
+        def guard_argv(action, command):
+            if session.guard_owner:
+                import sys
+                from tools.environments import kanban_guard
+                return [sys.executable, kanban_guard.__file__, str(_checkpoint_path()), session.id, action, *command]
+            return command
+
         if (in_supervised_gateway or session.guard_owner) and _systemd_run_user_scope_available():
             session.systemd_unit = session.scope_unit = f"hermes-worker-{unit_suffix}.scope"
-            return _build_systemd_scope_argv(job_argv(argv, session.scope_unit), unit_suffix=unit_suffix)
+            inner = guard_argv("confirm", job_argv(argv, session.scope_unit))
+            return guard_argv("identify", _build_systemd_scope_argv(inner, unit_suffix=unit_suffix))
         if session.guard_owner and in_supervised_gateway:
             raise RestartSafeScopeUnavailable("Kanban guard requires an independent user scope")
         if in_supervised_gateway:  # no private cgroup: a worker OOM can still take the whole gateway down
             logger.debug("%s background executor not isolated in a systemd scope "
                          "(systemd-run --user unavailable); worker shares the gateway cgroup.", label)
-        return job_argv(argv)
+        return guard_argv("identify", guard_argv("confirm", job_argv(argv)))
 
     @staticmethod
     def _spawn_env(env_vars: dict) -> dict:
@@ -1234,6 +1242,9 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
         # the scope attaches to the invoked process, not the spawning session.
         output = open_output_log(log) if log else subprocess.PIPE
         try:
+            if session.guard_owner:
+                session.output_log = str(log)
+                self._prepare_guard(session)
             proc = self._spawn_job(
                 session, spawn_argv, persist_on_release, text=True, cwd=session.cwd, env=spawn_env,
                 encoding="utf-8", errors="replace", stdout=output, stderr=subprocess.STDOUT,

@@ -18,7 +18,14 @@ class ProcessCheckpointMixin:
 
     # ----- Checkpoint (crash recovery) -----
 
-    def _write_checkpoint(self, extra_entries: Optional[list[dict[str, Any]]] = None, settled=()):
+    def _prepare_guard(self, session):
+        from tools.process_registry import _CHECKPOINT_FIELDS
+        entry = {f: getattr(session, f) for f in _CHECKPOINT_FIELDS}
+        entry.update(session_id=session.id, guard_launch="prepared",
+                     command=redact_sensitive_text(session.command, code_file=True))
+        self._write_checkpoint(extra_entries=[entry], required=True)
+
+    def _write_checkpoint(self, extra_entries: Optional[list[dict[str, Any]]] = None, settled=(), *, required=False):
         """Write running process metadata to the checkpoint file atomically. ``settled``: on-disk
         entries this writer resolved without tracking them (a custody scope a recovery reaped).
 
@@ -43,14 +50,23 @@ class ProcessCheckpointMixin:
             with _FileLock(path.with_name(path.name + ".lock")):
                 try:
                     on_disk = [e for e in json.loads(path.read_text(encoding="utf-8-sig")) if isinstance(e, dict)]
-                except (OSError, ValueError):
+                except FileNotFoundError:
                     on_disk = []
                 entries, known = self._checkpoint_snapshot(extra_entries, settled, owner_pid)
                 custody = {e.get("session_id"): e for e in on_disk if e.get("scope_custody") and e.get("systemd_unit")}
                 entries = [entry if entry.get("scope_custody") else custody.get(entry.get("session_id"), entry)
                            for entry in entries]
-                atomic_json_write(path, entries + self._foreign_handoffs(on_disk, known))
+                # Only the child in the assigned scope may confirm its identity.
+                launches = {e["session_id"]: e for e in on_disk if e.get("guard_launch")}
+                for entry in entries:
+                    old = launches.get(entry["session_id"])
+                    if old and not entry.get("scope_custody"):
+                        for key in ("guard_launch", "pid", "host_start_time"):
+                            entry[key] = old[key]
+                atomic_json_write(path, entries + self._foreign_handoffs(on_disk, known), fsync_dir=required)
         except Exception as e:
+            if required:
+                raise
             logger.debug("Failed to write checkpoint file: %s", e, exc_info=True)
 
     def _checkpoint_snapshot(self, extra_entries, settled, owner_pid=None):
@@ -124,7 +140,13 @@ class ProcessCheckpointMixin:
         released_scopes: set[str] = set()
         for entry in entries:
             pid, pid_scope = entry.get("pid"), entry.get("pid_scope", "host")
-            if not pid:
+            if entry.get("guard_launch") in ("prepared", "identified"):
+                from tools.environments.kanban_guard import launch_entry
+                entry = launch_entry(checkpoint_path, entry["session_id"], "recover")
+                if entry is None:
+                    continue
+                pid = entry.get("pid")
+            if not pid and entry.get("guard_launch") != "lost":
                 continue
             # The registry is process-global, so every profile's checkpoint carries every live
             # process; a multiplexer recovering several homes must adopt each session once.
@@ -183,7 +205,7 @@ class ProcessCheckpointMixin:
             from tools.environments.kanban_guard import same_process
             if not fenced or not log:
                 return "unresolved"
-            if probed != "running" or not same_process(entry, self._safe_host_start_time):
+            if entry.get("guard_launch") == "lost" or probed != "running" or not same_process(entry, self._safe_host_start_time):
                 self._finish_absent_guard(entry, log)
                 return "released"
         elif log and not custody:
