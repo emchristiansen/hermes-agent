@@ -61,7 +61,11 @@ def end_reaped_run(conn, task_id, run_id, claim_lock, session_id, reason: Orphan
             return False
         if owner_restart_recorded(conn, task_id):
             return False
-        if _owner_admission_state(receipt) != ('missing',):
+        admission = _owner_admission_state(receipt)
+        if admission == ('terminal',):
+            # The submitted turn already has an outcome; only close its idle session.
+            return bool(stamp_idle and stamp_idle())
+        if admission != ('missing',):
             return False
         if stamp_idle and not stamp_idle():
             return False

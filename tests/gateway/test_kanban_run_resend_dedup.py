@@ -274,7 +274,11 @@ def test_inflight_first_submit_cannot_outlive_reclaim(kanban_owner, monkeypatch,
         monkeypatch.setattr(owner.connection, 'resume', pause)
         attempt = asyncio.create_task(run_task(owner.connection, owner.params))
         try:
-            sid = await checked
+            done, _ = await asyncio.wait((checked, attempt), return_when=asyncio.FIRST_COMPLETED)
+            if attempt in done:
+                await attempt
+                pytest.fail("first submit completed before resume")
+            sid = checked.result()
             if reclaim == 'expired':
                 with closing(connect(board='owned')) as conn:
                     with kb.write_txn(conn):
@@ -300,6 +304,37 @@ def test_inflight_first_submit_cannot_outlive_reclaim(kanban_owner, monkeypatch,
         finally:
             proceed.set()
             await asyncio.gather(attempt, return_exceptions=True)
+            await owner.close()
+
+    asyncio.run(scenario())
+
+
+def test_admitted_turn_keeps_its_outcome_when_orphan_close_follows(kanban_owner, monkeypatch):
+    from gateway.session_acp_lifecycle import end_idle_viewer_session
+    from gateway.session_kanban import run_task
+    from hermes_cli import kanban_db as kb
+    from hermes_cli.kanban_db_connect import connect
+
+    owner = kanban_owner(_CONFIG)
+    _record_gone_worker(owner)
+    executed = _real_drain(owner, monkeypatch)
+
+    async def scenario():
+        try:
+            result = await run_task(owner.connection, owner.params)
+            sid, admission = result['session_id'], result['receipt']['admission_id']
+            terminal = await _settle(owner, sid, admission)
+            await _drained(owner.authority, sid)
+            await owner.connection.close()
+            assert end_idle_viewer_session(owner.authority, sid, 'ws_orphan_reap')
+            rows = owner.authority.persistence.admissions.list(session_id=sid, pending_only=False)
+            assert [(r.admission_id, r.status, r.outcome) for r in rows] == [(admission, 'terminal', terminal.outcome)]
+            assert executed == [admission]
+            with closing(connect(board='owned')) as conn:
+                assert kb.get_task(conn, owner.params['task_id']).current_run_id == owner.params['run_id']
+                assert not conn.execute("SELECT 1 FROM task_events WHERE run_id=? AND kind='worker_lost'",
+                                        (owner.params['run_id'],)).fetchone()
+        finally:
             await owner.close()
 
     asyncio.run(scenario())
