@@ -1140,6 +1140,18 @@ async def _finalize_managed_refusal(authority, session_id, accepted):
 
 
 async def execute_managed(authority, ref, row, policy):
+    if not getattr(policy, "kanban_json", None):
+        return await _execute_managed(authority, ref, row, policy, None)
+    from gateway import session_kanban_cockpits as cockpits
+    assignment = await asyncio.to_thread(cockpits.prepare, authority.profile_id, policy)
+    try:
+        return await _execute_managed(authority, ref, row, policy, assignment)
+    finally:
+        if assignment is not None:
+            await cockpits.on_exit(assignment, starting_only=True)
+
+
+async def _execute_managed(authority, ref, row, policy, assignment):
     from gateway.run_turn_progress import publish_worker_tool_event
     # This route never passes the inbound prepare step, so the worker would read ``@`` tokens as typed.
     from gateway.session_context_refs import managed_turn_text, refused_turn_result
@@ -1185,6 +1197,9 @@ async def execute_managed(authority, ref, row, policy):
         worker.scope = scope
         # The child reads nothing else until the exact reservation has committed.
         frame = await asyncio.to_thread(_bootstrap, authority, ref, row, policy, scope, text)
+        if assignment is not None:
+            from gateway.session_kanban_cockpits import before_bootstrap
+            await before_bootstrap(assignment, frame)
         worker.secrets.extend(v for v in (frame['api_key'], scope['secret']) if isinstance(v, str) and v)
         await asyncio.to_thread(worker.send, frame)
         worker.writer.start()
