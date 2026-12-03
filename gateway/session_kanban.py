@@ -207,6 +207,8 @@ def review_first_turn_note(record, context):
 def bind_worker_context(frame):
     """Only the adopted private exec calls this, before tool discovery imports."""
     import os
+    from agent.delegation_context import COCKPIT_OWNER_ENV
+    os.environ.pop(COCKPIT_OWNER_ENV, None)
     context = json.loads(frame['policy'].get('kanban_json') or 'null')
     if context is None:
         return
@@ -250,6 +252,8 @@ def bind_worker_context(frame):
     if isinstance(expires, int) and claimed[1]:
         env['HERMES_KANBAN_CLAIM_TTL_SECONDS'] = str(max(1, expires - int(claimed[1])))
     _watch_submitter(Path(context['db']), context['run_id'])
+    if receipt_dir := context.get("cockpit_owner_receipt_dir"):
+        env[COCKPIT_OWNER_ENV] = receipt_dir
     os.environ.update(env)
     os.chdir(context['workspace'])
 

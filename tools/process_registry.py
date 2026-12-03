@@ -1116,16 +1116,17 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
         the supervised gateway (own cgroup: an OOM kills only the worker, not the
         gateway and its messaging control plane) or a registered worker sharing a service
         unit's cgroup (``worker_spawn_outlives_unit``: the unit's stop must not kill it)."""
+        from tools.environments.cockpit_job import job_argv
         argv = [_find_shell(), "-lic", f"set +m; {safe_command}"]
         # This applies to both pipe mode and the PTY path above. See #70716.
         in_supervised_gateway = _IS_LINUX and (_is_supervised_gateway_process() or worker_spawn_outlives_unit())
         if in_supervised_gateway and _systemd_run_user_scope_available():
             session.systemd_unit = session.scope_unit = f"hermes-worker-{unit_suffix}.scope"
-            return _build_systemd_scope_argv(argv, unit_suffix=unit_suffix)
+            return _build_systemd_scope_argv(job_argv(argv, session.scope_unit), unit_suffix=unit_suffix)
         if in_supervised_gateway:  # no private cgroup: a worker OOM can still take the whole gateway down
             logger.debug("%s background executor not isolated in a systemd scope "
                          "(systemd-run --user unavailable); worker shares the gateway cgroup.", label)
-        return argv
+        return job_argv(argv)
 
     @staticmethod
     def _spawn_env(env_vars: dict) -> dict:
