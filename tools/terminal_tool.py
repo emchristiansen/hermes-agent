@@ -1645,6 +1645,8 @@ def terminal_tool(
     cleanup — session end, context compression, error recovery, max-iteration stop — all of
     which kill the task's background processes; the owning conversation can still stop it via
     process_manage kill, and the user from the process UI (#41225).
+    A direct Linux Kanban run also uses this flag to register a local landing guard or waiter
+    for gateway-restart recovery and result delivery to this specific run.
     ``_completion_output_chars`` (internal) sizes the completion notification's output for a
     spawner whose output is the payload (a bot DM's reply); 0 keeps the usual tail.
     ``_host_local`` forces the local backend for Hermes-owned control-plane

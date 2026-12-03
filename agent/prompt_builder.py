@@ -283,6 +283,7 @@ Avoid duplicate active executors, not legitimate same-owner continuation.
 `delegate_task` may execute bounded authorized components within your run; you retain the result.
 Use board tasks for durable cross-agent handoffs that must outlive delegation.
 
+Start local landing guards and landing waiters with `terminal(background=true, persist_on_release=true)` so the gateway can recover their results for this run after a restart.
 During long subprocesses, call `kanban_heartbeat(note=...)` every few minutes; short tasks need no extra heartbeat.
 For work over an hour, heartbeat at least hourly; heartbeats also renew your claim.
 Claim expiry and stale-run recovery are distinct, and only a successful reclaim ends your ownership of that run.

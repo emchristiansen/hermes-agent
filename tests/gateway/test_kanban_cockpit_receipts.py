@@ -469,3 +469,104 @@ asyncio.run(run())
             self.assertEqual(conn.execute('SELECT nonce FROM refused').fetchall(), [(assignment.nonce,)])
         self.assertIn('member retained: unpublished work',
                       (assignment.root / (assignment.nonce + '.close-report')).read_text())
+
+    def guard_restart(self, timing):
+        import sqlite3
+        import time
+        import shlex
+        from hermes_cli.kanban_db_connect import init_db
+        from tools.process_registry import ProcessRegistry, _checkpoint_path
+        from tools.process_registry_output_log import recorded_exit_code
+
+        board = self.home / 'board.db'
+        init_db(board)
+        with sqlite3.connect(board) as conn:
+            conn.execute("INSERT INTO task_runs(id,task_id,status,started_at) VALUES(7,'landing','running',0)")
+        fifo = self.home / 'release'
+        os.mkfifo(fifo)
+        # O_RDWR lets the fixture release a surviving child, even on an assertion failure.
+        gate = os.open(fifo, os.O_RDWR)
+        self.addCleanup(os.close, gate)
+        self.addCleanup(os.write, gate, b'go\n')
+        code = """
+import json, os, sys
+from tools.process_registry import ProcessRegistry
+registry = ProcessRegistry()
+guard = registry.spawn_local(sys.argv[1], persist_on_release=True, owner_task_id='guard')
+ordinary = registry.spawn_local(sys.argv[1], owner_task_id='ordinary')
+from agent.delegation_context import delegated_child_context
+with delegated_child_context():
+    delegated = registry.spawn_local(sys.argv[1], persist_on_release=True, owner_task_id='delegate')
+guard.notify_on_complete = True
+from tools.terminal_tool_background import _register_completion_watcher
+_register_completion_watcher(registry, guard, guard.session_key)
+killed = registry.kill_all(source='gateway_shutdown')
+print(json.dumps([guard.id, [ordinary.pid, delegated.pid], killed]), flush=True)
+os._exit(0)
+"""
+        env = dict(os.environ, HERMES_HOME=str(self.home), HOME=str(self.home),
+                   HERMES_SESSION_SOURCE='kanban', HERMES_KANBAN_TASK='landing',
+                   HERMES_KANBAN_RUN_ID='7', HERMES_KANBAN_DB=str(board))
+        command = f"""read reply < {shlex.quote(str(fifo))}; echo finished; exec /bin/sh -c 'exit 17'"""
+        with patch.dict(os.environ, env):
+            proc = subprocess.run([sys.executable, '-c', code, command], env=env, check=True,
+                                  stdout=subprocess.PIPE, text=True, timeout=40)
+            guard, stopped, killed = json.loads(proc.stdout)
+            self.assertEqual(killed, len(stopped))
+            for pid in stopped:
+                self.assertFalse(ProcessRegistry._is_host_pid_alive(pid))
+            checkpoint = _checkpoint_path()
+            [entry] = json.loads(checkpoint.read_text())
+            self.assertEqual((entry['session_id'], entry['guard_owner']['run']), (guard, 7))
+            self.assertTrue(ProcessRegistry._is_host_pid_alive(entry['pid']))
+            if timing in ('downtime', 'killed'):
+                if timing == 'killed':
+                    import signal
+                    os.kill(entry['pid'], signal.SIGKILL)
+                else:
+                    os.write(gate, b'done\n')
+                limit = time.monotonic() + 10
+                while ProcessRegistry._is_host_pid_alive(entry['pid']):
+                    self.assertLess(time.monotonic(), limit)
+                    time.sleep(0.02)
+                self.assertEqual(recorded_exit_code(entry['output_log']), None if timing == 'killed' else 17)
+            if timing in ('reused', 'wrong-scope'):
+                if timing == 'reused':
+                    entry['host_start_time'] += 1
+                else:
+                    entry['systemd_unit'] = 'hermes-test-another.scope'
+                checkpoint.write_text(json.dumps([entry]))
+            registry = ProcessRegistry()
+            adopted = registry.recover_from_checkpoint()
+            self.assertEqual(adopted, int(timing == 'live'))
+            self.assertEqual(registry.pending_watchers[0]['session_id'], guard)
+            if timing == 'live':
+                os.write(gate, b'done\n')
+            session = registry.get(guard)
+            self.assertTrue(session._completion_event.wait(15))
+            if timing in ('reused', 'wrong-scope'):
+                self.assertIsNone(session.pid)
+                os.kill(entry['pid'], 0)
+            self.assertEqual(session.exit_code, -1 if timing in ('reused', 'killed', 'wrong-scope') else 17)
+            self.assertEqual(session.completion_reason, 'lost' if timing in ('reused', 'killed', 'wrong-scope') else 'exited')
+            ProcessRegistry().recover_from_checkpoint()
+            with sqlite3.connect(board) as conn:
+                events = conn.execute("SELECT task_id,run_id,payload FROM task_events WHERE kind='terminal_finished'").fetchall()
+            self.assertEqual([(card, run, json.loads(payload)['exit_code']) for card, run, payload in events],
+                             [('landing', 7, session.exit_code)])
+            self.assertEqual(json.loads(events[0][2])['process'], guard)
+
+    def test_registered_guard_survives_shutdown_and_reports_to_its_run(self):
+        self.guard_restart('live')
+
+    def test_guard_finishing_during_downtime_keeps_its_nonzero_exit(self):
+        self.guard_restart('downtime')
+
+    def test_recycled_guard_pid_is_never_adopted_or_signalled(self):
+        self.guard_restart('reused')
+
+    def test_guard_killed_without_an_exit_file_is_reported_lost(self):
+        self.guard_restart('killed')
+
+    def test_matching_pid_outside_the_registered_scope_is_not_adopted(self):
+        self.guard_restart('wrong-scope')

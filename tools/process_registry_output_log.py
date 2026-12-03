@@ -29,10 +29,10 @@ def output_dir() -> Path:
     return get_hermes_home() / "logs" / "process-output"
 
 
-def worker_output_log(session_id: str) -> Optional[Path]:
-    """The log a worker-spawned process writes to; None outside a registered worker."""
+def worker_output_log(session_id: str, *, durable: bool = False) -> Optional[Path]:
+    """Keep output and exit status outside the interpreter for a worker or a durable guard."""
     from agent.runtime_session_store import is_worker_process
-    if not is_worker_process():
+    if not durable and not is_worker_process():
         return None
     directory = output_dir()
     make_user_dir(directory, mode=0o700, parents=True, exist_ok=True)

@@ -142,6 +142,8 @@ def _register_completion_watcher(process_registry, proc_session, session_key) ->
            for attr, _ in _ROUTING_FIELDS[:-1]},
         "notify_on_complete": True, "parent_session_id": proc_session.parent_session_id,
     }
+    if proc_session.guard_owner:
+        process_registry._write_checkpoint()
     runner_ref = getattr(sys.modules.get("gateway.run"), "_gateway_runner_ref", None)
     runner = runner_ref() if callable(runner_ref) else None
     if runner is not None and runner.arm_process_watcher(watcher):
