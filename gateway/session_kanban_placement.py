@@ -24,7 +24,6 @@ def _read(*args):
 
 
 def new_muninn_root():
-    # Only a recognizable pre-placement CLI uses the original creation path.
     help_text = _read('--help')
     commands = re.search(r'^Commands:[ \t]*\n(.*?)^Options:', help_text, re.MULTILINE | re.DOTALL)
     if commands is None:
@@ -32,6 +31,8 @@ def new_muninn_root():
     names = {line.split()[0] for line in commands[1].splitlines() if line.split()}
     if not {'create', 'add'} <= names:
         raise ValueError('cockpit --help did not list the cockpit create and add commands')
+    if 'close-owned' not in names:
+        raise ValueError('cockpit cannot close worker-owned checkouts: missing close-owned command')
     if 'placement' not in names:
         return ORDINARY
     answer = json.loads(_read('placement'), object_pairs_hook=_unique_object)

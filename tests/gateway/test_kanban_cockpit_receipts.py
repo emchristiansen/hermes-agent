@@ -154,6 +154,16 @@ class CockpitReceipts(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(_make_run_env({})[COCKPIT_OWNER_ENV], receipt)
                 self.assertEqual(_make_run_env({})[placement.ROOT_ENV], placement.NATIVE)
                 self.assertEqual(os.getcwd(), str(self.home))
+            pre_custody_help = 'Commands:\n  create  Create a cockpit\n  add  Add a member\n\nOptions:\n'
+            with (patch.object(session_kanban, '_watch_submitter'),
+                  patch.object(placement, '_read', return_value=pre_custody_help)):
+                bind()
+                shell_env = _make_run_env({})
+                self.assertNotIn(placement.ROOT_ENV, shell_env)
+                self.assertIn('close-owned', shell_env[placement.ERROR_ENV])
+                self.assertEqual(shell_env[COCKPIT_OWNER_ENV], receipt)
+                self.assertEqual(shell_env['HERMES_KANBAN_WORKSPACE'], str(self.home))
+                self.assertEqual(os.getcwd(), str(self.home))
                 context['claim_lock'] = 'expired'
                 with self.assertRaises(AuthorityRefusal):
                     bind()
@@ -180,9 +190,13 @@ print((root / key).read_text())
         ordinary = {'root': placement.ORDINARY, 'backend': 'ordinary'}
         native = {'root': placement.NATIVE, 'backend': 'native-zfs'}
         options = '\nOptions:\n  -h, --help  Print help\n'
-        modern = help_text + '  placement  Print the available root\n' + options
+        custody_help = help_text + '  close-owned  Close the assigned members\n'
+        placement_help = '  placement  Print the available root\n'
+        modern = custody_help + placement_help + options
         for help_output, answer, fail, root, calls in (
-                (help_text + options, '', '', placement.ORDINARY, ['--help']),
+                (custody_help + options, '', '', placement.ORDINARY, ['--help']),
+                (help_text + options, '', '', None, ['--help']),
+                (help_text + placement_help + options, json.dumps(native), '', None, ['--help']),
                 (help_text, '', '', None, ['--help']),
                 (modern, json.dumps(ordinary), '', placement.ORDINARY, ['--help', 'placement']),
                 (modern, json.dumps(native), '', placement.NATIVE, ['--help', 'placement']),
