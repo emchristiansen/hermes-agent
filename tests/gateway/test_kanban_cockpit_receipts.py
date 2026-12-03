@@ -469,3 +469,149 @@ asyncio.run(run())
             self.assertEqual(conn.execute('SELECT nonce FROM refused').fetchall(), [(assignment.nonce,)])
         self.assertIn('member retained: unpublished work',
                       (assignment.root / (assignment.nonce + '.close-report')).read_text())
+
+    def guard_restart(self, timing):
+        import sqlite3
+        import time
+        import shlex
+        from hermes_cli.kanban_db_connect import init_db
+        from tools.process_registry import ProcessRegistry, _checkpoint_path
+        from tools.process_registry_output_log import recorded_exit_code
+
+        board = self.home / 'board.db'
+        init_db(board)
+        with sqlite3.connect(board) as conn:
+            conn.execute("INSERT INTO task_runs(id,task_id,status,started_at) VALUES(7,'landing','running',0)")
+        fifo = self.home / 'release'
+        os.mkfifo(fifo)
+        # O_RDWR lets the fixture release a surviving child, even on an assertion failure.
+        gate = os.open(fifo, os.O_RDWR)
+        self.addCleanup(os.close, gate)
+        self.addCleanup(os.write, gate, b'go\n')
+        code = """
+import json, os, sys
+from tools.process_registry import ProcessRegistry
+registry = ProcessRegistry()
+if sys.argv[2] in ('before-spawn', 'after-spawn'):
+    import signal
+    spawn = registry._spawn_job
+    def interrupt(session, argv, *args, **kw):
+        if sys.argv[2] == 'after-spawn':
+            # Hold the exec chain inside its scope, immediately before its own confirmation.
+            at = argv.index('confirm') - 4
+            gate = ['sh', '-c', ': > "$1"; read ack < "$2"; shift 2; exec "$@"', 'admission',
+                    sys.argv[3], sys.argv[4]]
+            spawn(session, argv[:at] + ['/bin/sh', *gate[1:]] + argv[at:], *args, **kw)
+        print('boundary', flush=True)
+        signal.pause()
+    registry._spawn_job = interrupt
+guard = registry.spawn_local(sys.argv[1], persist_on_release=True, owner_task_id='guard')
+ordinary = registry.spawn_local(sys.argv[1], owner_task_id='ordinary')
+from agent.delegation_context import delegated_child_context
+with delegated_child_context():
+    delegated = registry.spawn_local(sys.argv[1], persist_on_release=True, owner_task_id='delegate')
+guard.notify_on_complete = True
+from tools.terminal_tool_background import _register_completion_watcher
+_register_completion_watcher(registry, guard, guard.session_key)
+killed = registry.kill_all(source='gateway_shutdown')
+print(json.dumps([guard.id, [ordinary.pid, delegated.pid], killed]), flush=True)
+os._exit(0)
+"""
+        env = dict(os.environ, HERMES_HOME=str(self.home), HOME=str(self.home),
+                   HERMES_SESSION_SOURCE='kanban', HERMES_KANBAN_TASK='landing',
+                   HERMES_KANBAN_RUN_ID='7', HERMES_KANBAN_DB=str(board))
+        ready = self.home / "ready"
+        command = f""": > {shlex.quote(str(ready))}; read reply < {shlex.quote(str(fifo))}; echo finished; exec /bin/sh -c 'exit 17'"""
+        with patch.dict(os.environ, env):
+            checkpoint = _checkpoint_path()
+            args = [sys.executable, '-c', code, command, timing, str(ready), str(fifo)]
+            if timing in ('before-spawn', 'after-spawn'):
+                with subprocess.Popen(args, env=env, stdout=subprocess.PIPE, text=True) as owner:
+                    try:
+                        self.assertEqual(owner.stdout.readline().strip(), "boundary")
+                        if timing == 'after-spawn':
+                            deadline = time.monotonic() + 15
+                            while not ready.exists():
+                                self.assertLess(time.monotonic(), deadline)
+                                time.sleep(0.02)
+                    finally:
+                        owner.kill()
+                    owner.wait(timeout=15)
+                [entry] = json.loads(checkpoint.read_text())
+                guard = entry['session_id']
+                self.assertEqual(entry['guard_launch'], 'identified' if timing == 'after-spawn' else 'prepared')
+            else:
+                proc = subprocess.run(args, env=env, check=True, stdout=subprocess.PIPE, text=True, timeout=40)
+                guard, stopped, killed = json.loads(proc.stdout)
+                self.assertEqual(killed, len(stopped))
+                for pid in stopped:
+                    self.assertFalse(ProcessRegistry._is_host_pid_alive(pid))
+                deadline = time.monotonic() + 15
+                while True:
+                    [entry] = json.loads(checkpoint.read_text())
+                    if entry.get('guard_launch') == 'confirmed':
+                        break
+                    self.assertLess(time.monotonic(), deadline)
+                    time.sleep(0.02)
+            self.assertEqual((entry['session_id'], entry['guard_owner']['run']), (guard, 7))
+            self.assertEqual(ProcessRegistry._is_host_pid_alive(entry['pid']), timing != 'before-spawn')
+            if timing in ('downtime', 'killed'):
+                if timing == 'killed':
+                    import signal
+                    os.kill(entry['pid'], signal.SIGKILL)
+                else:
+                    os.write(gate, b'done\n')
+                limit = time.monotonic() + 10
+                while ProcessRegistry._is_host_pid_alive(entry['pid']):
+                    self.assertLess(time.monotonic(), limit)
+                    time.sleep(0.02)
+                self.assertEqual(recorded_exit_code(entry['output_log']), None if timing == 'killed' else 17)
+            if timing in ('reused', 'wrong-scope'):
+                if timing == 'reused':
+                    entry['host_start_time'] += 1
+                else:
+                    entry['systemd_unit'] = 'hermes-test-another.scope'
+                checkpoint.write_text(json.dumps([entry]))
+            registry = ProcessRegistry()
+            adopted = registry.recover_from_checkpoint()
+            self.assertEqual(adopted, int(timing in ('live', 'after-spawn')))
+            if timing not in ('before-spawn', 'after-spawn'):
+                self.assertEqual(registry.pending_watchers[0]['session_id'], guard)
+            if timing == 'after-spawn':
+                os.write(gate, b'admit\n')
+            if timing in ('live', 'after-spawn'):
+                os.write(gate, b'done\n')
+            session = registry.get(guard)
+            self.assertTrue(session._completion_event.wait(15))
+            if timing in ('reused', 'wrong-scope'):
+                self.assertIsNone(session.pid)
+                os.kill(entry['pid'], 0)
+            self.assertEqual(session.exit_code, -1 if timing in ('reused', 'killed', 'wrong-scope', 'before-spawn') else 17)
+            self.assertEqual(session.completion_reason, 'lost' if timing in ('reused', 'killed', 'wrong-scope', 'before-spawn') else 'exited')
+            ProcessRegistry().recover_from_checkpoint()
+            with sqlite3.connect(board) as conn:
+                events = conn.execute("SELECT task_id,run_id,payload FROM task_events WHERE kind='terminal_finished'").fetchall()
+            self.assertEqual([(card, run, json.loads(payload)['exit_code']) for card, run, payload in events],
+                             [('landing', 7, session.exit_code)])
+            self.assertEqual(json.loads(events[0][2])['process'], guard)
+
+    def test_registered_guard_survives_shutdown_and_reports_to_its_run(self):
+        self.guard_restart('live')
+
+    def test_guard_finishing_during_downtime_keeps_its_nonzero_exit(self):
+        self.guard_restart('downtime')
+
+    def test_recycled_guard_pid_is_never_adopted_or_signalled(self):
+        self.guard_restart('reused')
+
+    def test_guard_killed_without_an_exit_file_is_reported_lost(self):
+        self.guard_restart('killed')
+
+    def test_matching_pid_outside_the_registered_scope_is_not_adopted(self):
+        self.guard_restart('wrong-scope')
+
+    def test_owner_killed_after_spawn_before_registry_tracking(self):
+        self.guard_restart('after-spawn')
+
+    def test_owner_killed_after_intent_before_spawn_records_loss(self):
+        self.guard_restart('before-spawn')

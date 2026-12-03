@@ -18,7 +18,14 @@ class ProcessCheckpointMixin:
 
     # ----- Checkpoint (crash recovery) -----
 
-    def _write_checkpoint(self, extra_entries: Optional[list[dict[str, Any]]] = None, settled=()):
+    def _prepare_guard(self, session):
+        from tools.process_registry import _CHECKPOINT_FIELDS
+        entry = {f: getattr(session, f) for f in _CHECKPOINT_FIELDS}
+        entry.update(session_id=session.id, guard_launch="prepared",
+                     command=redact_sensitive_text(session.command, code_file=True))
+        self._write_checkpoint(extra_entries=[entry], required=True)
+
+    def _write_checkpoint(self, extra_entries: Optional[list[dict[str, Any]]] = None, settled=(), *, required=False):
         """Write running process metadata to the checkpoint file atomically. ``settled``: on-disk
         entries this writer resolved without tracking them (a custody scope a recovery reaped).
 
@@ -43,14 +50,23 @@ class ProcessCheckpointMixin:
             with _FileLock(path.with_name(path.name + ".lock")):
                 try:
                     on_disk = [e for e in json.loads(path.read_text(encoding="utf-8-sig")) if isinstance(e, dict)]
-                except (OSError, ValueError):
+                except FileNotFoundError:
                     on_disk = []
                 entries, known = self._checkpoint_snapshot(extra_entries, settled, owner_pid)
                 custody = {e.get("session_id"): e for e in on_disk if e.get("scope_custody") and e.get("systemd_unit")}
                 entries = [entry if entry.get("scope_custody") else custody.get(entry.get("session_id"), entry)
                            for entry in entries]
-                atomic_json_write(path, entries + self._foreign_handoffs(on_disk, known))
+                # Only the child in the assigned scope may confirm its identity.
+                launches = {e["session_id"]: e for e in on_disk if e.get("guard_launch")}
+                for entry in entries:
+                    old = launches.get(entry["session_id"])
+                    if old and not entry.get("scope_custody"):
+                        for key in ("guard_launch", "pid", "host_start_time"):
+                            entry[key] = old[key]
+                atomic_json_write(path, entries + self._foreign_handoffs(on_disk, known), fsync_dir=required)
         except Exception as e:
+            if required:
+                raise
             logger.debug("Failed to write checkpoint file: %s", e, exc_info=True)
 
     def _checkpoint_snapshot(self, extra_entries, settled, owner_pid=None):
@@ -71,7 +87,7 @@ class ProcessCheckpointMixin:
                     continue
                 # Backfill the start time so recovery can detect PID recycling
                 # even for sessions spawned before this field existed.
-                if s.host_start_time is None and s.pid_scope == "host" and s.pid:
+                if s.host_start_time is None and s.pid_scope == "host" and s.pid and not s.guard_owner:
                     s.host_start_time = self._safe_host_start_time(s.pid)
                 entry = {"session_id": s.id, **{f: getattr(s, f) for f in _CHECKPOINT_FIELDS}}
                 # Redact inline credentials before persisting (~/.hermes/processes.json).
@@ -98,7 +114,7 @@ class ProcessCheckpointMixin:
         from pathlib import Path
         from tools.process_registry_output_log import _exit_path, adoptable_log
         return [entry for entry in on_disk if entry.get("session_id") not in known
-                and ((entry.get("scope_custody") and entry.get("systemd_unit"))
+                and (entry.get("guard_owner") or (entry.get("scope_custody") and entry.get("systemd_unit"))
                      or ((log := adoptable_log(entry.get("output_log"))) and Path(log).exists()
                          and (_exit_path(log).exists() or self._detached_host_fate(
                              entry.get("pid"), entry.get("host_start_time")) == "running")))]
@@ -124,7 +140,13 @@ class ProcessCheckpointMixin:
         released_scopes: set[str] = set()
         for entry in entries:
             pid, pid_scope = entry.get("pid"), entry.get("pid_scope", "host")
-            if not pid:
+            if entry.get("guard_launch") in ("prepared", "identified"):
+                from tools.environments.kanban_guard import launch_entry
+                entry = launch_entry(checkpoint_path, entry["session_id"], "recover")
+                if entry is None:
+                    continue
+                pid = entry.get("pid")
+            if not pid and entry.get("guard_launch") != "lost":
                 continue
             # The registry is process-global, so every profile's checkpoint carries every live
             # process; a multiplexer recovering several homes must adopt each session once.
@@ -170,7 +192,7 @@ class ProcessCheckpointMixin:
         """Act on one checkpoint entry as decided under ``completion_fence``; ``probed`` is the root PID's
         fate (None: not probed). Returns adopted, held, released, unresolved or skipped."""
         from tools.process_registry import (
-            ProcessSession, _CHECKPOINT_FIELDS, _CHECKPOINT_DEFAULTS, _WATCHER_ROUTE_KEYS, _stop_systemd_unit,
+            ProcessSession, _CHECKPOINT_FIELDS, _CHECKPOINT_DEFAULTS, _stop_systemd_unit,
         )
         from tools.process_registry_output_log import adoptable_log
         from tools.process_registry_results import forget_result_scope
@@ -179,7 +201,14 @@ class ProcessCheckpointMixin:
         # A worker spawn's output log and recorded exit outlive both the spawner and the PID,
         # so its reader decides the outcome (a recycled PID is never signalled: fate != running).
         log = adoptable_log(entry.get("output_log"))
-        if log and not custody:
+        if entry.get("guard_owner") and not custody:
+            from tools.environments.kanban_guard import same_process
+            if not fenced or not log:
+                return "unresolved"
+            if entry.get("guard_launch") == "lost" or probed != "running" or not same_process(entry, self._safe_host_start_time):
+                self._finish_absent_guard(entry, log)
+                return "released"
+        elif log and not custody:
             fate = "running"
         if fate == "reused":
             logger.info(
@@ -218,7 +247,35 @@ class ProcessCheckpointMixin:
             with self._lock:
                 self._running[session.id] = session
         logger.info("Recovered detached process: %s (pid=%d)", session.command[:60], pid)
-        # Re-enqueue watcher so gateway can resume notifications
+        self._restore_process_watcher(session)
+        return "adopted"
+
+    def _finish_absent_guard(self, entry, log):
+        """Publish the exit file or an explicit loss under the caller's completion fence."""
+        from pathlib import Path
+        from tools.process_registry import ProcessSession, _CHECKPOINT_FIELDS, _CHECKPOINT_DEFAULTS
+        from tools.process_registry_output_log import recorded_exit_code
+        fields = {f: entry.get(f, _CHECKPOINT_DEFAULTS[f]) for f in _CHECKPOINT_FIELDS}
+        fields.update(pid=None, systemd_unit="", output_log=log)
+        session = ProcessSession(id=entry["session_id"], detached=True, **fields)
+        code = recorded_exit_code(log)
+        try:
+            with Path(log).open("rb") as stream:
+                stream.seek(max(0, os.fstat(stream.fileno()).st_size - session.max_output_chars))
+                session.append_output(stream.read().decode(errors="replace"))
+        except FileNotFoundError:
+            pass
+        if code is None:
+            session.mark_exited(-1, "lost", "backend_lost")
+        else:
+            session.mark_exited(code)
+        with self._lock:
+            self._running[session.id] = session
+        self._move_to_finished(session)
+        self._restore_process_watcher(session)
+
+    def _restore_process_watcher(self, session):
+        from tools.process_registry import _WATCHER_ROUTE_KEYS
         if session.watcher_interval > 0:
             self.pending_watchers.append({
                 "session_id": session.id,
@@ -228,4 +285,3 @@ class ProcessCheckpointMixin:
                 "notify_on_complete": session.notify_on_complete,
                 "parent_session_id": session.parent_session_id,
             })
-        return "adopted"

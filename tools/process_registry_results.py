@@ -51,6 +51,9 @@ def save_completed_result(session) -> None:
     has none on this host: its command and output are the tenant's, kept in the live registry only."""
     if session.sandbox_key:
         return
+    if session.guard_owner:
+        from tools.environments.kanban_guard import deliver
+        deliver(session.guard_owner, session)
     from agent.redact import redact_sensitive_text, redact_terminal_output
     from tools.process_registry import MAX_OUTPUT_CHARS
 

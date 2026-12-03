@@ -35,6 +35,7 @@ from hermes_cli.config import get_hermes_home
 
 from tools.process_registry_notifications import (
     format_process_notification, heartbeat_output_tail, is_child_process_notification, should_surface_notification)
+from tools.environments.kanban_guard import GuardOwner, registered_owner
 from tools.process_registry_checkpoint import ProcessCheckpointMixin
 from tools.process_registry_env_scope import ProcessEnvScopeMixin
 from tools.process_registry_output_log import (
@@ -563,6 +564,7 @@ class ProcessSession:
     handoff_note: str = ""                      # why a subagent handed this process to its parent (rides the notice)
     persist_on_release: bool = False           # opt out of agent-lifecycle cleanup (release()/turn-abandon kill
                                                 # sweeps), per terminal(background=true, persist_on_release=true) (#41225)
+    guard_owner: Optional[GuardOwner] = None  # Bound Kanban attempt that registered this durable job.
     output_log: str = ""                        # file the process writes to (worker spawns; no pipe to lose)
     pty_fallback: str = ""                      # why a pty=true local spawn runs in pipe mode instead
     # Watcher/notification routing (persisted for crash recovery)
@@ -660,7 +662,7 @@ _CHECKPOINT_FIELDS = (
     "started_at", "task_id", "owner_task_id", "session_key",
     *(f"watcher_{k}" for k in _WATCHER_ROUTE_KEYS), "watcher_interval",
     "parent_session_id", "notify_on_complete", "completion_output_chars", "watch_patterns",
-    "heartbeat_seconds", "persist_on_release", "output_log")
+    "heartbeat_seconds", "persist_on_release", "output_log", "guard_owner")
 _CHECKPOINT_DEFAULTS = {
     f.name: ([] if f.name == "watch_patterns" else f.default)
     for f in ProcessSession.__dataclass_fields__.values()
@@ -1120,13 +1122,23 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
         argv = [_find_shell(), "-lic", f"set +m; {safe_command}"]
         # This applies to both pipe mode and the PTY path above. See #70716.
         in_supervised_gateway = _IS_LINUX and (_is_supervised_gateway_process() or worker_spawn_outlives_unit())
-        if in_supervised_gateway and _systemd_run_user_scope_available():
+        def guard_argv(action, command):
+            if session.guard_owner:
+                import sys
+                from tools.environments import kanban_guard
+                return [sys.executable, kanban_guard.__file__, str(_checkpoint_path()), session.id, action, *command]
+            return command
+
+        if (in_supervised_gateway or session.guard_owner) and _systemd_run_user_scope_available():
             session.systemd_unit = session.scope_unit = f"hermes-worker-{unit_suffix}.scope"
-            return _build_systemd_scope_argv(job_argv(argv, session.scope_unit), unit_suffix=unit_suffix)
+            inner = guard_argv("confirm", job_argv(argv, session.scope_unit))
+            return guard_argv("identify", _build_systemd_scope_argv(inner, unit_suffix=unit_suffix))
+        if session.guard_owner and in_supervised_gateway:
+            raise RestartSafeScopeUnavailable("Kanban guard requires an independent user scope")
         if in_supervised_gateway:  # no private cgroup: a worker OOM can still take the whole gateway down
             logger.debug("%s background executor not isolated in a systemd scope "
                          "(systemd-run --user unavailable); worker shares the gateway cgroup.", label)
-        return job_argv(argv)
+        return guard_argv("identify", guard_argv("confirm", job_argv(argv)))
 
     @staticmethod
     def _spawn_env(env_vars: dict) -> dict:
@@ -1192,7 +1204,9 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
                                     persist_on_release=persist_on_release)
         pty_scope_attempted = False
         # A worker's pipe or PTY dies with the worker (the child's next write is SIGPIPE): write to a log.
-        log = worker_output_log(session.id)
+        if _IS_LINUX and persist_on_release and not session.sandbox_key:
+            session.guard_owner = registered_owner()
+        log = worker_output_log(session.id, durable=True) if session.guard_owner else worker_output_log(session.id)
         if use_pty and log is None:
             try:
                 return self._spawn_local_pty(session, safe_command, env_vars)
@@ -1213,6 +1227,9 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
         # Pipe path (non-PTY or PTY fallback).
         _popen_kwargs = {"creationflags": windows_hide_flags()} if _IS_WINDOWS else {}
         unit_suffix = f"{session.id}-pipe-fallback" if pty_scope_attempted else session.id
+        if session.guard_owner:
+            # Keep the exit-file writer alive when a guard uses exec or installs its own EXIT trap.
+            safe_command = f"(\n{safe_command}\n)"
         spawn_argv = self._scope_argv(session, record_exit_command(log, safe_command) if log else safe_command,
                                       unit_suffix, "Local")
         spawn_env = self._spawn_env(env_vars)
@@ -1225,6 +1242,9 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
         # the scope attaches to the invoked process, not the spawning session.
         output = open_output_log(log) if log else subprocess.PIPE
         try:
+            if session.guard_owner:
+                session.output_log = str(log)
+                self._prepare_guard(session)
             proc = self._spawn_job(
                 session, spawn_argv, persist_on_release, text=True, cwd=session.cwd, env=spawn_env,
                 encoding="utf-8", errors="replace", stdout=output, stderr=subprocess.STDOUT,
@@ -2519,6 +2539,7 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
                 s for s in (*self._running.values(), *self._finished.values())
                 if (task_id is None or s.owner_task_id == task_id) and sandbox_visible(s.sandbox_key)
                 and s.id not in exclude_ids and self._sweepable(s)
+                and not (source == "gateway_shutdown" and s.guard_owner)
                 and not (lifecycle and s.persist_on_release)
             ]
         results = [self.kill_process(s.id, source=source, consume_output=consume_output) for s in targets]
