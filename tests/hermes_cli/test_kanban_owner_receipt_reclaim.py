@@ -77,7 +77,7 @@ class _Board:
         self, tid: str = "t_ghost", *, worker_pid=None, worker_fingerprint=FINGERPRINT,
         worker_bound: bool = False, record_worker_pid: bool = True, owner_pid=None,
         owner_birth=None, admission=("terminal", "interrupted"), dead_hours: int = 15,
-        expires_age_seconds=None, lock_host=None, heartbeat_age=None, session_id="sess-1",
+        expires_age_seconds=None, lock_host=None, heartbeat_age=None, session_id="sess-1", reserve_session=False,
     ) -> int:
         """A ``running`` card whose worker died the way t_5ea03658's did."""
         worker_pid = _absent_pid() if worker_pid is None else worker_pid
@@ -108,7 +108,7 @@ class _Board:
         else:
             spawned = {}
         self.event(tid, run, "spawned", spawned, started)
-        if session_id != "sess-1":
+        if session_id != "sess-1" and not reserve_session:
             seed_session(self.store, session_id, "cli")
         payload = {"db": str(self.ledger), "session_id": session_id, "pid": owner_pid,
                    "request_id": f'kanban:["default","{tid}",1]'}
@@ -193,11 +193,11 @@ def test_dead_attempt_behind_an_unresolved_receipt_is_named_and_reclaimed(board)
     dict(owner_pid=os.getpid(), owner_birth=None, admission=("started", None)),               # live owner in flight
     dict(owner_pid=os.getpid(), owner_birth=worker_birth(psutil.Process()),
          admission=("unknown", None)),                                                       # live owner, unsettled
-    dict(owner_pid=os.getpid(), owner_birth=worker_birth(psutil.Process()), admission=None),  # live owner, no row
+    dict(owner_pid=os.getpid(), owner_birth=worker_birth(psutil.Process()), admission=("queued", None)),  # live owner, pending input
     dict(record_worker_pid=False, admission=("started", None)),                              # no pid recorded
     dict(record_worker_pid=False, expires_age_seconds=-3600),                                # no pid yet, settled
 ], ids=["live-worker", "live-bound", "fresh-heartbeat", "live-claim", "foreign-host", "live-owner",
-        "live-owner-unsettled", "live-owner-no-row", "no-pid", "no-pid-live-claim"])
+        "live-owner-unsettled", "live-owner-queued", "no-pid", "no-pid-live-claim"])
 def test_the_pause_still_holds_every_attempt_that_may_be_alive(board, shape):
     """Missing evidence is never proof: reclaiming beside a possibly-live attempt repeats its effects."""
     board.dead_attempt("t_ghost", **shape)
@@ -646,3 +646,76 @@ def test_an_unreadable_worker_identity_is_held_and_never_signalled_by_terminatio
     assert kbd.enforce_max_runtime(board.conn, signal_fn=sig) == []
     assert signalled == []
     assert kb.get_task(board.conn, tid).status == "running"
+
+
+@pytest.mark.parametrize("recover", [False, True], ids=["close", "after-session-commit"])
+def test_orphan_close_releases_only_its_run_as_lost(board, recover):
+    from types import SimpleNamespace
+    from gateway.session_acp_lifecycle import end_idle_viewer_session
+    from tests.persistence_sqlite.authority.test_binding_local import make_binding
+
+    run = board.dead_attempt("t_reaped", owner_pid=os.getpid(), admission=None,
+                             expires_age_seconds=1 if recover else -3600, session_id="card-session", reserve_session=True)
+    lock = board.state("t_reaped")["claim_lock"]
+    context = {"db": str(board.path), "task_id": "t_reaped", "run_id": run, "claim_lock": lock}
+    epoch = board.store.runtime.begin_epoch(instance_id="owner")
+    binding = make_binding("card-session", source="kanban", policy={"kanban_json": json.dumps(context)})
+    board.store.bindings.reserve(epoch=epoch, binding=binding, owner=None)
+    authority = SimpleNamespace(sessions={}, epoch=epoch, persistence=board.store)
+    if recover:
+        # Simulate losing the owner between the session commit and the board commit.
+        board.store.bindings.end_idle(epoch=epoch, session_id="card-session", target_id="card-session", reason="ws_orphan_reap")
+        assert kb.release_stale_claims(board.conn) == 1
+    else:
+        assert end_idle_viewer_session(authority, "card-session", "ws_orphan_reap")
+    task = board.state("t_reaped")
+    assert (task["assignee"], task["status"], task["claim_lock"], task["current_run_id"]) == ("default", "ready", None, None)
+    ended = board.conn.execute("SELECT outcome,error FROM task_runs WHERE id=?", (run,)).fetchone()
+    assert tuple(ended) == ("lost", "ws_orphan_reap")
+    successor = kb.claim_task(board.conn, "t_reaped")
+    assert successor.current_run_id != run
+    assert not kanban_owner_recovery.end_reaped_run(board.conn, "t_reaped", run, lock, "card-session",
+                                                   kanban_owner_recovery.OrphanReap.WEBSOCKET)
+    assert board.state("t_reaped")["current_run_id"] == successor.current_run_id
+    assert [e["kind"] for e in board.events("t_reaped")].count("worker_lost") == 1
+
+
+@pytest.mark.parametrize("worker_alive", [False, True])
+def test_expired_unsubmitted_claim_counts_worker_identity_only(board, worker_alive):
+    worker = {"worker_pid": os.getpid(), "worker_fingerprint": kbd._process_fingerprint(os.getpid())} if worker_alive else {}
+    board.dead_attempt("t_no_turn", owner_pid=os.getpid(), owner_birth=worker_birth(psutil.Process()),
+                       admission=None, **worker)
+    assert kb.release_stale_claims(board.conn) == (0 if worker_alive else 1)
+    assert board.state("t_no_turn")["status"] == ("running" if worker_alive else "ready")
+
+
+@pytest.mark.parametrize("identity", ["live", "unverifiable", "unrecorded", "reused"])
+def test_immediate_orphan_close_requires_proven_worker_death(board, identity):
+    from types import SimpleNamespace
+    from gateway.session_acp_lifecycle import end_idle_viewer_session
+    from tests.persistence_sqlite.authority.test_binding_local import make_binding
+
+    pid = os.getpid()
+    birth = kbd._process_fingerprint(pid)
+    if identity == "unverifiable":
+        birth = None
+    elif identity == "reused":
+        epoch, start = birth.rsplit("|", 1)
+        birth = f"{epoch}|{int(start) - 1}"
+    sid = "orphan-worker-identity"
+    tid = "t_identity"
+    run = board.dead_attempt(tid, worker_pid=pid, worker_fingerprint=birth,
+                             record_worker_pid=identity != "unrecorded", admission=None,
+                             session_id=sid, reserve_session=True, expires_age_seconds=-3600)
+    lock = board.state(tid)["claim_lock"]
+    context = {"db": str(board.path), "task_id": tid, "run_id": run, "claim_lock": lock}
+    epoch = board.store.runtime.begin_epoch(instance_id="owner")
+    binding = make_binding(sid, source="kanban", policy={"kanban_json": json.dumps(context)})
+    board.store.bindings.reserve(epoch=epoch, binding=binding, owner=None)
+    authority = SimpleNamespace(sessions={}, epoch=epoch, persistence=board.store)
+    gone = identity == "reused"
+    assert end_idle_viewer_session(authority, sid, "ws_orphan_reap") is gone
+    assert (board.store.sessions.get(sid).ended_at is not None) is gone
+    task = board.state(tid)
+    assert (task["current_run_id"], task["claim_lock"]) == ((None, None) if gone else (run, lock))
+    assert [event["kind"] for event in board.events(tid)].count("worker_lost") == int(gone)

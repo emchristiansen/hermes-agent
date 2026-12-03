@@ -208,3 +208,133 @@ def test_a_resend_after_an_owner_side_cut_admits_the_attempt_once(kanban_owner, 
             await owner.close()
 
     asyncio.run(scenario())
+
+
+def _record_gone_worker(owner):
+    import psutil
+    from hermes_cli import kanban_db as kb
+    from hermes_cli.kanban_db_connect import connect
+    pid = 3_500_000
+    while psutil.pid_exists(pid):
+        pid += 1
+    with closing(connect(board='owned')) as conn, kb.write_txn(conn):
+        conn.execute('UPDATE tasks SET worker_pid=? WHERE id=?', (pid, owner.params['task_id']))
+
+
+def test_reaped_pre_submit_receipt_cannot_restart_its_old_attempt(kanban_owner, monkeypatch):
+    from gateway.session_acp_lifecycle import end_idle_viewer_session
+    from gateway.session_kanban import run_task
+    from persistence.core.errors import AuthorityRefusal
+
+    owner = kanban_owner(_CONFIG)
+    _record_gone_worker(owner)
+    async def scenario():
+        async def disconnect(ref, params):
+            raise ConnectionError(ref.session_id)
+
+        try:
+            with monkeypatch.context() as m:
+                m.setattr(owner.connection, 'resume', disconnect)
+                with pytest.raises(ConnectionError) as dropped:
+                    await run_task(owner.connection, owner.params)
+            sid = dropped.value.args[0]
+            assert end_idle_viewer_session(owner.authority, sid, 'ws_orphan_reap')
+            with pytest.raises(AuthorityRefusal, match='stale_kanban_claim'):
+                await run_task(owner.connection, owner.params)
+            assert owner.authority.persistence.admissions.list(session_id=sid, pending_only=False) == []
+        finally:
+            await owner.close()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize('reclaim', ['orphan', 'expired', 'after_stamp_crash'])
+def test_inflight_first_submit_cannot_outlive_reclaim(kanban_owner, monkeypatch, reclaim):
+    from gateway.session_acp_lifecycle import end_idle_viewer_session
+    from gateway.session_kanban import run_task
+    from hermes_cli import kanban_db as kb
+    from hermes_cli.kanban_db_connect import connect
+    from persistence.core.errors import AuthorityRefusal
+
+    owner = kanban_owner(_CONFIG)
+    _record_gone_worker(owner)
+    tid = owner.params['task_id']
+    store = owner.authority.persistence
+
+    async def scenario():
+        checked = asyncio.get_running_loop().create_future()
+        proceed = asyncio.Event()
+        resume = owner.connection.resume
+
+        async def pause(ref, params):
+            checked.set_result(ref.session_id)
+            await proceed.wait()
+            return await resume(ref, params)
+
+        monkeypatch.setattr(owner.connection, 'resume', pause)
+        attempt = asyncio.create_task(run_task(owner.connection, owner.params))
+        try:
+            done, _ = await asyncio.wait((checked, attempt), return_when=asyncio.FIRST_COMPLETED)
+            if attempt in done:
+                await attempt
+                pytest.fail("first submit completed before resume")
+            sid = checked.result()
+            if reclaim == 'expired':
+                with closing(connect(board='owned')) as conn:
+                    with kb.write_txn(conn):
+                        conn.execute('UPDATE tasks SET claim_expires=0 WHERE id=?', (tid,))
+                    assert kb.release_stale_claims(conn) == 1
+            elif reclaim == 'after_stamp_crash':
+                assert store.bindings.end_idle(epoch=owner.authority.epoch, session_id=sid,
+                                               target_id=sid, reason='ws_orphan_reap')
+            else:
+                assert end_idle_viewer_session(owner.authority, sid, 'ws_orphan_reap')
+            proceed.set()
+            with pytest.raises(AuthorityRefusal, match='stale_kanban_claim'):
+                await attempt
+            assert store.admissions.list(session_id=sid, pending_only=False) == []
+            with closing(connect(board='owned')) as conn:
+                if reclaim == 'after_stamp_crash':
+                    with kb.write_txn(conn):
+                        conn.execute('UPDATE tasks SET claim_expires=0 WHERE id=?', (tid,))
+                    assert kb.release_stale_claims(conn) == 1
+                row = conn.execute('SELECT outcome FROM task_runs WHERE id=?', (owner.params['run_id'],)).fetchone()
+                assert row[0] == ('reclaimed' if reclaim == 'expired' else 'lost')
+                assert kb.get_task(conn, tid).current_run_id is None
+        finally:
+            proceed.set()
+            await asyncio.gather(attempt, return_exceptions=True)
+            await owner.close()
+
+    asyncio.run(scenario())
+
+
+def test_admitted_turn_keeps_its_outcome_when_orphan_close_follows(kanban_owner, monkeypatch):
+    from gateway.session_acp_lifecycle import end_idle_viewer_session
+    from gateway.session_kanban import run_task
+    from hermes_cli import kanban_db as kb
+    from hermes_cli.kanban_db_connect import connect
+
+    owner = kanban_owner(_CONFIG)
+    _record_gone_worker(owner)
+    executed = _real_drain(owner, monkeypatch)
+
+    async def scenario():
+        try:
+            result = await run_task(owner.connection, owner.params)
+            sid, admission = result['session_id'], result['receipt']['admission_id']
+            terminal = await _settle(owner, sid, admission)
+            await _drained(owner.authority, sid)
+            await owner.connection.close()
+            assert end_idle_viewer_session(owner.authority, sid, 'ws_orphan_reap')
+            rows = owner.authority.persistence.admissions.list(session_id=sid, pending_only=False)
+            assert [(r.admission_id, r.status, r.outcome) for r in rows] == [(admission, 'terminal', terminal.outcome)]
+            assert executed == [admission]
+            with closing(connect(board='owned')) as conn:
+                assert kb.get_task(conn, owner.params['task_id']).current_run_id == owner.params['run_id']
+                assert not conn.execute("SELECT 1 FROM task_events WHERE run_id=? AND kind='worker_lost'",
+                                        (owner.params['run_id'],)).fetchone()
+        finally:
+            await owner.close()
+
+    asyncio.run(scenario())

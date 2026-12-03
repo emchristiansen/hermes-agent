@@ -1,5 +1,6 @@
 """Read-only canonical admission fences for dispatcher reclaim paths."""
 from contextlib import closing
+from enum import Enum
 import json
 from pathlib import Path
 import sqlite3
@@ -24,6 +25,83 @@ def _owner_receipt(conn, task_id):
     except (ValueError, TypeError):
         return {}
     return receipt if isinstance(receipt, dict) else {}
+
+
+class OrphanReap(str, Enum):
+    WEBSOCKET = 'ws_orphan_reap'
+    STARTUP = 'startup_orphan_reap'
+
+
+def end_reaped_run(conn, task_id, run_id, claim_lock, session_id, reason: OrphanReap, *, expired=False, stamp_idle=None):
+    """Publish the loss and restore the claimed phase in one board transaction."""
+    from hermes_cli import kanban_db as kb
+    from hermes_cli.kanban_db_retry_policy import _owner_admission_state, reclaim_transaction
+    with reclaim_transaction(conn, task_id, kb.write_txn, kb._append_event) as transition:
+        current = conn.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
+        if not current or current['current_run_id'] != run_id or current['status'] != 'running':
+            # The former session may close without touching a successor.
+            return bool(stamp_idle and stamp_idle())
+        if current['claim_lock'] != claim_lock:
+            return False
+        receipt = _owner_receipt(conn, task_id)
+        if not receipt or receipt.get('session_id') != session_id:
+            return False
+        if expired and (current['claim_expires'] is None or current['claim_expires'] >= int(time.time())):
+            return False
+        from hermes_cli.kanban_db_dispatch import _worker_identity
+        from hermes_cli.process_identity import Identity
+        if not _host_local_lock(claim_lock):
+            return False
+        try:
+            workers = _run_worker_pids(conn, current, task_id)
+        except (TypeError, ValueError, OverflowError):
+            return False
+        if not workers or any(pid <= 0 or _worker_identity(pid, birth) is not Identity.GONE
+                              for pid, birth in workers):
+            return False
+        if owner_restart_recorded(conn, task_id):
+            return False
+        admission = _owner_admission_state(receipt)
+        if admission == ('terminal',):
+            # The submitted turn already has an outcome; only close its idle session.
+            return bool(stamp_idle and stamp_idle())
+        if admission != ('missing',):
+            return False
+        if stamp_idle and not stamp_idle():
+            return False
+        phase = kb._retry_status_for_run(conn, task_id, run_id)
+        changed = conn.execute(
+            "UPDATE tasks SET status=?, claim_lock=NULL, claim_expires=NULL, "
+            "worker_pid=NULL, worker_started_at=NULL WHERE id=? AND status='running' "
+            "AND current_run_id=? AND claim_lock=?", (phase, task_id, run_id, claim_lock))
+        if not changed.rowcount:
+            return False
+        detail = {'reason': reason.value, 'session_id': session_id, 'retry_status': phase}
+        transition['run_id'] = kb._end_run(conn, task_id, outcome='lost', error=reason.value, metadata=detail)
+        kb._append_event(conn, task_id, 'worker_lost', detail, run_id=run_id)
+        return True
+
+
+def recover_reaped_run(conn, row):
+    """Recover a session stamp committed before the gateway could publish its board transition."""
+    if not _host_local_lock(row['claim_lock']):
+        return False
+    receipt = _owner_receipt(conn, row['id'])
+    if not receipt or not receipt.get('session_id'):
+        return False
+    from persistence.core.errors import STORE_FAILURES
+    from persistence_assembly import open_persistence_reader
+    try:
+        with open_persistence_reader(Path(receipt['db'])) as owner:
+            binding = owner.bindings.receipt(receipt['session_id'])
+            session = owner.sessions.get(binding.current_target)
+            if session is None or session.ended_at is None:
+                return False
+            reason = OrphanReap(session.end_reason)
+    except (OSError, KeyError, TypeError, ValueError, *STORE_FAILURES):
+        return False
+    return end_reaped_run(conn, row['id'], row['current_run_id'], row['claim_lock'],
+                          receipt['session_id'], reason, expired=True)
 
 
 def _admission_row(receipt):
@@ -225,7 +303,7 @@ def owner_attempt_provably_over(conn, task_id) -> bool:
         recorded pid, or the host-local claim has EXPIRED with no heartbeat of THIS run inside
         ``DEFAULT_CLAIM_HEARTBEAT_MAX_STALE_SECONDS`` (a previous run's heartbeat on the task row
         is not this attempt's, ``_run_heartbeat``) and the admission is settled or (pids
-        recorded) the owner's process is gone.
+        recorded) the admission is demonstrably absent or the owner's process is gone.
 
     A settled admission outranks the owner's liveness: the owner is usually the long-lived
     gateway, alive by design, and it settles a lost managed worker's admission without
@@ -262,8 +340,11 @@ def owner_attempt_provably_over(conn, task_id) -> bool:
     heartbeat = _run_heartbeat(conn, task_id)
     if heartbeat is not None and now - heartbeat <= kb.DEFAULT_CLAIM_HEARTBEAT_MAX_STALE_SECONDS:
         return False
-    # A lapsed claim: a settled admission is proof; an unsettled one needs recorded pids and an owner
-    # positively gone (``_owner_identity``: an epoch-only birth mismatch is UNKNOWN and holds).
+    # A pre-submit receipt identifies the gateway process, which serves other cards after this worker exits.
+    if pids and admission is None and receipt.get('session_id') and receipt.get('request_id'):
+        from hermes_cli.kanban_db_retry_policy import _owner_admission_state
+        if _owner_admission_state(receipt) == ('missing',):
+            return True
     return settled or (bool(pids) and _owner_process_gone(receipt))
 
 

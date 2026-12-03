@@ -135,7 +135,8 @@ async def run_task(connection, params):
     from hermes_cli.process_identity import worker_birth
     context = json.loads(policy.kanban_json)
 
-    def admit_claim():
+    @contextlib.contextmanager
+    def claim_guard():
         # The Kanban DB is the cross-profile dispatch bus (busy_timeout up to 120 s): the claim
         # check and its marker share one write transaction, off the owner loop.
         with connect_closing(Path(context['db'])) as conn, kb.write_txn(conn):
@@ -144,17 +145,33 @@ async def run_task(connection, params):
             # now; a reclaimed/closed task never reaches resume/submit.
             marker = conn.execute("SELECT payload FROM task_events WHERE task_id=? AND run_id=? AND kind='owner_admitted' ORDER BY id DESC LIMIT 1",
                                   (params['task_id'], params['run_id'])).fetchone()
-            if marker:
-                if json.loads(marker[0])['session_id'] != ref.session_id:
+            task = kb.get_task(conn, params['task_id'])
+            current = (task and task.status == 'running' and task.current_run_id == params['run_id']
+                       and task.claim_lock == params['claim_lock'])
+            if marker and json.loads(marker[0])['session_id'] != ref.session_id:
+                raise AuthorityRefusal('stale_kanban_claim')
+            from hermes_cli.kanban_owner_recovery import OrphanReap
+            target = store.bindings.receipt(ref.session_id).current_target
+            session = store.sessions.get(target)
+            reaped = session and session.ended_at is not None and session.end_reason in tuple(OrphanReap)
+            if not current or reaped:
+                # A closed run can return its existing submission but cannot use a pre-submit marker to start one.
+                if not marker or store.admissions.find(principal_id=connection.actor.subject, session_id=ref.session_id,
+                                                       request_id=request_id) is None:
                     raise AuthorityRefusal('stale_kanban_claim')
-            else:
-                task = kb.get_task(conn, params['task_id'])
-                if not (task and task.status == 'running' and task.current_run_id == params['run_id'] and task.claim_lock == params['claim_lock']):
-                    raise AuthorityRefusal('stale_kanban_claim')
+            if not marker:
                 kb._append_event(conn, task.id, 'owner_admitted',
                     {'db': owner_db, 'session_id': ref.session_id,
                      'request_id': request_id, 'pid': os.getpid(), 'birth': worker_birth(psutil.Process())},
                     run_id=task.current_run_id)
+            # Reclaim takes this same Board write lock.
+            # Hold it until the owner ledger has committed the first admission.
+            yield
+
+    def mark_claim():
+        with claim_guard():
+            pass
+
     from gateway.session_runtime_workers import tracked_write
     note = None
     if 'continues' in context:
@@ -163,7 +180,7 @@ async def run_task(connection, params):
         seed = await tracked_write(authority, lambda: store.sessions.seed_review_continuity(
             ref.session_id, context['continues'], epoch=authority.epoch, owner_db=owner_db))
         note = review_first_turn_note(seed, context)
-    await tracked_write(authority, admit_claim)
+    await tracked_write(authority, mark_claim)
     await connection.resume(ref, {})
     # Finite like the `chat -q` worker it replaced: nobody can answer an approval or clarify in a
     # card (approvals.single_query_mode applies). Never unattended: that is `-z`'s auto-approval.
@@ -181,7 +198,7 @@ async def run_task(connection, params):
     if committed is None or 'kanban_card_v1' in committed.payload:
         card = {'board': context.get('board'), 'task_id': params['task_id'], 'run_id': params['run_id']}
     receipt = await authority.submit(connection.actor, Submission(request_id, ref, payload, 'queue'),
-                                     _kanban_card=card)
+                                     _kanban_card=card, _claim_guard=claim_guard)
     return {'session_id': ref.session_id, 'receipt': asdict(receipt)}
 
 

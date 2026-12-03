@@ -5,7 +5,9 @@ is only a viewer, so the owner stamps it when the last subscription goes or the 
 a writer, source='acp' rows stay open forever and the ended-session guard keeps prune/archive away.
 A later ``session/load`` + prompt reopens the row (``session_local_recovery.reopen_local_session``).
 """
+import json
 import logging
+from pathlib import Path
 
 from gateway.session_persistence import authority_persistence
 from persistence.core.errors import AuthorityRefusal
@@ -47,9 +49,19 @@ def end_idle_viewer_session(authority, session_id, reason):
         return False  # not a local session: nothing this verb may end
     if receipt.policy.get('source') == 'acp':
         return end_idle_acp_session(authority, session_id)
-    try:
+    def stamp_idle():
         return bool(store.bindings.end_idle(epoch=authority.epoch, session_id=session_id,
                                             target_id=receipt.entry['session_id'], reason=reason))
+
+    try:
+        from hermes_cli.kanban_owner_recovery import OrphanReap, end_reaped_run
+        if receipt.policy.get('source') == 'kanban' and reason in tuple(OrphanReap):
+            from hermes_cli.kanban_db_connect import connect_closing
+            context = json.loads(receipt.policy['kanban_json'])
+            with connect_closing(Path(context['db'])) as conn:
+                return end_reaped_run(conn, context['task_id'], context['run_id'], context['claim_lock'],
+                                      session_id, OrphanReap(reason), stamp_idle=stamp_idle)
+        return stamp_idle()
     except (AuthorityRefusal, KeyError, TypeError):
         logging.getLogger(__name__).warning('local session %s not ended', session_id, exc_info=True)
         return False
