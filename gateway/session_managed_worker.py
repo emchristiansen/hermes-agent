@@ -1148,7 +1148,7 @@ async def execute_managed(authority, ref, row, policy):
         return await _execute_managed(authority, ref, row, policy, assignment)
     finally:
         if assignment is not None:
-            await cockpits.on_exit(assignment, starting_only=True)
+            cockpits._watch(assignment, starting_only=True)
 
 
 async def _execute_managed(authority, ref, row, policy, assignment):

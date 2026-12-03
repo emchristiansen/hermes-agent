@@ -1,18 +1,22 @@
 """Keep each Kanban execution's cockpit receipt until the tool confirms closure."""
 import asyncio
+import errno
 from contextlib import closing
 from dataclasses import dataclass
 import json
 import logging
 import os
+import select
 from pathlib import Path
 import sqlite3
 import subprocess
+import sys
 import uuid
 
 import psutil
 
 from hermes_cli.process_identity import worker_birth
+from tools.environments.cockpit_job import JOBS_TABLE
 
 
 logger = logging.getLogger(__name__)
@@ -53,6 +57,7 @@ def prepare(home, policy):
     assignment = Assignment(root, uuid.uuid4().hex)
     with closing(assignment.connect()) as conn, conn:
         conn.execute(_SCHEMA)
+        conn.execute(JOBS_TABLE)
         conn.execute("INSERT INTO pending (nonce,board_db,task,run,state) VALUES (?,?,?,?,'starting')",
                      (assignment.nonce, context['db'], context['task_id'], context['run_id']))
     return assignment
@@ -80,9 +85,10 @@ def _pending(root):
 def _fence_or_identity(assignment, starting_only):
     # Recovery must win this compare-and-set before closing an attempt that might still bootstrap.
     with closing(assignment.connect()) as conn, conn:
-        conn.execute("UPDATE pending SET state='closing' WHERE nonce=? AND state='starting'", (assignment.nonce,))
-        return conn.execute("SELECT state,boot,pid,birth FROM pending WHERE nonce=? AND (state='closing' OR ?)",
-                            (assignment.nonce, not starting_only)).fetchone()
+        updated = conn.execute("UPDATE pending SET state='closing' WHERE nonce=? AND state='starting'", (assignment.nonce,))
+        if starting_only and not updated.rowcount:
+            return None
+        return conn.execute("SELECT state,boot,pid,birth FROM pending WHERE nonce=?", (assignment.nonce,)).fetchone()
 
 
 def _pidfd(boot, pid, birth):
@@ -118,10 +124,81 @@ async def _wait_for_exit(boot, pid, birth):
         os.close(fd)
 
 
-def _close(assignment):
-    subprocess.run(['cockpit', 'close-owned', '--receipt-dir', str(assignment.receipts)], check=True)
+def _seal_and_jobs(assignment):
     with closing(assignment.connect()) as conn, conn:
-        conn.execute('DELETE FROM pending WHERE nonce=?', (assignment.nonce,))
+        conn.execute("UPDATE pending SET state='closing' WHERE nonce=?", (assignment.nonce,))
+        conn.execute(JOBS_TABLE)
+        return conn.execute("SELECT boot,pid,birth,scope_events,scope_inode FROM terminal_jobs WHERE nonce=?",
+                            (assignment.nonce,)).fetchall()
+
+
+async def _wait_for_scope(path, inode):
+    # A scoped shell can exit before its last background child.
+    try:
+        events = open(path, 'rb', buffering=0)
+    except FileNotFoundError:
+        return
+    with events, select.epoll() as poll:
+        if os.fstat(events.fileno()).st_ino != inode:
+            return
+        poll.register(events, select.EPOLLPRI)
+        loop = asyncio.get_running_loop()
+        changed = asyncio.Event()
+        loop.add_reader(poll.fileno(), changed.set)
+        try:
+            while True:
+                poll.poll(0)
+                changed.clear()
+                try:
+                    data = os.pread(events.fileno(), 4096, 0)
+                except OSError as exc:
+                    if exc.errno == errno.ENODEV:
+                        return
+                    raise
+                fields = dict(line.split() for line in data.splitlines())
+                if fields[b'populated'] == b'0':
+                    return
+                await changed.wait()
+        finally:
+            loop.remove_reader(poll.fileno())
+
+
+def _close(assignment):
+    import fcntl
+    report = assignment.root / (assignment.nonce + '.close-report')
+    with report.open('ab') as output, closing(assignment.connect()) as conn:
+        # Only duplicate Hermes closers share this lock; cockpit owns both checkout locks.
+        fcntl.flock(output, fcntl.LOCK_EX)
+        if not conn.execute("SELECT 1 FROM pending WHERE nonce=? AND state='closing'", (assignment.nonce,)).fetchone():
+            return
+        try:
+            subprocess.run(['cockpit', 'close-owned', '--receipt-dir', str(assignment.receipts)],
+                           stdout=output, stderr=subprocess.STDOUT, check=True)
+        except subprocess.CalledProcessError as exc:
+            if exc.returncode != 3:
+                logger.error("Cockpit close failed; retry is pending for %s (see %s)", assignment.receipts, report)
+                raise
+            output.flush()
+            os.fsync(output.fileno())
+            with conn:
+                conn.execute('CREATE TABLE IF NOT EXISTS refused AS SELECT * FROM pending WHERE 0')
+                conn.execute('INSERT INTO refused SELECT * FROM pending WHERE nonce=?', (assignment.nonce,))
+                conn.execute('DELETE FROM terminal_jobs WHERE nonce=?', (assignment.nonce,))
+                conn.execute('DELETE FROM pending WHERE nonce=?', (assignment.nonce,))
+            logger.warning("Cockpit requires owner action for %s (see %s)", assignment.receipts, report)
+            return
+        with conn:
+            conn.execute('DELETE FROM terminal_jobs WHERE nonce=?', (assignment.nonce,))
+            conn.execute('DELETE FROM pending WHERE nonce=?', (assignment.nonce,))
+        report.unlink(missing_ok=True)
+
+
+async def _run_close_job(assignment):
+    proc = await asyncio.create_subprocess_exec(
+        sys.executable, '-m', 'gateway.session_kanban_cockpits', str(assignment.receipts),
+        stdin=subprocess.DEVNULL, start_new_session=True)
+    if await proc.wait():
+        raise RuntimeError(f'Cockpit closer exited {proc.returncode} for {assignment.receipts}')
 
 
 async def on_exit(assignment, *, starting_only=False):
@@ -132,13 +209,17 @@ async def on_exit(assignment, *, starting_only=False):
         state, boot, pid, birth = row
         if state == 'bound':
             await _wait_for_exit(boot, pid, birth)
-        await asyncio.to_thread(_close, assignment)
+        for boot, pid, birth, events, inode in await asyncio.to_thread(_seal_and_jobs, assignment):
+            await _wait_for_exit(boot, pid, birth)
+            if events and boot == _boot():
+                await _wait_for_scope(events, inode)
+        await _run_close_job(assignment)
     except Exception:
         logger.exception('Kanban cockpit closure remains pending for %s', assignment.receipts)
 
 
-def _watch(assignment):
-    task = asyncio.create_task(on_exit(assignment))
+def _watch(assignment, *, starting_only=False):
+    task = asyncio.create_task(on_exit(assignment, starting_only=starting_only))
     _active.add(task)
     task.add_done_callback(_active.discard)
 
@@ -156,3 +237,8 @@ async def recover(home):
     if Path(home).is_absolute():
         for assignment in await asyncio.to_thread(_pending, Path(home) / 'kanban-cockpits'):
             _watch(assignment)
+
+
+if __name__ == '__main__':
+    receipts = Path(sys.argv[1])
+    _close(Assignment(receipts.parent, receipts.name))
