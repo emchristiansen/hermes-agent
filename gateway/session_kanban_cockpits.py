@@ -16,7 +16,7 @@ import uuid
 import psutil
 
 from hermes_cli.process_identity import worker_birth
-from tools.environments.cockpit_job import JOBS_TABLE
+from tools.environments.cockpit_job import JOBS_TABLE, TREES_TABLE
 
 
 logger = logging.getLogger(__name__)
@@ -58,6 +58,7 @@ def prepare(home, policy):
     with closing(assignment.connect()) as conn, conn:
         conn.execute(_SCHEMA)
         conn.execute(JOBS_TABLE)
+        conn.execute(TREES_TABLE)
         conn.execute("INSERT INTO pending (nonce,board_db,task,run,state) VALUES (?,?,?,?,'starting')",
                      (assignment.nonce, context['db'], context['task_id'], context['run_id']))
     return assignment
@@ -171,6 +172,10 @@ def _close(assignment):
         fcntl.flock(output, fcntl.LOCK_EX)
         if not conn.execute("SELECT 1 FROM pending WHERE nonce=? AND state='closing'", (assignment.nonce,)).fetchone():
             return
+        conn.execute(TREES_TABLE)
+        if conn.execute("SELECT 1 FROM outstanding_trees WHERE nonce=? AND boot=?",
+                        (assignment.nonce, _boot())).fetchone():
+            raise RuntimeError(f'Terminal subreaper lost before its descendants exited for {assignment.receipts}')
         try:
             subprocess.run(['cockpit', 'close-owned', '--receipt-dir', str(assignment.receipts)],
                            stdout=output, stderr=subprocess.STDOUT, check=True)
@@ -184,18 +189,27 @@ def _close(assignment):
                 conn.execute('CREATE TABLE IF NOT EXISTS refused AS SELECT * FROM pending WHERE 0')
                 conn.execute('INSERT INTO refused SELECT * FROM pending WHERE nonce=?', (assignment.nonce,))
                 conn.execute('DELETE FROM terminal_jobs WHERE nonce=?', (assignment.nonce,))
+                conn.execute('DELETE FROM outstanding_trees WHERE nonce=?', (assignment.nonce,))
                 conn.execute('DELETE FROM pending WHERE nonce=?', (assignment.nonce,))
             logger.warning("Cockpit requires owner action for %s (see %s)", assignment.receipts, report)
             return
         with conn:
             conn.execute('DELETE FROM terminal_jobs WHERE nonce=?', (assignment.nonce,))
+            conn.execute('DELETE FROM outstanding_trees WHERE nonce=?', (assignment.nonce,))
             conn.execute('DELETE FROM pending WHERE nonce=?', (assignment.nonce,))
         report.unlink(missing_ok=True)
 
 
 async def _run_close_job(assignment):
+    from tools.process_registry import restart_safe_gateway_child_argv, systemd_user_bus_env
+    command = [sys.executable, '-m', 'gateway.session_kanban_cockpits', str(assignment.receipts)]
+    dispatch = await asyncio.to_thread(restart_safe_gateway_child_argv, command,
+                                       unit_suffix='close-' + uuid.uuid4().hex,
+                                       require_restart_safe_scope=True, outlives_parent=True)
+    if dispatch.mode == 'degraded':
+        raise RuntimeError(f'A restart-safe cockpit closer scope is unavailable for {assignment.receipts}')
     proc = await asyncio.create_subprocess_exec(
-        sys.executable, '-m', 'gateway.session_kanban_cockpits', str(assignment.receipts),
+        *dispatch.argv, env=systemd_user_bus_env() if dispatch.mode == 'scoped' else None,
         stdin=subprocess.DEVNULL, start_new_session=True)
     if await proc.wait():
         raise RuntimeError(f'Cockpit closer exited {proc.returncode} for {assignment.receipts}')

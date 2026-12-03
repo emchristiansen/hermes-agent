@@ -9,7 +9,7 @@ import sys
 import tempfile
 import unittest
 from types import SimpleNamespace
-from unittest.mock import ANY, patch
+from unittest.mock import ANY, AsyncMock, patch
 
 import psutil
 
@@ -169,6 +169,12 @@ class CockpitReceipts(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(shell_receipt(), receipt)
 
     def test_restarted_owner_waits_for_direct_and_delegated_persistent_shells(self):
+        self.check_recovered_shells(foreground=False)
+
+    def test_unscoped_foreground_shell_returns_while_its_orphan_uses_the_checkout_across_recovery(self):
+        self.check_recovered_shells(foreground=True)
+
+    def check_recovered_shells(self, *, foreground):
         import shlex
         import socket
         from contextlib import ExitStack
@@ -183,15 +189,28 @@ with delegated_child_context():
     registry.spawn_local(command + ' delegated', cwd=os.environ['HOME'], persist_on_release=True)
 sys.stdin.read()
 """
+        if foreground:
+            worker_code = """
+import os, sys
+from tools.environments.local import LocalEnvironment
+command = sys.stdin.readline().strip().removeprefix('exec ')
+terminal = LocalEnvironment(cwd=os.environ['HOME'], persistent=False)
+shell = terminal._run_bash(command + ' orphan </dev/null >child.log 2>&1 & exit 7')
+print(terminal._wait_for_process(shell)['returncode'], flush=True)
+sys.stdin.read()
+"""
         owner_code = """
 import asyncio, sys
 from pathlib import Path
 from gateway import session_kanban_cockpits as custody
-wait = custody._wait_for_exit
-async def observed(boot, pid, birth):
-    print(pid, flush=True)
-    await wait(boot, pid, birth)
-custody._wait_for_exit = observed
+import select
+pidfd = custody._pidfd
+def observed(boot, pid, birth):
+    fd = pidfd(boot, pid, birth)
+    if fd is not None and not select.select([fd], [], [], 0)[0]:
+        print(pid, flush=True)
+    return fd
+custody._pidfd = observed
 async def run():
     await custody.recover(Path(sys.argv[1]))
     await asyncio.gather(*custody._active)
@@ -202,7 +221,12 @@ import os, socket, sys
 from pathlib import Path
 with socket.socket(socket.AF_UNIX) as sock:
     sock.connect(sys.argv[1])
-    sock.sendall(f'{sys.argv[2]} {os.getpid()} {os.environ.get("COCKPIT_OWNER_RECEIPT_DIR", "-")}\\n'.encode())
+    if sys.argv[2] == 'orphan':
+        os.setsid()
+        # The test releases this byte only after the foreground shell has returned.
+        if not sock.recv(1):
+            sys.exit(1)
+    sock.sendall(f'{sys.argv[2]} {os.getppid()} {os.environ.get("COCKPIT_OWNER_RECEIPT_DIR", "-")}\\n'.encode())
     if sock.recv(1):
         sock.sendall(Path('kept').read_bytes())
 """
@@ -216,6 +240,7 @@ with socket.socket(socket.AF_UNIX) as sock:
         env = dict(os.environ, HOME=str(self.home), HERMES_HOME=str(self.home), HERMES_KANBAN_TASK='test',
                    PATH=str(self.home) + os.pathsep + os.environ['PATH'], SHELL='/bin/sh',
                    COCKPIT_OWNER_RECEIPT_DIR=str(assignment.receipts))
+        env.pop('INVOCATION_ID', None)  # Use only subprocesses owned by this fixture.
         with ExitStack() as stack:
             def spawn(code, *args):
                 proc = subprocess.Popen([sys.executable, '-c', code, *args], env=env, stdin=subprocess.PIPE,
@@ -234,9 +259,13 @@ with socket.socket(socket.AF_UNIX) as sock:
             worker.stdin.write('exec ' + shlex.join([sys.executable, str(script), str(self.home / 'ready')]) + '\n')
             worker.stdin.flush()
             jobs = {}
-            for _ in range(2):
+            if foreground:
+                self.assertEqual(worker.stdout.readline().strip(), '7')
+            for _ in range(1 if foreground else 2):
                 sock = stack.enter_context(listener.accept()[0])
                 sock.settimeout(15)
+                if foreground:
+                    sock.sendall(b'r')
                 with sock.makefile('rb') as reader:
                     label, pid, receipt = reader.readline().decode().split()
                 jobs[label] = int(pid), receipt, sock
@@ -254,7 +283,7 @@ with socket.socket(socket.AF_UNIX) as sock:
             pid = int(successor.stdout.readline())
             self.assertIn(pid, job_pids)
             job_sockets = {value[0]: value[2] for value in jobs.values()}
-            for position in range(2):
+            for position in range(len(jobs)):
                 if position:
                     pid = int(successor.stdout.readline())
                 self.assertFalse((self.home / 'closed').exists())
@@ -263,12 +292,37 @@ with socket.socket(socket.AF_UNIX) as sock:
                 self.assertEqual(sock.recv(128), b'still here')
                 sock.close()
             self.assertEqual(successor.wait(timeout=15), 0)
-            self.assertEqual(jobs['direct'][1], str(assignment.receipts))
-            self.assertEqual(jobs['delegated'][1], '-')
+            if foreground:
+                self.assertEqual(jobs['orphan'][1], str(assignment.receipts))
+            else:
+                self.assertEqual(jobs['direct'][1], str(assignment.receipts))
+                self.assertEqual(jobs['delegated'][1], '-')
             self.assertEqual((self.home / 'closed').read_text().splitlines(),
                              ['close-owned', '--receipt-dir', str(assignment.receipts)])
 
+    async def test_managed_gateway_dispatches_closer_in_an_independent_user_scope(self):
+        from tools import process_registry as registry
+        assignment = self.prepare()
+        with (patch.dict(os.environ, INVOCATION_ID='fixture'),
+              patch.object(registry, '_is_supervised_gateway_process', return_value=True),
+              patch.object(registry, '_systemd_run_user_scope_available', return_value=True),
+              patch('shutil.which', return_value='/fixture/systemd-run'),
+              patch.object(asyncio, 'create_subprocess_exec', new_callable=AsyncMock) as spawn):
+            spawn.return_value.wait.return_value = 0
+            await custody._run_close_job(assignment)
+        argv = spawn.await_args.args
+        self.assertEqual(argv[:3], ('/fixture/systemd-run', '--user', '--scope'))
+        self.assertTrue(argv[argv.index('--unit') + 1].startswith('hermes-worker-close-'))
+        self.assertEqual(argv[argv.index('--') + 1:],
+                         (sys.executable, '-m', 'gateway.session_kanban_cockpits', str(assignment.receipts)))
+
     def test_busy_closer_outlives_gateway_and_exit_three_is_kept_for_the_owner(self):
+        self.check_recovered_closer(interrupt_closer=False)
+
+    def test_killed_closer_and_cli_recover_the_same_receipt_and_keep_the_owner_refusal(self):
+        self.check_recovered_closer(interrupt_closer=True)
+
+    def check_recovered_closer(self, *, interrupt_closer):
         from contextlib import ExitStack
         import socket
         from contextlib import closing
@@ -284,6 +338,7 @@ with (home / 'calls').open('a') as calls:
 if (home / 'calls').read_text().count('close-owned') == 1:
     with socket.socket(socket.AF_UNIX) as sock:
         sock.connect(str(home / 'busy'))
+        sock.sendall(str(os.getpgrp()).encode() + b'\\n')
         sock.recv(1)
 print('member retained: unpublished work', flush=True)
 sys.exit(3)
@@ -298,6 +353,7 @@ async def run():
     await asyncio.gather(*custody._active)
 asyncio.run(run())
 """
+        env.pop('INVOCATION_ID', None)  # Use only subprocesses owned by this fixture.
         with ExitStack() as stack:
             listener = stack.enter_context(socket.socket(socket.AF_UNIX))
             listener.bind(str(self.home / 'busy'))
@@ -310,13 +366,23 @@ asyncio.run(run())
                 return proc
             previous = start()
             sock = stack.enter_context(listener.accept()[0])
+            with sock.makefile('rb') as ready:
+                close_group = int(ready.readline())
             previous.kill()
             previous.wait()
+            if interrupt_closer:
+                import signal
+                self.assertNotEqual(close_group, os.getpgrp())
+                os.killpg(close_group, signal.SIGKILL)
+                self.assertEqual(sock.recv(1), b'')
+                self.assertEqual(custody._pending(assignment.root), [assignment])
             successor = start()
-            sock.sendall(b'x')
+            if not interrupt_closer:
+                sock.sendall(b'x')
             self.assertEqual(successor.wait(timeout=15), 0)
             self.assertEqual(start().wait(timeout=15), 0)
-        self.assertEqual((self.home / 'calls').read_text().count('close-owned'), 1)
+        expected = repr(['close-owned', '--receipt-dir', str(assignment.receipts)])
+        self.assertEqual((self.home / 'calls').read_text().splitlines(), [expected] * (2 if interrupt_closer else 1))
         self.assertEqual(custody._pending(assignment.root), [])
         with closing(assignment.connect()) as conn:
             self.assertEqual(conn.execute('SELECT nonce FROM refused').fetchall(), [(assignment.nonce,)])
