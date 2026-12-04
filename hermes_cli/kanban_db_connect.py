@@ -1006,11 +1006,14 @@ def _backfill_legacy_inflight_runs(conn: sqlite3.Connection) -> None:
     UPDATE uses ``current_run_id IS NULL`` as a CAS guard so a racing claim
     can't produce an orphaned row."""
     with write_txn(conn):
+        # A card with run history and no claim has no legacy attempt to reconstruct.
         inflight = conn.execute(
             "SELECT id, assignee, claim_lock, claim_expires, worker_pid, "
             "       max_runtime_seconds, last_heartbeat_at, started_at "
             "FROM tasks "
-            "WHERE status = 'running' AND current_run_id IS NULL"
+            "WHERE status = 'running' AND current_run_id IS NULL "
+            "AND (claim_lock IS NOT NULL OR claim_expires IS NOT NULL OR worker_pid IS NOT NULL "
+            "     OR NOT EXISTS (SELECT 1 FROM task_runs WHERE task_id = tasks.id))"
         ).fetchall()
         for row in inflight:
             started = row["started_at"] or int(time.time())

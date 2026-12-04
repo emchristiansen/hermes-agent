@@ -376,7 +376,7 @@ _SPECS = [
         _arg("--custody", required=True,
              help="What stays in unknown or separate custody (sessions, admissions, the workspace)"),
         _arg("--metadata", help="JSON object of structured facts stored on the bookkeeping run"),
-    ], help="Orchestrator-only: record an already-accepted, stopped blocked/ready card Done with no "
+    ], help="Orchestrator-only: record an already-accepted, unclaimed open card Done with no "
             "cleanup, durably retaining its workspace; writes a bookkeeping run that performed no work"),
     _cmd("schedule", [
         _TASK_ID,

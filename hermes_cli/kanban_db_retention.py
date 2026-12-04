@@ -8,8 +8,8 @@ changed nothing, and ``kanban edit`` cannot change a workspace. Recording the ac
 would have destroyed the workspace whose custody was unknown.
 
 :func:`settle_record_only` records that outcome and performs no cleanup. In one write transaction
-it moves a ``blocked`` or ``ready`` card to ``done``, fenced on its exact latest ended run. It also
-writes a zero-duration bookkeeping run and a ``task_workspace_retentions`` row for the card's
+it moves an unclaimed open card to ``done``, fenced on its exact latest ended run.
+It also writes a zero-duration bookkeeping run and a ``task_workspace_retentions`` row for the card's
 workspace. The bookkeeping run has no profile and says ``performed_work: false``, so the original
 executor's runs are not reattributed and no review is implied. It releases no LSP client, kills no
 tmux session, removes no directory and fires no lifecycle hook. The existing guards stay in force:
@@ -44,9 +44,6 @@ from pathlib import Path
 from typing import Iterator, Optional
 
 RETAINED = "retained"
-# Stopped, accepted cards only. ``review`` keeps its own approval, ``scheduled`` keeps
-# ``settle-delivered``, and ``running``/``todo`` are not stopped accepted work.
-SETTLEABLE_STATUSES = ("blocked", "ready")
 SETTLEMENT_KEY = "record_only_settlement"
 # Completion metadata that ordinary completion turns into file effects or delivery: ``artifacts``
 # is staged and attached (or listed in ``unattached_artifacts``) and promoted to the ``completed``
@@ -251,6 +248,8 @@ def _live_binding(conn: sqlite3.Connection, task_id: str) -> bool:
 def record_only_refusal(conn: sqlite3.Connection, task_id: str, expected_terminal_run: int, *,
                         no_change_reason: str | None = None) -> Optional[str]:
     """Why *task_id* cannot be settled record-only from run *expected_terminal_run*, or None."""
+    from hermes_cli.kanban_db_workspace import _is_terminal_task
+
     task = conn.execute(
         "SELECT status, completion_contract, current_run_id, claim_lock, claim_expires, worker_pid "
         "FROM tasks WHERE id=?", (task_id,),
@@ -260,9 +259,8 @@ def record_only_refusal(conn: sqlite3.Connection, task_id: str, expected_termina
     refusal = _settlement_db_refusal(conn)
     if refusal is not None:
         return refusal
-    if task["status"] not in SETTLEABLE_STATUSES:
-        return (f"status is {task['status']}; record-only settlement takes a stopped "
-                f"{' or '.join(SETTLEABLE_STATUSES)} card")
+    if _is_terminal_task(conn, task_id):
+        return f"status is {task['status']}; record-only settlement requires an open card"
     contract = task["completion_contract"]
     # Eric (2026-12-01, H2): "yes, obviously".
     # A card that needed no code change can close on the record when it records why.
@@ -287,8 +285,7 @@ def settle_record_only(conn: sqlite3.Connection, task_id: str, *, expected_termi
                        accepted_by: str, custody: str, author: str,
                        metadata: Optional[dict] = None,
                        no_change_reason: str | None = None) -> tuple[bool, str]:
-    """Orchestrator-only ``blocked|ready`` -> ``done`` that records an accepted outcome and retains the
-    workspace, with no cleanup effect.
+    """Record an accepted outcome on an unclaimed open card and retain its workspace without cleanup.
 
     *accepted_by* names the acceptance evidence and *custody* the resources whose custody is
     retained, both in the caller's words.
@@ -361,8 +358,8 @@ def _settle_fenced(conn, task_id, expected_terminal_run, result, accepted_by, cu
             settlement["no_change_reason"] = no_change_reason
         cur = conn.execute(
             "UPDATE tasks SET status='done', result=?, completed_at=?, block_kind=NULL, block_recurrences=0 "
-            "WHERE id=? AND status IN ('blocked', 'ready') AND current_run_id IS NULL AND claim_lock IS NULL "
-            "AND claim_expires IS NULL AND worker_pid IS NULL", (result, now, task_id),
+            "WHERE id=? AND status=? AND current_run_id IS NULL AND claim_lock IS NULL "
+            "AND claim_expires IS NULL AND worker_pid IS NULL", (result, now, task_id, row["status"]),
         )
         if cur.rowcount != 1:
             return False, "it changed while being settled; re-read the card", None, None

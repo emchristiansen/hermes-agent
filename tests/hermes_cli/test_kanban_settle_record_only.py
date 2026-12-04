@@ -326,17 +326,17 @@ def test_refuses_a_running_card_with_a_live_claim(env, capsys):
     conn, _, _ = env
     tid, ws = scratch(conn)
     task = kb.claim_task(conn, tid, claimer="dispatcher")
-    assert_refused(capsys, conn, tid, ws, settle_args(tid, task.current_run_id), "status is running")
+    assert_refused(capsys, conn, tid, ws, settle_args(tid, task.current_run_id), "still holds a run or claim")
 
 
-def test_refuses_review_scheduled_and_todo(env, capsys):
+@pytest.mark.parametrize("status", ["done", "archived", "failed", "cancelled"])
+def test_refuses_terminal_card(env, capsys, status):
     conn, _, _ = env
-    for status in ("review", "scheduled", "todo", "done"):
-        tid, ws = scratch(conn, title=status)
-        original = crashed_and_blocked(conn, tid)
-        with kb.write_txn(conn):
-            conn.execute("UPDATE tasks SET status=? WHERE id=?", (status, tid))
-        assert_refused(capsys, conn, tid, ws, settle_args(tid, original), f"status is {status}")
+    tid, ws = scratch(conn, title=status)
+    original = crashed_and_blocked(conn, tid)
+    with kb.write_txn(conn):
+        conn.execute("UPDATE tasks SET status=? WHERE id=?", (status, tid))
+    assert_refused(capsys, conn, tid, ws, settle_args(tid, original), f"status is {status}")
 
 
 @pytest.mark.parametrize("reason_args", [(), ("--no-change-reason", "  ")])
@@ -348,10 +348,15 @@ def test_refuses_a_pr_completion_contract_without_a_reason(env, capsys, reason_a
                    "requires a non-empty --no-change-reason")
 
 
-def test_settles_a_pr_completion_contract_with_a_reason(env, capsys):
+@pytest.mark.parametrize("status", ["scheduled", "ready", "blocked", "triage", "todo", "review", "running"])
+def test_settles_an_unclaimed_open_card_with_a_no_change_reason(env, capsys, status):
     conn, _, _ = env
     tid, ws = scratch(conn, completion_contract="o/r")
-    original = crashed_and_blocked(conn, tid)
+    original = kb.claim_task(conn, tid, claimer="dispatcher").current_run_id
+    assert kb.schedule_task(conn, tid, expected_run_id=original, reason="awaiting settlement")
+    assert kb.get_task(conn, tid).status == "scheduled"
+    with kb.write_txn(conn):
+        conn.execute("UPDATE tasks SET status=? WHERE id=?", (status, tid))
     before = tree(ws)
     reason = "The existing regression test already verifies the requested behavior."
 
@@ -363,6 +368,7 @@ def test_settles_a_pr_completion_contract_with_a_reason(env, capsys):
     assert tree(ws) == before
     _, runs, events, retentions = image(conn, tid)
     settlement = json.loads(runs[-1]["metadata"])[kbr.SETTLEMENT_KEY]
+    assert settlement["from_status"] == status
     assert settlement["no_change_reason"] == reason
     assert json.loads(events[-1]["payload"])["settlement"] == settlement
     assert json.loads(retentions[0]["settlement"]) == settlement
