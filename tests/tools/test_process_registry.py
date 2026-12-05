@@ -2577,42 +2577,32 @@ class TestSystemdCgroupIsolation:
         assert "DBUS_SESSION_BUS_ADDRESS" not in os.environ
 
     @pytest.mark.platforms("linux")
-    def test_scoped_spawn_lost_user_bus_honours_configured_runtime_dir(self, monkeypatch, request):
-        """The lost-bus check must derive from the env the worker was spawned with: when the bus
-        lives under a configured ``XDG_RUNTIME_DIR`` (not ``/run/user/<uid>``), an unrelated wrapper
-        exit is not a lost bus and must not flip the cached scope verdict to unscoped dispatch."""
-        import socket
-        import tempfile
-
+    def test_scoped_spawn_lost_user_bus_unrelated_exit_reprobes(self, monkeypatch):
         import tools.process_registry as pr
 
-        runtime_dir = pr.Path(tempfile.mkdtemp(prefix="hbus-", dir="/tmp"))
-        runtime_dir.chmod(0o700)
-        bus_path = runtime_dir / "bus"
-        bus_socket = socket.socket(socket.AF_UNIX)
-        bus_socket.bind(str(bus_path))
-
-        def _cleanup():
-            bus_socket.close()
-            bus_path.unlink(missing_ok=True)
-            runtime_dir.rmdir()
-
-        request.addfinalizer(_cleanup)
-
+        spawn_env = {"DBUS_SESSION_BUS_ADDRESS": "unix:abstract=hermes-test"}
         monkeypatch.setattr(pr, "_default_user_runtime_dir", lambda: pr.Path("/nonexistent/run/user/0"))
         monkeypatch.setattr(pr, "_SYSTEMD_SCOPE_AVAILABLE", True)
         monkeypatch.setattr(pr, "_SYSTEMD_SCOPE_PROBED_AT", pr.time.monotonic())
-        spawn_env = pr.systemd_user_bus_env({"XDG_RUNTIME_DIR": str(runtime_dir)})
-        assert spawn_env["DBUS_SESSION_BUS_ADDRESS"] == f"unix:path={bus_path}"
+        monkeypatch.setattr(pr, "_is_supervised_gateway_process", lambda: True)
+        monkeypatch.setenv("INVOCATION_ID", "test")
+        monkeypatch.setenv("DBUS_SESSION_BUS_ADDRESS", spawn_env["DBUS_SESSION_BUS_ADDRESS"])
+        monkeypatch.delenv("XDG_RUNTIME_DIR", raising=False)
+        monkeypatch.setattr("shutil.which", lambda name: "/usr/bin/systemd-run")
+        probes = []
 
-        assert pr.scoped_spawn_lost_user_bus(spawn_env) is False
-        assert pr._SYSTEMD_SCOPE_AVAILABLE is True
+        def probe(argv, **kwargs):
+            probes.append(kwargs["env"]["DBUS_SESSION_BUS_ADDRESS"])
+            return subprocess.CompletedProcess(argv, 0)
 
-        # Same spawn env, bus actually gone: now it is a lost bus and the verdict flips.
-        bus_socket.close()
-        bus_path.unlink()
-        assert pr.scoped_spawn_lost_user_bus(spawn_env) is True
-        assert pr._SYSTEMD_SCOPE_AVAILABLE is False
+        monkeypatch.setattr(subprocess, "run", probe)
+        assert not pr.scoped_spawn_unavailable(spawn_env, 127, b"Failed to execute cron worker")
+        assert pr._systemd_scope_cached() is None
+        dispatch = pr.restart_safe_gateway_child_argv(
+            ["worker"], unit_suffix="test", require_restart_safe_scope=True,
+        )
+        assert dispatch.mode == "scoped"
+        assert probes == [spawn_env["DBUS_SESSION_BUS_ADDRESS"]]
 
     @pytest.mark.platforms("linux")
     def test_probe_succeeds_without_bin_true(self, monkeypatch):
@@ -2643,6 +2633,9 @@ class TestSystemdCgroupIsolation:
         b"Failed to connect to user bus: Connection refused",
         b"Failed to connect to user scope bus via local transport: No such file or directory",
         b"Failed to start transient scope unit: Access denied",
+        b"Failed to connect to user scope bus via local transport: "
+        b"$DBUS_SESSION_BUS_ADDRESS and $XDG_RUNTIME_DIR not defined "
+        b"(consider using --machine=<user>@.host --user to connect to bus of other user)",
     ])
     def test_slow_or_inconclusive_probe_keeps_dispatch_scoped(self, monkeypatch, scope_failure):
         import tools.process_registry as pr

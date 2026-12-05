@@ -263,15 +263,28 @@ _SYSTEMD_SCOPE_OPERATION = b"Failed to start transient scope unit"
 _SYSTEMD_BUS_ENDPOINT_ERRORS = (b"No such file or directory", b"Connection refused")
 # D-Bus AccessDenied and EACCES explicitly refuse the attempted operation.
 _SYSTEMD_PERMISSION_ERRORS = (b"Access denied", b"Permission denied")
+# systemd-run 260.5: env -u DBUS_SESSION_BUS_ADDRESS -u XDG_RUNTIME_DIR systemd-run --user --scope /bin/sh -c 'exit 0'.
+_SYSTEMD_USER_BUS_UNADDRESSED = (
+    b"$DBUS_SESSION_BUS_ADDRESS and $XDG_RUNTIME_DIR not defined "
+    b"(consider using --machine=<user>@.host --user to connect to bus of other user)"
+)
 
 
-def _scope_probe_refused(detail: bytes) -> bool:
+def _failed_scope_outcome(returncode: int, stderr: bytes) -> _ScopeProbeOutcome:
+    """Only an explicit refusal from a normally exited wrapper establishes unavailability."""
+    if returncode <= 0:
+        return _ScopeProbeOutcome.UNDECIDED
+    detail = stderr.strip()
     operation, _, cause = detail.partition(b": ")
     if operation == _SYSTEMD_SCOPE_OPERATION:
-        return cause in _SYSTEMD_PERMISSION_ERRORS
-    # systemd may qualify the bus operation with its transport.
-    return (operation.removesuffix(b" via local transport") in _SYSTEMD_BUS_OPERATIONS
-            and cause in _SYSTEMD_BUS_ENDPOINT_ERRORS + _SYSTEMD_PERMISSION_ERRORS)
+        refused = cause in _SYSTEMD_PERMISSION_ERRORS
+    else:
+        # systemd may qualify the bus operation with its transport.
+        refused = (
+            operation.removesuffix(b" via local transport") in _SYSTEMD_BUS_OPERATIONS
+            and cause in (*_SYSTEMD_BUS_ENDPOINT_ERRORS, *_SYSTEMD_PERMISSION_ERRORS, _SYSTEMD_USER_BUS_UNADDRESSED)
+        )
+    return _ScopeProbeOutcome.UNAVAILABLE if refused else _ScopeProbeOutcome.UNDECIDED
 
 
 def _probe_systemd_user_scope() -> _ScopeProbeOutcome:
@@ -299,9 +312,7 @@ def _probe_systemd_user_scope() -> _ScopeProbeOutcome:
         if result.returncode == 0:
             return _ScopeProbeOutcome.AVAILABLE
         detail = (result.stderr or b"").strip()
-        if result.returncode < 0 or not detail:
-            return _ScopeProbeOutcome.UNDECIDED
-        if _SYSTEMD_RUN_NO_EXPAND and detail in (
+        if result.returncode > 0 and _SYSTEMD_RUN_NO_EXPAND and detail in (
             b"systemd-run: unrecognized option '--expand-environment=no'",
             os.fsencode(binary) + b": unrecognized option '--expand-environment=no'",
         ):
@@ -309,9 +320,7 @@ def _probe_systemd_user_scope() -> _ScopeProbeOutcome:
             _SYSTEMD_RUN_NO_EXPAND = False
             continue
         logger.debug("systemd scope probe failed (rc=%s): %s", result.returncode, detail)
-        if _scope_probe_refused(detail):
-            return _ScopeProbeOutcome.UNAVAILABLE
-        return _ScopeProbeOutcome.UNDECIDED
+        return _failed_scope_outcome(result.returncode, detail)
 
 
 def _systemd_run_user_scope_available() -> bool:
@@ -422,25 +431,26 @@ class GatewayChildDispatch(NamedTuple):
     argv: list[str]
 
 
-def scoped_spawn_lost_user_bus(spawn_env: dict[str, str]) -> bool:
-    """After a ``systemd-run --user --scope`` wrapper exits before its child could start: True
-    when the user bus is gone (:func:`systemd_user_bus_env` derives nothing), in which case the
-    cached True verdict is replaced so the next dispatch re-probes and degrades instead of
-    consuming another occurrence on the same dead wrapper (#110803).
+def _user_bus_address(env: dict[str, str]) -> tuple[Optional[str], Optional[str]]:
+    """The explicit bus address takes precedence over the runtime-directory default."""
+    if address := env.get("DBUS_SESSION_BUS_ADDRESS"):
+        return (address, None)
+    return (None, env.get("XDG_RUNTIME_DIR"))
 
-    *spawn_env* is the environment the wrapper was launched with: re-deriving from it (minus the
-    bus address it carried) honours a configured ``XDG_RUNTIME_DIR`` exactly as the spawn did, so
-    an unrelated wrapper exit on a host whose bus lives outside ``/run/user/<uid>`` is not
-    misread as a lost bus."""
+
+def scoped_spawn_unavailable(spawn_env: dict[str, str], returncode: int, stderr: bytes) -> bool:
+    """Reconcile a pre-ack exit with the gateway probe cache using the wrapper's own evidence."""
     global _SYSTEMD_SCOPE_AVAILABLE, _SYSTEMD_SCOPE_PROBED_AT
-    base_env = dict(spawn_env)
-    base_env.pop("DBUS_SESSION_BUS_ADDRESS", None)
-    if "DBUS_SESSION_BUS_ADDRESS" in systemd_user_bus_env(base_env):
-        return False
+    refused = _failed_scope_outcome(returncode, stderr) is _ScopeProbeOutcome.UNAVAILABLE
     with _SYSTEMD_SCOPE_PROBE_LOCK:
-        _SYSTEMD_SCOPE_AVAILABLE = False
-        _SYSTEMD_SCOPE_PROBED_AT = time.monotonic()
-    return True
+        # A refusal applies only to the bus that the failed wrapper actually addressed.
+        # Other endpoints and unrelated exits need a fresh probe at the next dispatch.
+        if refused and _user_bus_address(spawn_env) == _user_bus_address(systemd_user_bus_env()):
+            _SYSTEMD_SCOPE_AVAILABLE = False
+            _SYSTEMD_SCOPE_PROBED_AT = time.monotonic()
+        else:
+            _SYSTEMD_SCOPE_AVAILABLE = None
+    return refused
 
 
 def restart_safe_gateway_child_argv(

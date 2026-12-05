@@ -284,12 +284,13 @@ def _stub_external_worker_launch(scheduler, monkeypatch):
     return spawned, payloads, handoff, get
 
 
-def test_scoped_wrapper_exit_without_user_bus_names_the_cause_and_invalidates_probe(
-    tmp_path, monkeypatch
-):
-    """#110803: a stale True scope verdict wraps the worker in ``systemd-run --user --scope``
-    after the user bus vanished; the wrapper exits 1 with no child. The job error must name the
-    missing bus (not a bare exit code) and the cached verdict must flip so the next fire re-probes."""
+@pytest.mark.parametrize(("detail", "probe_address", "cached"), [
+    (b"Failed to connect to user bus: Connection refused", "unix:abstract=hermes-test", False),
+    (b"Failed to connect to user bus: Connection refused", "unix:abstract=another-bus", None),
+    (b"Failed to execute worker: No such file or directory", "unix:abstract=hermes-test", None),
+])
+def test_scoped_wrapper_exit_classifies_its_own_diagnostic(tmp_path, monkeypatch, detail, probe_address, cached):
+    """An early exit on an explicit bus invalidates the cached success; only a refusal caches False."""
     from cron import scheduler
     import tools.process_registry as pr
     from tools.process_registry import GatewayChildDispatch
@@ -309,15 +310,23 @@ def test_scoped_wrapper_exit_without_user_bus_names_the_cause_and_invalidates_pr
         def poll(self):
             return 1
 
-    monkeypatch.setattr(scheduler.subprocess, "Popen", lambda *a, **k: DeadWrapper())
-    # Bus gone: systemd_user_bus_env derives nothing.
-    monkeypatch.setattr(pr, "systemd_user_bus_env", lambda base_env=None: dict(base_env or {}))
+    address = "unix:abstract=hermes-test"
+
+    def spawn(*args, **kwargs):
+        assert kwargs["env"]["DBUS_SESSION_BUS_ADDRESS"] == address
+        os.write(kwargs["stderr"], detail)
+        return DeadWrapper()
+
+    monkeypatch.setattr(scheduler.subprocess, "Popen", spawn)
+    monkeypatch.setattr(pr, "systemd_user_bus_env", lambda base_env=None: {
+        **(base_env or {}), "DBUS_SESSION_BUS_ADDRESS": probe_address if base_env is None else address,
+    })
     monkeypatch.setattr(pr, "_SYSTEMD_SCOPE_AVAILABLE", True)
     monkeypatch.setattr(pr, "_SYSTEMD_SCOPE_PROBED_AT", pr.time.monotonic())
 
-    with pytest.raises(RuntimeError, match="user D-Bus session .* disappeared"):
+    with pytest.raises(RuntimeError, match=detail.decode()):
         scheduler._launch_external_cron_worker(job)
-    assert pr._SYSTEMD_SCOPE_AVAILABLE is False
+    assert pr._SYSTEMD_SCOPE_AVAILABLE is cached
 
 
 def test_launch_external_worker_treats_a_routed_fire_as_multiplexed(tmp_path, monkeypatch):
