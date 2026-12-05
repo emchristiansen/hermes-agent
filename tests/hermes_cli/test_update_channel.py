@@ -125,15 +125,15 @@ class TestResolve:
         ('self', None, None, 'canary', 'canary'),
         ('self', None, None, 'yolo', 'yolo'),
         ('electron-updater', 'v1.2.3', None, None, 'stable'),
-        ('electron-updater', 'v1.2.3+canary.20260819T171926Z', None, 'stable', 'canary'),
-        ('app-installer', 'v1.2.3+canary.20260819T171926Z', None, None, 'canary'),
-        ('microsoft-store', 'v1.2.3+canary.20260819T171926Z', None, None, 'canary'),
+        ('electron-updater', 'canary.20260819T171926Z-v1.2.3', None, 'stable', 'canary'),
+        ('app-installer', 'canary.20260819T171926Z-v1.2.3', None, None, 'canary'),
+        ('microsoft-store', 'canary.20260819T171926Z-v1.2.3', None, None, 'canary'),
         ('electron-updater', 'v1.2.3-canary.20260818', None, None, 'stable'),
         ('electron-updater', None, None, 'canary', 'stable'),
         ('external', 'v1.2.3', 'bundled', 'main', 'stable'),
         ('external', 'v1.2.3', 'light', 'main', 'stable'),
-        ('external', 'v1.2.4+canary.20260911T125822Z', 'bundled', 'main', 'canary'),
-        ('external', 'v1.2.4+canary.20260911T125822Z', 'light', 'main', 'canary'),
+        ('external', 'canary.20260911T125822Z-v1.2.4', 'bundled', 'main', 'canary'),
+        ('external', 'canary.20260911T125822Z-v1.2.4', 'light', 'main', 'canary'),
     ])
     def test_channel_policy(self, tmp_path, mechanism, tag, payload, record, expected):
         if mechanism is not None:
@@ -361,7 +361,7 @@ class TestSetChannelCLI:
         from hermes_cli.main import cmd_update
 
         self._home(tmp_path, monkeypatch)
-        _stamp(tmp_path, "self", "v0.28.0+canary.20260818T000000Z")
+        _stamp(tmp_path, "self", "canary.20260818T000000Z-v0.28.0")
         with pytest.raises(SystemExit) as exc:
             cmd_update(self._args(set_channel="stable"))
         assert exc.value.code == 0
@@ -390,3 +390,17 @@ def test_doctor_channel_records_are_read_only(tmp_path, monkeypatch, kind, expec
     assert [(key, reason) for key, _, reason in stale_channel_records(config)] == (
         [(key, expected)] if expected else [])
     assert config == before
+
+
+def test_a_nix_store_install_with_an_external_updater_reads_the_stable_channel(tmp_path):
+    """A checkout-less Nix store tree has no origin; its notifications follow stable, not main."""
+    root = tmp_path / "nix-store-tree"
+    root.mkdir()
+    (root / "install-stamp.json").write_text(json.dumps({
+        "schemaVersion": 2, "distribution": "nix", "updateMechanism": "external",
+    }))
+    assert default_channel(root) == CHANNEL_STABLE
+    assert resolve_update_channel({}, root) == CHANNEL_STABLE
+    other = tmp_path / "other-external"
+    _stamp(other, "external")
+    assert default_channel(other) == CHANNEL_MAIN

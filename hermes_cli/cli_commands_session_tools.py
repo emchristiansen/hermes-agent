@@ -80,9 +80,14 @@ def _lines(text: str, pad: str = "  ") -> list:
     return [f"{pad}{line}" if line else "" for line in text.splitlines()]
 
 
+def _summarize_paths(paths, limit: int = 5) -> str:
+    """``a, b, c (+N more)`` for a list of paths."""
+    more = _t("shared.more_suffix", count=len(paths) - limit) if len(paths) > limit else ""
+    return ", ".join(paths[:limit]) + more
+
+
 def _rollback_kept(result: dict) -> None:
     """The kept / not-removed path lines of a restore result (in-process CLI and gateway client alike)."""
-    from hermes_cli.cli_commands_mixin import _summarize_paths
     if skipped := result.get("skipped_user_edits"):
         _pr(*_lines(_gt("rollback.kept_user_edits", files=_summarize_paths(skipped))))
     if oversize := result.get("skipped_oversize"):
@@ -107,14 +112,14 @@ class CLICommandsSessionToolsMixin:
     # ---- /rollback chat undo --------------------------------------------------------------
     @staticmethod
     def _checkpoint_taken_at(cwd, commit):
-        from tools.checkpoint_undo_hint import checkpoint_taken_at
+        from agent.checkpoints.undo_hint import checkpoint_taken_at
         return checkpoint_taken_at(cwd, commit)
 
     def _rollback_chat_turn(self, taken) -> None:
         """Main's whole-tree ``/rollback`` also undoes the newest chat turn, but only one that made or followed
         the checkpoint taken at ``taken``: after ``/undo`` removed that turn, the turns the user kept stay."""
         from hermes_cli.cli_session_mixin import _user_turn_indices
-        from tools.checkpoint_undo_hint import rollback_rewinds_newest_turn
+        from agent.checkpoints.undo_hint import rollback_rewinds_newest_turn
         history = self.conversation_history
         if history and rollback_rewinds_newest_turn(history, _user_turn_indices(history), taken):
             self.undo_last(prefill=False)

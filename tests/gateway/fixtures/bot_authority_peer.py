@@ -88,11 +88,14 @@ def probe(base):
             assert 'result' in await rpc(observer, 'session.resume', session_id=sid)
             retry = await rpc(observer, 'bot_relay.deliver', **params)
             assert 'result' in retry, retry
-            assert retry['result']['status'] == 'queued', retry
+            # Fork: every message steers (Eric 2026-11-04, gateway/session_busy_ingress.py): a Bot Chat delivery
+            # admitted while the held claim runs is handed to it (row terminal/'steering', reported 'claimed'
+            # by session_bot); one no boundary reads goes back to its queue place.
+            assert retry['result']['status'] in ('queued', 'claimed'), retry
             conflict = await rpc(observer, 'bot_relay.deliver', **{**params, 'message': 'CHANGED'})
             assert conflict['error']['message'] == 'admission_conflict', conflict
             bot = [r for r in rows() if 'BOT_DM_ONCE' in r['payload_json']]
-            assert len(bot) == 1 and bot[0]['target_session_id'] == sid and bot[0]['status'] == 'queued', bot
+            assert len(bot) == 1 and bot[0]['target_session_id'] == sid and (bot[0]['status'], bot[0]['outcome']) in {('queued', None), ('terminal', 'steering')}, bot
             changed = await rpc(observer, 'bot_relay.deliver', **{**params, 'author': {'id': 'other'}})
             assert changed['error']['message'] == 'admission_conflict', changed
             assert json.loads(bot[0]['payload_json'])['local_automation_v1']['turn_author'] == params['author']
@@ -113,12 +116,13 @@ def probe(base):
         return sid
 
     try:
-        with daemon(root, home, env, barrier=False) as (proc, desc):
+        # The legacy tickets below land after the owner's clean scan: see bot_legacy_rescan_daemon.py.
+        with daemon(root, home, env, barrier=True, fixture='bot_legacy_rescan_daemon.py') as (proc, desc):
             try:
                 sid = asyncio.run(run(desc))
                 print(json.dumps({'ordinary_daemon_pid': proc.pid}))
             except BaseException:
-                print((home / 'restart.log').read_text()[-10000:], file=sys.stderr)
+                print((home / 'first.log').read_text()[-10000:], file=sys.stderr)
                 raise
         # Model the exact post-settlement/pre-mailbox-publication crash boundary.
         # Keep the actual admission/result, remove only the derivative reply receipt.

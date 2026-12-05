@@ -133,11 +133,12 @@ class Peer(BaseHTTPRequestHandler):
 server = ThreadingHTTPServer(("127.0.0.1", 0), Peer)
 threading.Thread(target=server.serve_forever, daemon=True).start()
 from run_agent import AIAgent
-from hermes_state import SessionDB
+from persistence.conversation.messages import TranscriptRead, TranscriptView
 from gateway.session import SessionStore, AsyncSessionStore, SessionSource
 from gateway.config import GatewayConfig, Platform
 from gateway.platforms.event import MessageEvent
 from gateway.run import GatewayRunner
+from persistence_assembly import open_persistence, open_persistence_reader, profile_scope
 
 
 import gateway.run as gateway_run
@@ -199,16 +200,43 @@ original_load = runner.session_store.load_transcript
 
 
 raw_reads = []
-original_get_messages = SessionDB.get_messages
+# Fork home guidance (agent/home_guidance.py, fork-only): an agent built for a session with no stored prompt reads
+# the conversation's live and compaction-summarized rows (``stored_messages``, DISPLAY view) to decide whether the
+# conversation continues. That deliberate read is the fork's, not the failure writer's, so it is not counted here.
+import threading
+import agent.home_guidance as home_guidance
+
+_guidance_read = threading.local()
+_stored_messages = home_guidance.stored_messages
 
 
-def observed_get_messages(self, session_id, *args, **kwargs):
-    if kwargs.get("include_inactive") or kwargs.get("include_compacted") or any(args[:2]):
-        raw_reads.append(session_id)
-    return original_get_messages(self, session_id, *args, **kwargs)
+def guidance_stored_messages(db, session_id):
+    _guidance_read.active = True
+    try:
+        return _stored_messages(db, session_id)
+    finally:
+        _guidance_read.active = False
 
 
-SessionDB.get_messages = observed_get_messages
+home_guidance.stored_messages = guidance_stored_messages
+
+
+def observed(read):
+    """``read`` noting every read past the live rows (rewound or compaction-archived rows)."""
+    def observed_read(self, session_id, *args, **kwargs):
+        request = kwargs.get("request", args[0] if args else None)
+        if (request is not None and request.view is not TranscriptView.ACTIVE
+                and not getattr(_guidance_read, "active", False)):
+            raw_reads.append(session_id)
+        return read(self, session_id, *args, **kwargs)
+    return observed_read
+
+
+# The message repository class of the store the gateway opens: every transcript read goes through it.
+MessageRepository = type(open_persistence(profile_scope()).messages)
+read_transcript = MessageRepository.read_transcript
+MessageRepository.read_transcript = observed(read_transcript)
+MessageRepository.read_conversation = observed(MessageRepository.read_conversation)
 
 
 def controlled_load(session_id, **kwargs):
@@ -226,16 +254,11 @@ sid = entry.session_id
 
 
 def rows():
-    with sqlite3.connect(HOME / "state.db") as conn:
-        conn.row_factory = sqlite3.Row
-        return [
-            dict(row)
-            for row in conn.execute(
-                "SELECT id,role,content,platform_message_id,timestamp,display_metadata,active,compacted FROM messages "
-                "WHERE session_id=? ORDER BY id",
-                (sid,),
-            )
-        ]
+    # The unobserved read_transcript: the probe's own read of every row is not a read past the live rows.
+    with open_persistence_reader(HOME / "state.db") as store:
+        stored = read_transcript(store.messages, sid, TranscriptRead(view=TranscriptView.ALL))
+    keys = ("id", "role", "content", "platform_message_id", "timestamp", "display_metadata", "active", "compacted")
+    return [{key: wire[key] for key in keys} for wire in (row.as_wire_row() for row in stored)]
 
 
 async def main():
@@ -345,7 +368,7 @@ async def main():
             )
         )
     users = [r for r in rows() if r["role"] == "user" and r["active"]]
-    markers = [json.loads(r["display_metadata"] or "{}").get("gateway_input_owner") for r in users]
+    markers = [(r["display_metadata"] or {}).get("gateway_input_owner") for r in users]
     observations.append(dict(
         text="durable marker propagation", reached=bool(users),
         pass_=all(isinstance(m, str) and m for m in markers) and len(set(markers)) == len(markers)

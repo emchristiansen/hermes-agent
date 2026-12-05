@@ -109,6 +109,9 @@ def _install_fake_tools_package():
     )
     sys.modules["agent.credential_persistence"] = types.SimpleNamespace(
         sanitize_borrowed_credential_payload=lambda entry, provider_id=None: entry,
+        # Fork: terminal_tool imports tools.output_control, whose budget chain reaches
+        # agent.model_metadata_memo_keys (from agent.credential_persistence import fingerprint_secret_value).
+        fingerprint_secret_value=lambda value: None,
     )
 
     # Stubs for the browser-provider plugin layer introduced in PR #25214.

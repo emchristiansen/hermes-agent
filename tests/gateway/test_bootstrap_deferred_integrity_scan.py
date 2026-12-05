@@ -41,10 +41,9 @@ def _startup(monkeypatch, tmp_path):
         def __init__(self, config):
             from gateway.session import SessionStore
             from hermes_constants import get_hermes_home
-            from hermes_state import SessionDB
+            from persistence_assembly import open_persistence, profile_scope
             self.session_store = SessionStore(get_hermes_home() / "sessions", config)
-            self._session_db = SessionDB(get_hermes_home() / "state.db")
-            self.session_store._db = self._session_db
+            self._session_db = self.persistence = open_persistence(profile_scope())
             self._draining = False
             self._running = False
             self._closed = False
@@ -67,7 +66,7 @@ def _startup(monkeypatch, tmp_path):
             if not self._closed:
                 self._closed = True
                 self.session_store.close_all_db_handles()
-                self._session_db.close()
+                self.persistence.close()
 
     real_spawn = memory_provider.spawn_context_thread
 
@@ -104,6 +103,11 @@ def _startup(monkeypatch, tmp_path):
     from gateway import host_rendezvous as hr
     hr.release_host_lock(hr.ROLE_GATEWAY)
     hr.clear_record(hr.ROLE_GATEWAY)
+    # start_gateway's cleanup retains the profile reservation until a stop reports its stores closed
+    # (SH-01 STARTUP-01); this fake runner's stop never does, so drop the process-wide retention.
+    from gateway.runtime_ownership import process_ownership
+    process_ownership.stores_closed()
+    process_ownership.close()
 
 
 @pytest.mark.asyncio

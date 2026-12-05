@@ -3,7 +3,10 @@ import type { TranslationOverrides } from './define-locale'
 export const arChat = {
   composer: {
     message: 'الرسالة',
-    wakingProfile: profile => `جار إيقاظ ${profile}`,
+    switchingProfile: profile => `جارٍ التبديل إلى ${profile}…`,
+    switchingProfileSlow: 'لا يزال الاتصال جاريًا. الرسائل التي ترسلها الآن ستنتظر ثم تُرسل إلى هذا الوكيل.',
+    switchProfileFailed: profile => `تعذّر التبديل إلى ${profile}`,
+    willSendTo: profile => `سيُرسل إلى ${profile}`,
     placeholderStarting: 'جار بدء Hermes...',
     placeholderReconnecting: 'جار إعادة الاتصال...',
     placeholderFollowUp: 'اكتب متابعة...',
@@ -142,6 +145,13 @@ export const arChat = {
     queueDelete: 'حذف من الطابور',
     queueStuckTitle: 'لم تُرسل الرسالة في قائمة الانتظار',
     queueStuckBody: 'ظل دور في قائمة الانتظار يفشل في الإرسال. ما زال في قائمة الانتظار — حاول إرساله مرة أخرى.',
+    correctionUnconfirmedTitle: 'لم يُؤكَّد التصحيح',
+    correctionUnconfirmedBody:
+      'ربما وصل بالفعل إلى التشغيل. يُعاد إرساله تلقائيًا كالتصحيح نفسه حتى يؤكده التشغيل؛ و«أرسل مرة أخرى» يرسله الآن. لا بأس بالتكرار.',
+    correctionSendAgain: 'أرسل مرة أخرى',
+    correctionNotSentTitle: 'لم يُرسَل التصحيح',
+    correctionNotSentBody:
+      'لم يُرسَل، وبقيت مسودتك الحالية كما هي. نصه أدناه؛ أرسله بنفسك مرة أخرى إن كان لا يزال صالحًا.',
     queueDroppedTitle: 'تم إسقاط عنصر قائمة الانتظار',
     queueDroppedBody:
       'أُسقط هذا العنصر في الخلفية لأن جلسته تعذّر استئنافها بعد محاولات متكررة. بقية قائمة الانتظار لم تتأثر.',

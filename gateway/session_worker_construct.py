@@ -6,7 +6,10 @@ worker must never reload the profile), so the owner resolves them per turn, mode
 and they ride the hydrated request beside ``turn_v1``. The child validates the closed shape.
 """
 import json
+import logging
 from pathlib import Path
+
+logger = logging.getLogger(__name__)
 
 KEYS = frozenset({'fallback_model', 'ephemeral_system_prompt', 'prefill_messages'})
 
@@ -84,6 +87,10 @@ class _PrefillPublication:
     def read(self):
         """This attempt's snapshot, read by its commit before the transaction (off the owner loop)."""
         self.box = (_read_prefill(self.authority, self.policy),)
+
+    def hold(self):
+        """Hold this attempt's snapshot before its write, unless the session already has one."""
+        _held_prefill(self.authority).setdefault(self.session_id, self.box)
 
     def publish(self):
         _held_prefill(self.authority)[self.session_id] = self.box
@@ -191,7 +198,7 @@ def route_runtime(policy, frozen, model, key, *, fallback=True):
 
 
 def worker_route(policy, construct):
-    """Child side: the ``api_key`` / ``base_url`` / ``api_mode`` overrides for the worker's agent, resolved
+    """Child side: the ``api_key`` / ``base_url`` / ``api_mode`` / ``credential_pool`` of the worker's agent, resolved
     as the in-process turn resolves its route (``route_runtime`` with the launch key, if one was bound),
     from this process's profile home (its HERMES_HOME and ``.env``). The frozen ``model.base_url`` alone
     is not the route: a per-model api_mode (opencode-go Responses models) and a resolved endpoint
@@ -216,8 +223,18 @@ def worker_route(policy, construct):
     if (api_mode == 'chat_completions' and runtime.get('provider') != 'custom'
             and not (frozen.get('model') or {}).get('api_mode')):
         api_mode = None
+    # The pool the key was picked from comes with it, as in the in-process turn: without it the worker's
+    # agent can never refresh or rotate. A bound launch key is the user's choice, never swapped for a pooled one.
+    pool = None if construct['api_key'] else runtime.get('credential_pool')
+    # One line at worker start says whether the worker can rotate: the pool attached and its entry count, or why not.
+    if pool is not None:
+        logger.info("managed worker: credential pool %s attached, %d entries", pool.provider, len(pool.entries()))
+    elif construct['api_key']:
+        logger.info("managed worker: no credential pool, a bound launch key is used as is")
+    else:
+        logger.info("managed worker: no credential pool for provider %s", runtime.get('provider'))
     return {'api_key': construct['api_key'] or runtime.get('api_key'), 'base_url': runtime.get('base_url'),
-            'api_mode': api_mode}
+            'api_mode': api_mode, 'credential_pool': pool}
 
 
 def checkpoint_agent_kwargs(config):

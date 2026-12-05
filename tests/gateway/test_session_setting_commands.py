@@ -130,8 +130,10 @@ def test_local_session_settings_run_the_messaging_handlers_and_read_back_through
     assert saved['agent']['reasoning_effort'] == 'low'
     assert out['get reset']['value'] == 'low', out['get reset']
     # /busy: saved like the messaging handler and applied to this session.
-    assert '`queue`' in out['busy queue'] and out['get busy']['value'] == 'queue', out
-    assert '`queue`' in out['busy'] and saved['display']['busy_input_mode'] == 'queue', out['busy']
+    # The saved setting is kept, but the session reports ``steer`` (Eric, 2026-11-04: every message steers;
+    # gateway/session_setting_commands.py session_busy_mode).
+    assert '`queue`' in out['busy queue'] and out['get busy']['value'] == 'steer', out
+    assert '`steer`' in out['busy'] and saved['display']['busy_input_mode'] == 'queue', out['busy']
     # /verbose: no messaging opt-in gate; cycles this session's mode (all -> verbose -> off).
     assert out['verbose before']['value'] == 'all'
     assert 'VERBOSE' in out['verbose'] and out['get verbose']['value'] == 'verbose', out

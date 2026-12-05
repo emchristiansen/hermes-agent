@@ -9,6 +9,7 @@ import sys
 
 import pytest
 
+from agent.runtime_session_store import receipt_budget_s
 from tests.gateway.fixtures.local_recovery_probe import daemon, rpc, websocket
 
 
@@ -31,11 +32,11 @@ def test_worker_survives_owner_restart_without_repeating_tool(tmp_path):
     with (tmp_path / 'worker.log').open('w+') as log:
         worker = subprocess.Popen([sys.executable, str(root / 'tests/gateway/fixtures/persistence_worker.py')],
             cwd=root, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log, text=True)
-        def command(op, **params):
+        def command(op, _patience=30, **params):
             worker.stdin.write(json.dumps({'op': op, **params}) + '\n')
             worker.stdin.flush()
             import select
-            assert select.select([worker.stdout], [], [], 30)[0], 'worker response timeout'
+            assert select.select([worker.stdout], [], [], _patience)[0], 'worker response timeout'
             raw = worker.stdout.readline()
             log.flush(); log.seek(0)
             assert raw, log.read()
@@ -59,7 +60,9 @@ def test_worker_survives_owner_restart_without_repeating_tool(tmp_path):
                     assert db.execute('SELECT COUNT(*) FROM messages WHERE session_id=?', (sid,)).fetchone()[0] == 3
                     assert db.execute('SELECT input_tokens FROM sessions WHERE id=?', (sid,)).fetchone()[0] == 11
                 owner.kill(); owner.wait(timeout=10)
-                outage = command('outage')
+                # Fork 9a365ad716 (runs 440-446): a worker redials an owner it cannot reach, before sending,
+                # for receipt_budget_s(); only then does the outage write fail and stay journalled.
+                outage = command('outage', _patience=receipt_budget_s() + 30)
                 assert outage['pending'] == 1 and outage['canonical_opens'] == []
             with daemon(root, home, env, barrier=False):
                 second = command('adopt')

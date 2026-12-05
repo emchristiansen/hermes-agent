@@ -5,6 +5,7 @@ owning profile's settings, a handoff to the parent, and the stale child pin.
 """
 
 import asyncio
+import sys
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -12,6 +13,9 @@ import pytest
 
 from gateway.config import GatewayConfig, Platform
 from gateway.run import GatewayRunner
+from persistence_assembly import store_location
+from tests.fixtures.storage_read import session_row
+from tests.fixtures.storage_seed import seed_session
 
 OWNERS = ["child", "handoff", "foreground", "live_handoff"]
 
@@ -23,15 +27,11 @@ def _build_rig(monkeypatch, tmp_path, request, surface_a, mode):
     from gateway.run import _async_profile_runtime_scope
     from hermes_cli.profiles import get_profile_dir
     from hermes_constants import get_hermes_home
-    import hermes_state
     from tools import process_registry as pr_module
     from tools.process_registry import ProcessRegistry
 
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     monkeypatch.setenv("HERMES_BASE_HOME", str(tmp_path))
-    # The global fixture pins the default DB; restore call-time profile resolution
-    # within these explicitly private homes instead of sharing its root handle.
-    monkeypatch.setattr(hermes_state, "DEFAULT_DB_PATH", hermes_state._IMPORT_DEFAULT_DB_PATH)
     import gateway.run as gw
     monkeypatch.setattr(gw, "_hermes_home", tmp_path)
     registry = ProcessRegistry()
@@ -95,13 +95,13 @@ async def _for_each_leg(rig, owner, surface_a, path, consume):
         async with _async_profile_runtime_scope(homes[name]):
             source = SessionSource(platform=Platform.TELEGRAM, chat_id="123", chat_type="dm", profile=name)
             entry = runner.session_store.get_or_create_session(source, force_new=True)
-            db = runner.session_store._db_for_key(entry.session_key)
+            db = runner.session_store._persistence_for_key(entry.session_key)
             assert db is not None
-            assert db.db_path == homes[name] / "state.db"
-            assert db.get_session(entry.session_id) is not None
+            assert store_location(db.scope) == homes[name] / "state.db"
+            assert db.sessions.get(entry.session_id) is not None
             child = f"worker-{name}-{leg_index}"
-            db.create_session(child, source="subagent", model_config={"_delegate_from": entry.session_id})
-            before = {sid: db.get_session(sid) for sid in (entry.session_id, child)}
+            seed_session(db, child, "subagent", model_config={"_delegate_from": entry.session_id})
+            before = {sid: session_row(db, sid) for sid in (entry.session_id, child)}
         proc = ProcessSession(
             id=f"proc_{name}{leg_index}abcd", command="build",
             owner_task_id="parent-owner" if owner == "foreground" else "sa-child",
@@ -117,7 +117,7 @@ async def _for_each_leg(rig, owner, surface_a, path, consume):
         }
         async with runner._completion_event_scope(watcher):
             assert get_hermes_home() == homes[name], runner._primary_profile_name
-            assert await runner._session_db.get_session(child) is not None
+            assert await runner.persistence.aio.sessions.get(child) is not None
         leg = SimpleNamespace(
             name=name, index=leg_index, entry=entry, db=db, child=child, proc=proc, watcher=watcher,
             surfaced=handed_off or owner == "foreground" or (surface_a if name == "a" else not surface_a),
@@ -151,7 +151,7 @@ async def _for_each_leg(rig, owner, surface_a, path, consume):
             assert current is not None
             assert current.session_id == entry.session_id
             for sid, row in before.items():
-                after = db.get_session(sid)
+                after = session_row(db, sid)
                 for field in ("ended_at", "end_reason", "source", "session_key", "model_config"):
                     assert after[field] == row[field], (path, name, sid, field)
 
@@ -294,16 +294,14 @@ async def test_batched_completions_follow_the_owning_profile(
         if boundary:
             async with _async_profile_runtime_scope(rig.homes[leg.name]):
                 stale = f"stale-{leg.name}-{leg.index}"
-                leg.db.create_session(stale, source="telegram")
-                leg.db.end_session(stale, end_reason="session_reset")
+                seed_session(leg.db, stale, "telegram", end_reason="session_reset")
             companion["parent_session_id"] = stale
         pair = [("PROCESS_RESULT", evt), ("COMPANION_RESULT", companion)]
         if path in {"batch_foreground_first", "batch_boundary_first"}:
             pair.reverse()
-        outcomes = await asyncio.gather(*(
-            runner._enqueue_process_completion_notification(text, event)
-            for text, event in pair
-        ))
+        # Coalescing premise, made real: the window opens only once every eligible entry is IN the batch
+        # (``gather`` alone does not ensure that: scope hydration runs before the append, INT-R2-F1).
+        outcomes = await _enqueue_all_then_flush(runner, monkeypatch, pair)
         assert outcomes[pair.index(("PROCESS_RESULT", evt))] is (True if leg.surfaced else None)
         assert outcomes[pair.index(("COMPANION_RESULT", companion))] is (None if boundary else True)
         texts = "\n".join(event.text for event, _sid, _home in rig.admitted)
@@ -312,3 +310,78 @@ async def test_batched_completions_follow_the_owning_profile(
         assert len(rig.admitted) == (int(leg.surfaced) if boundary else 1)
 
     await _for_each_leg(rig, owner, surface_a, path, consume)
+
+
+async def _enqueue_all_then_flush(runner, monkeypatch, pair):
+    """Enqueue *pair* concurrently. The batch window (the flush's own sleep, recognised by its caller, never
+    another await) waits until each call has either returned (filtered by policy before batching) or has its
+    entry in a batch; it then elapses exactly as configured (0.01 s, as before)."""
+    real_sleep = asyncio.sleep
+    all_in = asyncio.Event()
+
+    async def window(delay, *args, **kwargs):
+        if sys._getframe(1).f_code.co_name == "_flush_process_completion_batch":
+            await all_in.wait()
+        return await real_sleep(delay, *args, **kwargs)
+    monkeypatch.setattr(asyncio, "sleep", window)
+    tasks = [asyncio.ensure_future(runner._enqueue_process_completion_notification(text, event))
+             for text, event in pair]
+
+    def in_batch(event):
+        return any(e is event for entries in runner._completion_notification_batches.values()
+                   for _t, e, _f in entries)
+    try:
+        while not all(task.done() or in_batch(event) for task, (_text, event) in zip(tasks, pair)):
+            await real_sleep(0)
+        all_in.set()
+        return list(await asyncio.gather(*tasks))
+    finally:
+        all_in.set()
+        monkeypatch.setattr(asyncio, "sleep", real_sleep)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("surface_a", [True, False])
+async def test_a_completion_arriving_after_the_batch_detached_gets_its_own_batch(
+    monkeypatch, tmp_path, request, surface_a, private_db_probe_cleanup,
+):
+    """Late-arrival control. The second completion arrives while the first batch, already detached, is
+    being delivered. It forms its own batch: two admissions, each result exactly once, nothing lost, nothing
+    settled on the other's acceptance, and every owner/route/pin check of ``_for_each_leg`` intact."""
+    rig = _build_rig(monkeypatch, tmp_path, request, surface_a, "all")
+    runner = rig.runner
+    accept = rig.adapter.handle_message
+
+    async def consume(leg):
+        runner._completion_notification_batch_window = 0.01
+        leg.proc.output_buffer = "FIRST_RESULT"
+        first = {**runner._build_process_completion_event(leg.watcher, leg.proc, leg.proc.id),
+                 "owner_task_id": "parent-owner", "session_id": f"first-{leg.name}-{leg.index}",
+                 "output": "FIRST_RESULT"}
+        late = {**first, "session_id": f"late-{leg.name}-{leg.index}", "output": "LATE_RESULT"}
+        delivering, late_queued = asyncio.Event(), asyncio.Event()
+
+        async def held_accept(event):
+            if not delivering.is_set():  # the first batch's admission: held until the late one is queued
+                delivering.set()
+                await late_queued.wait()
+            return await accept(event)
+        rig.adapter.handle_message = held_accept
+        try:
+            one = asyncio.ensure_future(runner._enqueue_process_completion_notification("FIRST_RESULT", first))
+            await asyncio.wait_for(delivering.wait(), 30)
+            assert runner._completion_notification_batches == {}  # the first batch has been detached
+            two = asyncio.ensure_future(runner._enqueue_process_completion_notification("LATE_RESULT", late))
+            while not any(e is late for v in runner._completion_notification_batches.values() for _t, e, _f in v):
+                await asyncio.sleep(0)
+            late_queued.set()
+            assert await asyncio.gather(one, two) == [True, True]
+        finally:
+            late_queued.set()
+            rig.adapter.handle_message = accept
+        texts = [event.text for event, _sid, _home in rig.admitted]
+        assert len(texts) == 2, texts
+        assert sum("FIRST_RESULT" in t for t in texts) == 1 and sum("LATE_RESULT" in t for t in texts) == 1
+        assert runner._completion_notification_batches == {}
+
+    await _for_each_leg(rig, "foreground", surface_a, "batch_child_first", consume)

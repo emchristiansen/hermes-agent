@@ -3,8 +3,10 @@
 from unittest.mock import patch
 
 from agent.turn_stop_gates import apply_stop_gates
-from hermes_state import SessionDB
 from run_agent import AIAgent
+from tests.fixtures.storage_read import conversation
+from tests.fixtures.storage_seed import seed_session
+from tests.gateway.fixtures.storage_handles import close_storage_handles, storage_handle
 
 
 def test_stop_nudge_persists_attempted_answer_before_continuing(tmp_path, monkeypatch):
@@ -21,9 +23,9 @@ def test_stop_nudge_persists_attempted_answer_before_continuing(tmp_path, monkey
             skip_context_files=True,
             skip_memory=True,
         )
-    db = SessionDB(db_path=tmp_path / "session.db")
-    db.create_session(session_id="test", source="tui", model="test")
-    agent._session_db = db
+    db = storage_handle(tmp_path)
+    seed_session(db, "test", "tui", model="test")
+    agent._session_db = agent.persistence = db
     agent._session_db_created = True
     agent.session_id = "test"
     agent._persist_disabled = False
@@ -44,11 +46,10 @@ def test_stop_nudge_persists_attempted_answer_before_continuing(tmp_path, monkey
             pending_verification_response_previewed=False,
         )
     assert verdict.continue_turn
-    durable = db.get_messages_as_conversation("test")
+    durable = conversation(db, "test")
     assert [(m["role"], m["content"]) for m in durable] == [
         ("user", "do the work"),
         ("assistant", "I will run the remaining tests."),
     ]
     agent._flush_messages_to_session_db(messages, conversation_history=[])
-    assert db.get_messages_as_conversation("test") == durable
-    db.close()
+    assert conversation(db, "test") == durable

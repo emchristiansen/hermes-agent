@@ -1,4 +1,5 @@
 import {
+  type CanonicalClientIdentity,
   type ConnectionState,
   type GatewayEvent,
   type GatewayEventName,
@@ -9,6 +10,7 @@ import {
 import { map, type MapStore } from 'nanostores'
 
 import type { HermesApiRequest } from '@/global'
+import { desktopClientIdentity } from '@/lib/client-identity'
 
 import { CanonicalDesktopProtocol, canonicalProfile, canonicalPromptParams, canonicalSessionKey, openGatewaySocket, recordCanonicalOwner, splitRewindSubmit } from './canonical-protocol'
 import { DialReadiness, GATEWAY_NOT_CONNECTED_MESSAGE, remainingRequestBudget } from './dial-readiness'
@@ -71,7 +73,10 @@ const PARENT_ATTACH_REQUIRED = new Set(['session.branch_stored', 'session.branch
 const LEGACY_STRIP: Record<string, string[]> = {
   'session.create': ['request_id'],
   'session.branch_stored': ['request_id'],
-  'session.branch': ['through_message_id']
+  'session.branch': ['through_message_id'],
+  // The canonical protocol's correction pin (never on the canonical wire either).
+  'session.redirect': ['correction_id'],
+  'session.steer': ['correction_id']
 }
 
 function legacyParams(method: string, params: Record<string, unknown>): Record<string, unknown> {
@@ -327,6 +332,10 @@ export class HermesGateway extends JsonRpcGatewayClient {
 
   protected override isDesktopLocal(): boolean {
     return this.nativeDial
+  }
+
+  protected override clientIdentity(): Promise<CanonicalClientIdentity> {
+    return desktopClientIdentity()
   }
 
   /** The session wire this connection negotiated; null until its readiness settles. */

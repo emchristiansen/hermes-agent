@@ -44,19 +44,25 @@ def test_interrupt_fired_during_chat_does_not_persist_the_message(tmp_path):
 
 
 def test_enter_while_busy_interrupt_does_not_persist_the_message(tmp_path):
+    """Fork: every message steers (Eric, 2026-11-04; hermes_cli/cli_init_mixin.py ``busy_input_mode`` is always
+    ``steer``, so ``/busy interrupt`` is ignored). With no agent to steer, the text falls back to the next-turn
+    queue; either way it never lands in a plaintext file under HERMES_HOME."""
     import cli as cli_mod
 
     shell = object.__new__(cli_mod.HermesCLI)
     shell.busy_input_mode = "interrupt"
-    shell.agent = None  # no redirect support -> legacy interrupt queue
+    assert shell.busy_input_mode == "steer"
+    shell.agent = None  # nothing to steer -> the next-turn queue
     shell._agent_running = True
     shell._pending_input, shell._interrupt_queue = queue.Queue(), queue.Queue()
     config = {"onboarding": {"seen": {BUSY_INPUT_FLAG: True}}}
 
-    with patch.object(cli_mod, "_hermes_home", tmp_path), patch.dict(cli_mod.__dict__, {"CLI_CONFIG": config}):
+    with patch.object(cli_mod, "_hermes_home", tmp_path), patch.dict(cli_mod.__dict__, {"CLI_CONFIG": config}), \
+         patch.object(cli_mod.HermesCLI, "_gateway_queue_store", return_value=None):
         shell._tui_enter_while_busy(SECRET, [], SECRET)
 
-    assert shell._interrupt_queue.get_nowait() == SECRET
+    assert shell._pending_input.get_nowait() == SECRET
+    assert shell._interrupt_queue.empty()
     assert _files_containing(tmp_path, SECRET) == []
 
 

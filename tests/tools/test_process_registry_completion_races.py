@@ -94,7 +94,7 @@ def _finalizing_session(registry: ProcessRegistry) -> ProcessSession:
     session._reader_selectable = True
     session._reader_thread = cast(Any, SimpleNamespace(is_alive=lambda: True))
     session._reader_finish_requested.set()
-    session.mark_exited(0)
+    session.mark_exited(0, provisional=True)  # as _reconcile_local_exit marks it
     session.append_output("partial")
     registry._running[session.id] = session
     return session
@@ -104,7 +104,8 @@ def test_status_reads_do_not_consume_a_completion_still_being_finalized():
     registry = ProcessRegistry()
     session = _finalizing_session(registry)
 
-    assert registry.poll(session.id)["status"] == "exited"
+    poll = registry.poll(session.id)
+    assert poll["status"] == "settling" and "exit_code" not in poll  # pending, never shown as final (MEMCG-R7-12)
     registry.read_log(session.id)
 
     assert session.id not in registry._poll_observed
@@ -161,7 +162,7 @@ def test_a_snapshot_taken_before_the_reader_finishes_does_not_consume_it(read, m
 def test_wait_returns_the_final_tail_when_the_reader_drains_slowly(tmp_path, monkeypatch):
     """``wait`` must not take (and consume) the output before the reader has drained the exited
     child's tail, however long the reader takes."""
-    monkeypatch.setattr(module, "_SYSTEMD_SCOPE_AVAILABLE", False, raising=False)
+    monkeypatch.setattr(module, "_systemd_run_user_scope_available", lambda env=None: False)
     registry = ProcessRegistry()
     stalled, release = threading.Event(), threading.Event()
 
@@ -196,7 +197,7 @@ def test_kill_with_a_failed_scope_stop_keeps_the_session_running(monkeypatch):
     monkeypatch.setattr(registry, "_signal_kill", lambda *_args: None)
     monkeypatch.setattr(registry, "_post_kill_survivors", lambda _session: [])
     monkeypatch.setattr(registry, "_write_checkpoint", lambda *_a, **_k: None)
-    monkeypatch.setattr(module, "_stop_systemd_unit", lambda _unit: False)
+    monkeypatch.setattr(module, "_stop_systemd_unit", lambda _unit, _bus: False)
 
     result = registry.kill_process(session.id)
 
@@ -211,8 +212,9 @@ def test_kill_of_an_exited_session_reports_a_failed_scope_stop(monkeypatch):
     registry = ProcessRegistry()
     session = _session("proc_exited_scope_stuck", systemd_unit="hermes-worker-proc_exited_scope_stuck.scope")
     session.mark_exited(0)
+    session._finish_claimed = True  # finished as _move_to_finished leaves it: claimed once its receipt is written
     registry._finished[session.id] = session
-    monkeypatch.setattr(module, "_stop_systemd_unit", lambda _unit: False)
+    monkeypatch.setattr(module, "_stop_systemd_unit", lambda _unit, _bus: False)
 
     result = registry.kill_process(session.id)
 
@@ -228,7 +230,7 @@ def test_a_reader_exit_during_a_failed_scope_stop_is_not_reported_as_killed(monk
     monkeypatch.setattr(registry, "_signal_kill", lambda *_args: None)
     monkeypatch.setattr(registry, "_write_checkpoint", lambda *_a, **_k: None)
 
-    def stop_while_the_reader_finishes(_unit):
+    def stop_while_the_reader_finishes(_unit, _bus):
         registry._finish_exited(session, 0)
         return False
 
@@ -357,7 +359,7 @@ def _scoped_session(registry, monkeypatch, sid, stops, **fields) -> ProcessSessi
     session = _session(sid, systemd_unit=f"hermes-worker-{sid}.scope", **fields)
     registry._running[session.id] = session
     monkeypatch.setattr(registry, "_write_checkpoint", lambda *_a, **_k: None)
-    monkeypatch.setattr(module, "_stop_systemd_unit", lambda _unit: stops.pop(0))
+    monkeypatch.setattr(module, "_stop_systemd_unit", lambda _unit, _bus: stops.pop(0))
     return session
 
 

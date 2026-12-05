@@ -68,7 +68,10 @@ def probe(base, source):
         # note (no model call, #134889 LC-7). Either way the next turn sees it.
         await wait(lambda: any(r['principal_id'].startswith('automation:') for r in rows()))
         automatic = [r for r in rows() if r['principal_id'].startswith('automation:')]
-        assert len(automatic) == 1 and automatic[0]['status'] == 'queued', automatic
+        # Fork: every message steers (Eric 2026-11-04, gateway/session_busy_ingress.py): a process/timer notice
+        # admitted while a claim runs is handed to that claim (terminal/'steering', still its own FIFO row);
+        # one no boundary reads goes back to its queue place. Either is the committed, not-yet-run state.
+        assert len(automatic) == 1 and (automatic[0]['status'], automatic[0]['outcome']) in {('queued', None), ('terminal', 'steering')}, automatic
         assert json.loads(automatic[0]['request_id'])[0] == ('watch_match' if watch else 'completion'), automatic
         assert automatic[0]['seq'] > next(r for r in rows() if r['request_id'] == 'follower')['seq']
         assert not notes()

@@ -5,24 +5,28 @@ KeepAlive only restarts a *dead* process. Hence: (1) an OS-thread shutdown watch
 stacks and ``os._exit``s past ``restart_drain_timeout + grace``; (2) a heartbeat file at
 ``<HERMES_HOME>/state/gateway.heartbeat`` so supervisors can tell "process alive" from "loop
 frozen"; (3) a lifetime thread watchdog that hard-exits when the loop is too frozen to run its
-own callbacks; (4) a self-rescheduling floor timer that keeps the selector timeout finite."""
+own callbacks, counting only misses the host's stalls do not explain (``gateway.loop_stall``); (4) a self-rescheduling floor timer that keeps the selector timeout finite."""
 
 from __future__ import annotations
 
 import asyncio
 import contextlib
 import faulthandler
+import itertools
 import json
 import logging
 import os
 import sys
 import threading
 import time
-import traceback
 from datetime import datetime, timezone, UTC
 from pathlib import Path
-from typing import Any, Callable, Dict, Optional
+from typing import Any, Awaitable, Callable, Dict, Iterator, Optional, Sequence
 
+# Top-level, not lazy: at fire time the host may be thrashing, and a first import reads disk.
+from gateway.lifecycle_ledger import sample_memory, sample_oom_kills, sample_pressure_stall
+from gateway.loop_stall import MissAssessment, MissVerdict, StallMeter, assess_miss
+from gateway.memory_status import PRESSURE_CRITICAL, _mb, classify_pressure
 from gateway.restart import GATEWAY_SERVICE_RESTART_EXIT_CODE
 from hermes_constants import get_hermes_home, get_process_hermes_home
 from utils import atomic_json_write
@@ -42,6 +46,32 @@ DEFAULT_LOOP_WATCHDOG_TIMEOUT_S = 10.0
 # the loop it monitors) is fixed at the root by the off-loop heartbeat write + two-witness probe (#90502),
 # so the default stays tight for genuine wedges.
 DEFAULT_LOOP_WATCHDOG_MAX_STRIKES = 3
+# A missed probe is a strike only when the gateway had at least this share of the probe timeout
+# free of host stalls, or its loop thread ran that long on a CPU (``gateway.loop_stall``). A healthy
+# loop answers a probe in milliseconds of unstalled time, so half the timeout (5 s at the defaults)
+# is ample opportunity, and only a window mostly lost to CPU, memory or I/O stall excuses a miss.
+# The gateway's own cgroup measured io ``some`` avg10 near 6% and avg60 near 3% in ordinary running
+# (inference engineer, 2026-12-05, under a load average near 1000), far below half: a deadlocked
+# loop still strikes on a busy host. Chosen 2026-12-05 after the 11:02:54 PST kill, where a gateway
+# whose loop was blocked behind a state.db commit under host I/O pressure was restarted and five
+# Kanban runs lost their settlement. Re-measure the gateway cgroup's pressure under load before
+# lowering it; raising it toward 1.0 makes any background stall excuse a real wedge.
+LOOP_WATCHDOG_REQUIRED_OPPORTUNITY_SHARE = 0.5
+# What ``asyncio.run`` still does once the gateway coroutine returned (cancel leftover tasks, close async
+# generators, join the default executor) is not gateway work: it gets this long before a hard exit.
+EXIT_TEARDOWN_LEASH_S = 5.0
+# Liveness-kill forensics (log lines, memory sample, dump, stamp, log drain) run in a worker the kill
+# waits on for at most _FIRE_FORENSICS_BUDGET_S; inside it the memory sample gets at most
+# _FIRE_SAMPLE_BUDGET_S so a stalled procfs read still leaves time for the dump and stamp (#148527).
+_FIRE_FORENSICS_BUDGET_S = 5.0
+_FIRE_SAMPLE_BUDGET_S = 2.0
+_DECISION_LOCK_S = 0.1  # commit-vs-stand-down lock: held only for a flag check
+# Bound on the pre-``os._exit`` drain of the async file-log queue (both watchdogs).
+_LOG_DRAIN_S = 1.0
+# Thread and frame counts for the Python-rendered stacks, the same counts faulthandler's file copy
+# stops at: the stderr copy then grows with these caps, not with how many threads the gateway runs.
+_STDERR_STACK_THREADS = 100
+_STDERR_STACK_FRAMES = 100
 _HEARTBEAT_RELATIVE = ("state", "gateway.heartbeat")
 _WATCHDOG_DUMP_RELATIVE = ("logs", "gateway-shutdown-watchdog.log")
 
@@ -85,6 +115,53 @@ def _arm_loop_floor_timer(
     return _LoopFloorTimerHandle(loop, iv if iv > 0 else DEFAULT_LOOP_FLOOR_TIMER_INTERVAL_S)
 
 
+class _ProbeAnswers:
+    """Answers to one liveness-watchdog generation's probes.
+
+    A probe's callback may run after its own wait expired, even during a later probe's wait; it
+    still proves the loop dispatches, so the watchdog's next observation clears every strike.
+    Recording an answer and observing take one lock, so they are totally ordered: an observation
+    sees exactly the answers recorded before it. Answers are probe sequence numbers and an
+    observation reports only a number above the previous one, so a repeated callback is no new
+    evidence. Each watchdog owns its instance, so another generation's probes can never answer it.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._issued = 0
+        self._answered = 0  # highest sequence whose callback has run
+        self._observed = 0  # ``_answered`` at the previous observation
+
+    def issue(self) -> _LivenessProbe:
+        with self._lock:
+            self._issued += 1
+            return _LivenessProbe(self, self._issued)
+
+    def record(self, sequence: int) -> None:
+        with self._lock:
+            self._answered = max(self._answered, sequence)
+
+    def observe_new(self) -> bool:
+        """Whether any probe answered since the previous observation."""
+        with self._lock:
+            new = self._answered > self._observed
+            self._observed = self._answered
+            return new
+
+
+class _LivenessProbe(threading.Event):
+    """One probe; the loop runs its ``set``. The answer is recorded before the event is set, so a
+    watchdog woken by the event always observes it."""
+
+    def __init__(self, answers: _ProbeAnswers, sequence: int) -> None:
+        super().__init__()
+        self._answers, self.sequence = answers, sequence
+
+    def set(self) -> None:
+        self._answers.record(self.sequence)
+        super().set()
+
+
 def start_loop_liveness_watchdog(
     loop: asyncio.AbstractEventLoop, *, probe_interval: float = DEFAULT_LOOP_WATCHDOG_INTERVAL_S,
     probe_timeout: float = DEFAULT_LOOP_WATCHDOG_TIMEOUT_S,
@@ -102,10 +179,17 @@ def start_loop_liveness_watchdog(
     if not isinstance(loop_thread_id, int):
         loop_thread_id = threading.get_ident()
 
+    required_opportunity_s = probe_timeout * LOOP_WATCHDOG_REQUIRED_OPPORTUNITY_SHARE
+
     def _watchdog() -> None:
-        strikes = 0
+        answers = _ProbeAnswers()  # this watchdog generation's own probes only
+        meter = StallMeter(loop_thread_id)
+        strikes: list[MissAssessment] = []  # the misses since the last answer that count
         while not stop_event.wait(timeout=probe_interval):
-            probe_event = threading.Event()
+            if answers.observe_new():  # answered between probes: the next miss starts a fresh sequence
+                strikes = []
+            counters_before = meter.sample()
+            probe_event = answers.issue()
             try:
                 loop.call_soon_threadsafe(probe_event.set)
             except RuntimeError:  # normally closed loop: nothing left to backstop
@@ -113,38 +197,43 @@ def start_loop_liveness_watchdog(
             except Exception:
                 logger.debug("Failed to schedule gateway loop liveness probe", exc_info=True)
                 return
-            deadline = time.monotonic() + probe_timeout
+            window_start = time.monotonic()
+            deadline = window_start + probe_timeout
             while not stop_event.is_set():  # poll so a stop() mid-wait is honoured within ~50ms
                 remaining = deadline - time.monotonic()
                 if remaining <= 0 or probe_event.wait(timeout=min(remaining, 0.05)):
                     break
             else:
                 return
-            if probe_event.is_set():
-                strikes = 0
+            if answers.observe_new():  # this probe, or an earlier one answering late, during this wait
+                strikes = []
                 continue
             if stop_event.is_set():  # re-checked before each irreversible step: a late stop() wins
                 return
-            strikes += 1
-            if strikes < max_strikes:
+            miss = assess_miss(counters_before, meter.sample(),
+                               window_s=deadline - remaining - window_start,
+                               required_s=required_opportunity_s)
+            if miss.verdict is MissVerdict.HOST_STALL:
+                # Not a strike, and no answer either: the strikes so far stand.
+                _log_host_stall_miss(miss, strikes=len(strikes), max_strikes=max_strikes)
+                continue
+            strikes.append(miss)
+            if len(strikes) < max_strikes:
                 continue
             if stop_event.is_set():
                 return
-            with contextlib.suppress(Exception):
-                logger.critical(
-                    "Gateway event loop missed %d consecutive liveness probes; dumping all thread "
-                    "stacks and exiting with code %d so the service supervisor can restart it.",
-                    strikes, exit_code)
-            # File + stderr: a console-less launcher (Windows .vbs login item) discards stderr, so a
-            # liveness death used to leave no stack anywhere (#120356, #91097).
-            _write_watchdog_dump(
-                get_shutdown_watchdog_dump_path(), delay_s=probe_timeout * strikes,
-                snapshot={"strikes": strikes, "probe_interval_s": probe_interval},
-                event="loop_liveness_watchdog_fired", loop_thread_id=loop_thread_id)
-            if stop_event.is_set():
-                return
-            _mark_exited_quietly(exit_code, "loop_liveness_watchdog")
-            _hard_exit(exit_code)
+            if _run_liveness_forensics(stop_event, strikes=len(strikes), exit_code=exit_code,
+                                       probe_interval=probe_interval, probe_timeout=probe_timeout,
+                                       loop_thread_id=loop_thread_id, answers=answers,
+                                       strike_assessments=strikes):
+                _hard_exit(exit_code)
+            # Stood down: a stop() won (the wait above then ends the loop), or the loop answered a probe while
+            # the forensics ran, which withdraws the restart; the next miss starts a fresh strike sequence.
+            strikes = []
+            if not stop_event.is_set():
+                with contextlib.suppress(Exception):
+                    logger.warning("Gateway event loop answered a liveness probe while its stacks were "
+                                   "being dumped; restart withdrawn.")
     thread = threading.Thread(target=_watchdog, daemon=True, name="gateway-loop-liveness-watchdog")
     try:
         thread.start()
@@ -154,27 +243,162 @@ def start_loop_liveness_watchdog(
     return _LoopLivenessWatchdogHandle(stop_event, thread)
 
 
+def _run_liveness_forensics(stop_event: threading.Event, *, strikes: int, exit_code: int,
+                            probe_interval: float, probe_timeout: float,
+                            loop_thread_id: Optional[int] = None,
+                            answers: Optional[_ProbeAnswers] = None,
+                            strike_assessments: Sequence[MissAssessment] = ()) -> bool:
+    """Log, sample, dump, stamp and drain in one daemon worker the kill waits on for at most
+    ``_FIRE_FORENSICS_BUDGET_S``, so a Python-level stall (wedged log handler, stalled disk) costs
+    the forensics, not the exit (#148527).  Returns False when a ``stop()`` won the race against
+    the worker's commit point, or when the loop answered one of *answers*' probes before it (the
+    dump can take seconds under I/O pressure; an answer withdraws the restart): the caller stands
+    down. True otherwise, including when the worker stalled or could not start and neither arrived.
+    The commit point is the observation: an answer recorded after it cannot withdraw. Never raises."""
+    decided = threading.Lock()  # commit vs stand-down: exactly one wins; no I/O while held
+    committed = False
+    stood_down = False  # set under ``decided``; once set the worker never commits
+
+    def stand_down_locked() -> bool:
+        nonlocal stood_down
+        if not stood_down and (stop_event.is_set() or (answers is not None and answers.observe_new())):
+            stood_down = True
+        return stood_down
+
+    def work() -> None:
+        nonlocal committed
+        with contextlib.suppress(Exception):
+            logger.critical(
+                "Gateway event loop missed %d liveness probes it had the opportunity to answer "
+                "(misses while the host stalled the gateway are not counted); dumping all thread "
+                "stacks and exiting with code %d so the service supervisor can restart it.",
+                strikes, exit_code)
+        memory = _sample_fire_memory()  # bounded, never raises; {} when sampling failed or stalled
+        # File + stderr: a console-less launcher (Windows .vbs login item) discards stderr, so a
+        # liveness death used to leave no stack anywhere (#120356, #91097).
+        _write_watchdog_dump(
+            get_shutdown_watchdog_dump_path(), delay_s=probe_timeout * strikes,
+            snapshot={"strikes": strikes, "probe_interval_s": probe_interval,
+                      "strike_assessments": [miss.as_record() for miss in strike_assessments],
+                      **memory},
+            event="loop_liveness_watchdog_fired", loop_thread_id=loop_thread_id)
+        with decided:
+            if stand_down_locked():  # the last stand-down point
+                return
+            committed = True  # from here the kill happens
+        # Stamp before the drain: the stamp is what the next boot reads, the drain only flushes logs.
+        _mark_exited_quietly(exit_code, "loop_liveness_watchdog",
+                             host_memory_pressure=memory.get("host_memory_pressure"))
+        _drain_log_queue_quietly()
+
+    # A worker that cannot even be built still leaves the exit to the decision below.
+    _run_bounded_worker(work, "gateway-liveness-forensics", _FIRE_FORENSICS_BUDGET_S)
+    # Bounded: a worker descheduled inside the critical section must not hold up the kill.  When
+    # the decision can't be taken, exit; standing down needs the lock, so the worker can't stamp
+    # a process that keeps running.
+    if not decided.acquire(timeout=_DECISION_LOCK_S):
+        return True
+    try:
+        return committed or not stand_down_locked()
+    finally:
+        decided.release()
+
+
+def _log_host_stall_miss(miss: MissAssessment, *, strikes: int, max_strikes: int) -> None:
+    """One WARNING line for a missed probe the host's stall explains.  Never raises."""
+    with contextlib.suppress(Exception):
+        logger.warning(
+            "Gateway event loop did not answer a liveness probe, but the host stalled the gateway "
+            "for most of the %.1fs window (opportunity %.1fs of the %.1fs required; stall %s; loop "
+            "CPU %s); not a strike (%d of %d strikes stand).",
+            miss.window_s, miss.opportunity_s, miss.required_s,
+            {resource.value: round(s, 1) for resource, s in miss.stall_s.items()},
+            "unmeasured" if miss.loop_cpu_s is None else f"{miss.loop_cpu_s:.1f}s",
+            strikes, max_strikes)
+
+
+def _sample_fire_memory() -> dict[str, Any]:
+    """Run :func:`_liveness_memory_snapshot` in a short-lived daemon worker and wait at most
+    ``_FIRE_SAMPLE_BUDGET_S``; return whatever snapshot it published by then (``{}`` if none), so
+    the kill proceeds even when procfs or a log handler stalls.  Never raises."""
+    out: dict[str, Any] = {}
+    _run_bounded_worker(lambda: _liveness_memory_snapshot(out), "gateway-liveness-memory-sample",
+                        _FIRE_SAMPLE_BUDGET_S)
+    return dict(out.get("snapshot") or {})
+
+
+def _run_bounded_worker(target: Callable[[], None], name: str, timeout: float) -> None:
+    """Run ``target`` in a named daemon thread and wait at most ``timeout`` for it.  Building or
+    starting a thread allocates, so on a starved host either can raise: the caller then goes on
+    without the worker.  No logging: the kill must not wait on a handler.  Never raises."""
+    with contextlib.suppress(MemoryError, RuntimeError):
+        worker = threading.Thread(target=target, daemon=True, name=name)
+        worker.start()
+        worker.join(timeout)
+
+
+def _liveness_memory_snapshot(out: dict[str, Any]) -> None:
+    """Publish fresh host-memory evidence ``{mem, psi, host_memory_pressure}`` as
+    ``out["snapshot"]``, then, at critical pressure only, log one ERROR line saying a restart may
+    not help.  Sampled in the watchdog's worker from procfs, not read from the heartbeat, which the
+    wedged loop has left stale by at least the strike window.  The line prints the gateway's own
+    RSS because the gateway itself may be the hog.  Never raises (#148527)."""
+    try:
+        mem = sample_memory()
+        psi = sample_pressure_stall()
+        pressure = classify_pressure(mem.get("mem_available_kib"), mem.get("mem_total_kib"))
+        out["snapshot"] = {"mem": mem, "psi": psi, "host_memory_pressure": pressure}
+        if pressure != PRESSURE_CRITICAL:
+            return
+        mib = [_mb(mem.get(key)) for key in ("mem_available_kib", "mem_total_kib", "rss_kib")]
+        logger.error(  # ERROR, not CRITICAL: the kill itself is the one CRITICAL line
+            "Host memory pressure is critical at the liveness-watchdog kill (MemAvailable %s MiB "
+            "of %s MiB, gateway RSS %s MiB, PSI memory full avg10=%s): a restart frees only the "
+            "gateway's own memory; if other processes hold the rest, the next gateway will be "
+            "starved the same way.",
+            *("n/a" if value is None else value for value in mib),
+            psi.get("memory", {}).get("full_avg10", "n/a"))
+    except Exception:
+        with contextlib.suppress(Exception):
+            logger.debug("Fire-time memory snapshot failed", exc_info=True)
+
+
+def _drain_log_queue_quietly() -> None:
+    """Bounded flush of the async file-log queue so queued lines land before ``os._exit`` skips
+    atexit.  Never raises."""
+    with contextlib.suppress(Exception):
+        from hermes_logging import drain_log_queue
+        drain_log_queue(timeout=_LOG_DRAIN_S)
+
+
 def _hard_exit(exit_code: int) -> None:
     """``os._exit`` skips every cleanup: SIGKILL in-flight foreground commands first, they run in their
     own process group and would outlive the gateway, reparented to init."""
-    with contextlib.suppress(Exception):
-        from tools.environments.base import kill_live_foreground_processes
-        kill_live_foreground_processes(now=True)
+    # Only if already imported: a first import on a thrashing host could stall the kill, and a
+    # process that never imported it has no foreground children to reap.
+    base = sys.modules.get("tools.environments.base")
+    if base is not None:
+        with contextlib.suppress(Exception):
+            base.kill_live_foreground_processes(now=True)
     os._exit(exit_code)
 
 
-def _mark_exited_quietly(exit_code: int, reason: str) -> None:
+def _mark_exited_quietly(exit_code: int, reason: str, *, host_memory_pressure: Optional[str] = None,
+                         runtime_status: bool = True) -> None:
     """Best-effort terminal stamp on BOTH lifecycle records before ``os._exit`` skips teardown:
     the lifecycle ledger (so the next boot names the watchdog, not SIGKILL/OOM) and
     ``gateway_state.json`` (so ``hermes gateway status`` and every other reader of that file stop
     seeing ``running`` for a process the watchdog killed — #113372). The runtime-status write goes
-    LAST: it is the record housekeeping refreshes, so nothing may overwrite it after we stamp it."""
+    LAST: it is the record housekeeping refreshes, so nothing may overwrite it after we stamp it.
+    ``runtime_status=False`` keeps the exit state a completed stop already persisted."""
     with contextlib.suppress(Exception):
         from gateway.lifecycle_ledger import mark_exited
-        mark_exited(exit_code, reason=reason)
+        mark_exited(exit_code, reason=reason, host_memory_pressure=host_memory_pressure)
     with contextlib.suppress(Exception):  # os._exit skips atexit: stamp the exit-metrics marker now
         from hermes_cli.observability.shared_metrics_process import stamp_exit
         stamp_exit("watchdog")
+    if not runtime_status:
+        return
     with contextlib.suppress(Exception):
         from gateway.status import write_runtime_status
         # Only the supervisor-restart code asserts a restart; other codes leave the recorded
@@ -231,9 +455,11 @@ def write_loop_heartbeat(
     if start_time is not None:
         payload["start_time"] = float(start_time)
     with contextlib.suppress(Exception):  # after an unclean death this is the last memory record
-        from gateway.lifecycle_ledger import sample_memory
         if mem := sample_memory():
             payload["mem"] = mem
+    with contextlib.suppress(Exception):  # lets the next boot see kernel OOM-kill activity after this life
+        if oom := sample_oom_kills():
+            payload["oom"] = oom
     if extra:
         payload.update(extra)
     try:
@@ -253,7 +479,8 @@ def resolve_shutdown_watchdog_delay(
 def _write_watchdog_dump(dump_path: Path, *, delay_s: float, snapshot: Optional[dict[str, Any]],
                          event: str = "shutdown_watchdog_fired",
                          loop_thread_id: Optional[int] = None) -> None:
-    """Best-effort faulthandler + metadata dump before hard-exit (file, then stderr).
+    """Best-effort metadata + all-thread stack dump before hard-exit: the file copy via
+    faulthandler, then the stderr copy rendered in Python (``_format_thread_stacks``).
 
     ``loop_thread_id`` names the monitored event loop's thread, whose own stack is written before
     the all-threads dump: that dump does not say which thread runs the loop, which is the first
@@ -281,22 +508,53 @@ def _write_watchdog_dump(dump_path: Path, *, delay_s: float, snapshot: Optional[
         fh.flush()
     with contextlib.suppress(Exception):  # stderr too: journald/launchd get it if disk is wedged
         # The loop section goes to stderr as well: with the disk wedged, journald/launchd keep only
-        # this copy, and its faulthandler dump is capped at 100 threads, newest first.
+        # this copy.
         sys.stderr.write(f"Gateway {event.replace('_', ' ')} after {delay_s:.0f}s "
                          f"(pid={os.getpid()}); dumping all thread stacks.\n" + loop_section)
         sys.stderr.flush()
-        faulthandler.dump_traceback(all_threads=True)
+        # Not faulthandler: it writes with the GIL held, so a full supervisor pipe would freeze
+        # every thread, the deadline that bounds this worker included. Python stream writes
+        # release the GIL while they block (#148853).
+        sys.stderr.write(_format_thread_stacks())
+        sys.stderr.flush()
+
+
+def _format_frame_stack(frame: Any) -> str:
+    """``File "<path>", line N, in <function>`` lines, innermost frame last, for at most
+    ``_STDERR_STACK_FRAMES`` innermost frames. File, line and function only: never frame locals
+    (no token or message text a frame holds), and no source line, since a linecache read of
+    every frame's source is more disk I/O on a host stalled enough to fire the watchdog."""
+    lines = []
+    while frame is not None and len(lines) < _STDERR_STACK_FRAMES:
+        code = frame.f_code
+        lines.append(f'  File "{code.co_filename}", line {frame.f_lineno}, in {code.co_name}\n')
+        frame = frame.f_back
+    return "".join(reversed(lines))
+
+
+def _format_thread_stacks() -> str:
+    """Every thread's stack (``_format_frame_stack``) for the stderr copy, at most
+    ``_STDERR_STACK_THREADS`` threads, like the file copy's faulthandler dump. Never raises."""
+    try:
+        frames = sys._current_frames()
+        names = {thread.ident: thread.name for thread in threading.enumerate()}  # one snapshot
+        out = ["--- Python thread stacks (innermost frame last) ---\n"]
+        for ident, frame in itertools.islice(frames.items(), _STDERR_STACK_THREADS):
+            out.append(f"\nThread {ident:#x} ({names.get(ident)}):\n" + _format_frame_stack(frame))
+        if len(frames) > _STDERR_STACK_THREADS:
+            out.append(f"\n({len(frames) - _STDERR_STACK_THREADS} more threads not shown)\n")
+        return "".join(out)
+    except Exception as exc:  # health: allow BLE001 -- a hard-exit diagnostic path must never raise
+        return f"(thread stacks unavailable: {type(exc).__name__})\n"
 
 
 def _format_loop_thread_section(loop_thread_id: int) -> str:
-    """The monitored loop thread's stack, formatted once for both dump copies. Built from
-    ``sys._current_frames()`` + ``traceback.format_stack``: file, line, function and source line
-    only, never frame locals, so no token or message text a frame holds can reach the dump.
-    ``faulthandler`` cannot be asked for one thread, and its all-threads list stops after 100
-    threads, newest first: the loop thread, started before every worker, is the one it drops."""
+    """The monitored loop thread's stack (``_format_frame_stack``), formatted once for both dump
+    copies. ``faulthandler`` cannot be asked for one thread, and its all-threads list stops after
+    100 threads, newest first: the loop thread, started before every worker, is the one it drops."""
     try:
         frame = sys._current_frames().get(loop_thread_id)
-        stack = ("".join(traceback.format_stack(frame)) if frame is not None
+        stack = (_format_frame_stack(frame) if frame is not None
                  else "(monitored loop thread stack unavailable: thread may have exited)\n")
     except Exception as exc:  # health: allow BLE001 -- a hard-exit diagnostic path must never raise
         stack = f"(monitored loop thread stack unavailable: {type(exc).__name__})\n"
@@ -306,10 +564,11 @@ def _format_loop_thread_section(loop_thread_id: int) -> str:
 def arm_shutdown_watchdog(
     delay_s: float, *, done_event: Optional[threading.Event] = None,
     snapshot_fn: Optional[Callable[[], dict[str, Any]]] = None, exit_code: int = 1,
-    dump_path: Optional[Path] = None, name: str = "gateway-shutdown-watchdog") -> threading.Event:
+    dump_path: Optional[Path] = None, name: str = "gateway-shutdown-watchdog",
+    reason: str = "shutdown_watchdog", runtime_status: bool = True) -> threading.Event:
     """Arm a daemon-thread hard-exit backstop for a wedged shutdown path: exits quietly if
-    ``done_event`` is set within ``delay_s``, else dumps diagnostics and ``os._exit(exit_code)``.
-    Never raises; returns ``done_event`` for disarming."""
+    ``done_event`` is set within ``delay_s``, else dumps diagnostics and ``os._exit(exit_code)``,
+    recording ``reason``. Never raises; returns ``done_event`` for disarming."""
     done = done_event if done_event is not None else threading.Event()
     delay = _coerce_float(delay_s, DEFAULT_SHUTDOWN_WATCHDOG_GRACE_S)
     if delay <= 0:
@@ -327,7 +586,7 @@ def arm_shutdown_watchdog(
         except Exception as exc:
             snapshot = {"snapshot_error": repr(exc)}
         target = dump_path if dump_path is not None else get_shutdown_watchdog_dump_path()
-        _write_watchdog_dump(target, delay_s=delay, snapshot=snapshot)
+        _write_watchdog_dump(target, delay_s=delay, snapshot=snapshot, event=f"{reason}_fired")
         with contextlib.suppress(Exception):
             logger.critical("Shutdown watchdog fired after %.0fs — forcing process exit "
                             "(asyncio drain path appears wedged; see %s)", delay, target)
@@ -343,16 +602,68 @@ def arm_shutdown_watchdog(
             from gateway.status import remove_pid_file, release_gateway_runtime_lock
             remove_pid_file()
             release_gateway_runtime_lock()
-        with contextlib.suppress(Exception):
-            from hermes_logging import drain_log_queue
-            drain_log_queue(timeout=1.0)
-        _mark_exited_quietly(exit_code, "shutdown_watchdog")
+        _drain_log_queue_quietly()
+        _mark_exited_quietly(exit_code, reason, runtime_status=runtime_status)
         _hard_exit(exit_code)
     try:
         threading.Thread(target=_watchdog, daemon=True, name=name).start()
     except Exception:
         logger.debug("Failed to arm shutdown watchdog", exc_info=True)
     return done
+
+
+async def run_with_exit_backstop(lifecycle: Callable[[], Awaitable[Any]],
+                                 *, leash_s: float = EXIT_TEARDOWN_LEASH_S) -> Any:
+    """Await the gateway ``lifecycle()`` as ``asyncio.run``'s main coroutine, then keep a hard-exit backstop
+    armed until the entrypoint's own ``os._exit``. The stop disarms its watchdog when it returns, but
+    ``asyncio.run`` then still cancels and awaits leftover tasks and joins the default executor (up to
+    300 s on 3.12+, unbounded before), i.e. waits on work the stop gave up on (a cancel-deaf send, a
+    stalled ``to_thread``). The backstop exits with the code the entrypoint would have used. Skipped
+    under pytest, like the stop's own watchdog."""
+    exit_code = 1
+    try:
+        result = await lifecycle()
+        exit_code = 0 if result else 1
+        return result
+    except SystemExit as exc:  # the entrypoints' mapping of SystemExit codes
+        exit_code = 0 if exc.code is None else exc.code if isinstance(exc.code, int) else 1
+        raise
+    finally:
+        if not os.environ.get("PYTEST_CURRENT_TEST"):
+            # Never disarmed: the process exit ends it.
+            arm_shutdown_watchdog(leash_s, exit_code=exit_code, name="gateway-exit-watchdog",
+                                  reason="exit_teardown_watchdog", runtime_status=False,
+                                  snapshot_fn=lambda: {"phase": "asyncio.run teardown", "exit_code": exit_code})
+
+
+@contextlib.contextmanager
+def disarm_after_teardown(done_event: threading.Event, shutdown_event: Optional[asyncio.Event] = None,
+                          owner: Any = None) -> Iterator[None]:
+    """Disarm the shutdown watchdog only once the teardown it guards has run to completion.
+
+    A teardown that raises, or is cancelled, before ``shutdown_event`` is set leaves the stop as
+    unfinished as one that hangs: nothing releases ``wait_for_shutdown()``, so the process would stay
+    up holding its lock until SIGKILL (#158360). The watchdog stays armed and forces the exit on its
+    leash. Once ``shutdown_event`` is set the caller runs the shutdown tail and exits on its own, as
+    after a completed teardown, so a later raise disarms too. Either ending is logged here, because
+    the watchdog's later stack dump cannot show an exception that has unwound. ``owner`` (the runner)
+    gets ``_stop_guard_entered``, so a caller can tell a failure this guard logged from one before it."""
+    if owner is not None:
+        owner._stop_guard_entered = True
+    try:
+        yield
+    except Exception:
+        if shutdown_event is not None and shutdown_event.is_set():
+            logger.exception("Gateway stop failed after the shutdown began; the shutdown tail still runs")
+            done_event.set()
+        else:
+            logger.exception("Gateway stop failed; the shutdown watchdog stays armed to force the exit")
+        raise
+    except BaseException as exc:
+        logger.warning("Gateway stop interrupted (%s); the shutdown watchdog stays armed to force the exit",
+                       type(exc).__name__)
+        raise
+    done_event.set()
 
 
 async def _tick_socket_handler(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:

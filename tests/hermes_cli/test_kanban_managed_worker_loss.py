@@ -15,7 +15,6 @@ lost attempt:
 from __future__ import annotations
 
 import json
-import sqlite3
 import time
 from pathlib import Path
 
@@ -26,8 +25,9 @@ from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_connect as kbc
 from hermes_cli import kanban_db_dispatch as kbd
 from hermes_cli import kanban_owner_recovery
+from persistence_assembly import open_persistence, profile_scope
+from tests.fixtures.storage_seed import seed_admission, seed_session
 
-NOW = int(time.time())
 HOST = kb._claimer_id().split(":", 1)[0]
 FINGERPRINT = "6a232414-2dbf-40ab-a534-d9b71db05658:116|4162240"
 CLAIM_LAPSED = -1800  # claim_expires_in for a claim that expired half an hour ago
@@ -51,20 +51,17 @@ def board(tmp_path, monkeypatch):
     kb.init_db()
     conn = kbc.connect()
     ledger = tmp_path / "state.db"
-    with sqlite3.connect(ledger) as store:
-        store.execute(
-            "CREATE TABLE session_admissions "
-            "(target_session_id TEXT, request_id TEXT, status TEXT, outcome TEXT)"
-        )
-    scratch = _Board(conn, ledger)
-    yield scratch
+    with open_persistence(profile_scope(home=tmp_path), eager=True) as store:
+        seed_session(store, "sess-1", "cli")
+        yield _Board(conn, ledger, store)
     conn.close()
 
 
 class _Board:
-    def __init__(self, conn, ledger: Path):
+    def __init__(self, conn, ledger: Path, store):
         self.conn = conn
         self.ledger = ledger
+        self.store = store
 
     # --- seeding ----------------------------------------------------------------------
     def running(
@@ -74,24 +71,27 @@ class _Board:
         owner_pid=None,
     ) -> int:
         """A ``running`` card whose managed worker was lost."""
+        # Read now, not at import: a long session reaches this test after a module-level clock
+        # would have let a "live" claim (``claim_expires_in``) lapse.
+        now = int(time.time())
         worker_pid = _absent_pid() if worker_pid is None else int(worker_pid)
         lock = f"{HOST}:{_absent_pid(base=3_900_000)}"
-        started = NOW - dead_seconds
+        started = now - dead_seconds
         run_id = int(self.conn.execute(
             "INSERT INTO task_runs (task_id, profile, status, claim_lock, claim_expires, "
             "worker_pid, started_at) VALUES (?, 'fan', 'running', ?, ?, ?, ?)",
-            (tid, lock, NOW + claim_expires_in, worker_pid if record_worker_pid else None, started),
+            (tid, lock, now + claim_expires_in, worker_pid if record_worker_pid else None, started),
         ).lastrowid)
         self.conn.execute(
             "INSERT INTO tasks (id, title, assignee, status, created_at, claim_lock, claim_expires, "
             "worker_pid, worker_started_at, last_heartbeat_at, current_run_id, started_at, priority) "
             "VALUES (?, ?, 'fan', 'running', ?, ?, ?, ?, ?, ?, ?, ?, 5)",
-            (tid, tid, NOW - 86400, lock, NOW + claim_expires_in,
+            (tid, tid, now - 86400, lock, now + claim_expires_in,
              worker_pid if record_worker_pid else None,
              FINGERPRINT if record_worker_pid else None,
-             (NOW - heartbeat_age) if heartbeat_age is not None else None, run_id, started),
+             (now - heartbeat_age) if heartbeat_age is not None else None, run_id, started),
         )
-        self.event(tid, run_id, "claimed", {"lock": lock, "expires": NOW + claim_expires_in}, started)
+        self.event(tid, run_id, "claimed", {"lock": lock, "expires": now + claim_expires_in}, started)
         self.event(tid, run_id, "spawned",
                    {"pid": worker_pid, "started_at": FINGERPRINT} if record_worker_pid else {}, started)
         if owner:
@@ -100,9 +100,7 @@ class _Board:
                        {"db": str(self.ledger), "session_id": "sess-1", "pid": owner_pid or _absent_pid(base=3_950_000),
                         "request_id": request_id}, started + 3)
             if admission:
-                with sqlite3.connect(self.ledger) as store:
-                    store.execute("INSERT INTO session_admissions VALUES ('sess-1', ?, ?, ?)",
-                                  (request_id, admission[0], admission[1]))
+                seed_admission(self.store, "sess-1", request_id, *admission)
         if worker_lost:
             self.event(tid, run_id, "worker_lost",
                        {"reason": worker_lost, "claim_lock": lock, "run_id": run_id,

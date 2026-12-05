@@ -190,6 +190,21 @@ jobs:
         # carries no commit, and the packaged CLI reports "unknown".
         run: nix flake check "${{ inputs.release == true && format('path:{0}/release-source?rev={1}', runner.temp, env.CANDIDATE_COMMIT) || '.' }}" --print-build-logs
 
+      - name: Set up test environment for packaged worker
+        uses: ./.github/actions/setup-pm
+        with:
+          extras: '["all", "anthropic", "bedrock", "mistral", "fal", "modal", "daytona", "parallel-web"]'
+          test-environment: 'true'
+
+      - name: Verify packaged worker completes a real turn
+        run: |
+          set -euo pipefail
+          source="${{ inputs.release == true && format('path:{0}/release-source?rev={1}', runner.temp, env.CANDIDATE_COMMIT) || '.' }}"
+          package="$(nix build "$source#default" --no-link --print-out-paths)"
+          export HERMES_TEST_MANAGED_WORKER_WRAPPER="$package/bin/hermes-managed-worker"
+          test -x "$HERMES_TEST_MANAGED_WORKER_WRAPPER"
+          scripts/run_tests.sh --fail-on-skip tests/gateway/test_managed_worker_trampoline.py -k packaged_wrapper
+
       - name: Verify release package runtime identity
         if: inputs.release == true
         env:

@@ -83,7 +83,7 @@ def test_restart_safe_gateway_child_fails_closed_when_required(monkeypatch):
 
     monkeypatch.setattr(process_registry, "_is_supervised_gateway_process", lambda: True)
     monkeypatch.setenv("INVOCATION_ID", "managed-service")
-    monkeypatch.setattr(process_registry, "_systemd_run_user_scope_available", lambda: False)
+    monkeypatch.setattr(process_registry, "_systemd_run_user_scope_available", lambda env=None: False)
 
     with pytest.raises(RuntimeError, match="systemd-run --user --scope is unavailable"):
         process_registry.restart_safe_gateway_child_argv(
@@ -101,7 +101,7 @@ def test_restart_safe_gateway_child_degrades_without_scope(monkeypatch, caplog):
 
     monkeypatch.setattr(process_registry, "_is_supervised_gateway_process", lambda: True)
     monkeypatch.setenv("INVOCATION_ID", "managed-service")
-    monkeypatch.setattr(process_registry, "_systemd_run_user_scope_available", lambda: False)
+    monkeypatch.setattr(process_registry, "_systemd_run_user_scope_available", lambda env=None: False)
     monkeypatch.setattr(process_registry, "_scope_degraded_warned", False)
 
     command = ["python", "worker.py"]
@@ -284,12 +284,13 @@ def _stub_external_worker_launch(scheduler, monkeypatch):
     return spawned, payloads, handoff, get
 
 
-def test_scoped_wrapper_exit_without_user_bus_names_the_cause_and_invalidates_probe(
-    tmp_path, monkeypatch
-):
-    """#110803: a stale True scope verdict wraps the worker in ``systemd-run --user --scope``
-    after the user bus vanished; the wrapper exits 1 with no child. The job error must name the
-    missing bus (not a bare exit code) and the cached verdict must flip so the next fire re-probes."""
+@pytest.mark.parametrize(("detail", "probe_address", "cached"), [
+    (b"Failed to connect to user bus: Connection refused", "unix:abstract=hermes-test", False),
+    (b"Failed to connect to user bus: Connection refused", "unix:abstract=another-bus", None),
+    (b"Failed to execute worker: No such file or directory", "unix:abstract=hermes-test", None),
+])
+def test_scoped_wrapper_exit_classifies_its_own_diagnostic(tmp_path, monkeypatch, detail, probe_address, cached):
+    """An early exit on an explicit bus invalidates the cached success; only a refusal caches False."""
     from cron import scheduler
     import tools.process_registry as pr
     from tools.process_registry import GatewayChildDispatch
@@ -309,15 +310,27 @@ def test_scoped_wrapper_exit_without_user_bus_names_the_cause_and_invalidates_pr
         def poll(self):
             return 1
 
-    monkeypatch.setattr(scheduler.subprocess, "Popen", lambda *a, **k: DeadWrapper())
-    # Bus gone: systemd_user_bus_env derives nothing.
-    monkeypatch.setattr(pr, "systemd_user_bus_env", lambda base_env=None: dict(base_env or {}))
-    monkeypatch.setattr(pr, "_SYSTEMD_SCOPE_AVAILABLE", True)
-    monkeypatch.setattr(pr, "_SYSTEMD_SCOPE_PROBED_AT", pr.time.monotonic())
+    address = "unix:abstract=hermes-test"
 
-    with pytest.raises(RuntimeError, match="user D-Bus session .* disappeared"):
+    def spawn(*args, **kwargs):
+        assert kwargs["env"]["DBUS_SESSION_BUS_ADDRESS"] == address
+        os.write(kwargs["stderr"], detail)
+        return DeadWrapper()
+
+    monkeypatch.setattr(scheduler.subprocess, "Popen", spawn)
+    monkeypatch.setattr(pr, "systemd_user_bus_env", lambda base_env=None: {
+        **(base_env or {}), "DBUS_SESSION_BUS_ADDRESS": probe_address if base_env is None else address,
+    })
+    worker_bus = (address, None)
+    gateway_bus = (probe_address, None)
+    monkeypatch.setattr(pr, "_SYSTEMD_SCOPE_VERDICTS", {
+        bus: (True, pr.time.monotonic()) for bus in (worker_bus, gateway_bus)
+    })
+
+    with pytest.raises(RuntimeError, match=detail.decode()):
         scheduler._launch_external_cron_worker(job)
-    assert pr._SYSTEMD_SCOPE_AVAILABLE is False
+    assert pr._systemd_scope_cached(worker_bus) is (False if b"Connection refused" in detail else None)
+    assert pr._systemd_scope_cached(gateway_bus) is (True if gateway_bus != worker_bus else cached)
 
 
 def test_launch_external_worker_treats_a_routed_fire_as_multiplexed(tmp_path, monkeypatch):
@@ -343,7 +356,7 @@ def test_launch_external_worker_treats_a_routed_fire_as_multiplexed(tmp_path, mo
     monkeypatch.setattr(hermes_constants, "get_process_hermes_home", lambda: launch)
     monkeypatch.setattr(
         "tools.process_registry.restart_safe_gateway_child_argv",
-        lambda command, *, unit_suffix, require_restart_safe_scope=False: GatewayChildDispatch(
+        lambda command, *, unit_suffix, spawn_env, require_restart_safe_scope=False: GatewayChildDispatch(
             "scoped", ["scope", "--", *command]),
     )
     spawned, payloads, _handoff, _get = _stub_external_worker_launch(scheduler, monkeypatch)
@@ -377,7 +390,7 @@ def test_launch_external_worker_uses_restart_safe_scope_and_acknowledges(
     wrapped_commands = []
     from tools.process_registry import GatewayChildDispatch
 
-    def wrap(command, *, unit_suffix, require_restart_safe_scope=False):
+    def wrap(command, *, unit_suffix, spawn_env, require_restart_safe_scope=False):
         wrapped_commands.append((command, unit_suffix))
         return GatewayChildDispatch("scoped", ["scope", "--", *command])
 
@@ -486,7 +499,7 @@ def test_worker_dying_before_ack_names_its_stderr_cause(tmp_path, monkeypatch):
     monkeypatch.setattr(scheduler, "mark_execution_handoff_pending", lambda execution_id: {"id": execution_id})
     monkeypatch.setattr(
         "tools.process_registry.restart_safe_gateway_child_argv",
-        lambda command, *, unit_suffix, require_restart_safe_scope=False: GatewayChildDispatch(
+        lambda command, *, unit_suffix, spawn_env, require_restart_safe_scope=False: GatewayChildDispatch(
             "direct", [sys.executable, "-c", "import cron_module_that_does_not_exist"]),
     )
 
@@ -581,7 +594,7 @@ def test_launch_external_worker_stays_in_process_outside_managed_gateway(
 
     command_calls = []
 
-    def passthrough(command, *, unit_suffix, require_restart_safe_scope=False):
+    def passthrough(command, *, unit_suffix, spawn_env, require_restart_safe_scope=False):
         command_calls.append((command, unit_suffix))
         return GatewayChildDispatch("in_process", command)
 
@@ -613,7 +626,7 @@ def test_launch_external_worker_degrades_by_default_with_real_helper(
     monkeypatch.setattr(scheduler, "load_config_readonly", dict)
     monkeypatch.setattr(process_registry, "_is_supervised_gateway_process", lambda: True)
     monkeypatch.setenv("INVOCATION_ID", "managed-service")
-    monkeypatch.setattr(process_registry, "_systemd_run_user_scope_available", lambda: False)
+    monkeypatch.setattr(process_registry, "_systemd_run_user_scope_available", lambda env=None: False)
     spawned, payloads, handoff, _get = _stub_external_worker_launch(scheduler, monkeypatch)
 
     assert scheduler._launch_external_cron_worker(job) is True
@@ -967,16 +980,33 @@ def test_dispatch_failure_opens_incident_and_delivers_failure_notice(
            "deliver": "telegram:123"}
     assert scheduler.run_one_job(job, adapters=None) is True
 
+    # The fork's contract (at-least-once): the notice is ACCEPTED into the durable delivery queue under
+    # the fire fence, never sent inline, so an uncertain send cannot lose it. The incident is booked
+    # alerted only when the queue's drain actually sends it.
+    from cron import delivery_queue
+
     rows = incidents.list_incidents()
     assert len(rows) == 1
     assert rows[0]["job_id"] == "job-dispatch"
-    assert rows[0]["state"] == "alerted"
+    assert rows[0]["state"] == "detected"
     assert "Restart-safe cron worker dispatch failed" in rows[0]["error"]
-    assert len(delivered) == 1 and delivered[0].strip()
+    assert delivered == []
+    queued = delivery_queue.get_status(record["id"])
+    assert queued["status"] == "pending" and queued["for_failure"] == 1
+    assert "Restart-safe cron worker dispatch failed" in queued["content"] and queued["content"].strip()
+    assert json.loads(queued["job_json"])["_failure_incident_id"] == rows[0]["id"]
     finished = execution_ledger.get_execution(record["id"])
     assert finished["status"] == "failed"
     assert "Restart-safe cron worker dispatch failed" in finished["error"]
-    assert finished["delivery_outcome"] == "delivered"
+    assert finished["delivery_outcome"] == "queued"
+
+    # The gateway's own drain sends it (a duplicate would be acceptable, a loss is not) and only then
+    # does the incident read alerted.
+    assert scheduler.drain_delivery_queue(None, None) == 1
+    assert len(delivered) == 1 and delivered[0].strip()
+    assert incidents.list_incidents()[0]["state"] == "alerted"
+    assert delivery_queue.get_status(record["id"])["status"] == "delivered"
+    assert execution_ledger.get_execution(record["id"])["delivery_outcome"] == "delivered"
 
     # The same dispatch failure again: same signature -> incident dedup, and the
     # alerted cooldown withholds the repeat ping.
@@ -1019,12 +1049,7 @@ def test_dispatch_failure_notice_resolves_the_owning_profiles_home_channel(
         monkeypatch.setattr(scheduler, "_launch_external_cron_worker", lambda _job: False)
         monkeypatch.setattr(scheduler, "claim_dispatch", _handoff_boom)
     monkeypatch.setattr(scheduler, "mark_job_run", lambda *_a, **_k: True)
-    resolved = []
-
-    def _deliver(job, content, **_kw):
-        resolved.append(delivery._env_home_target_chat_id("telegram"))
-
-    monkeypatch.setattr(scheduler, "_deliver_result", _deliver)
+    monkeypatch.setattr(scheduler, "_deliver_result", lambda *_a, **_k: pytest.fail("notice must be queued, not sent inline"))
 
     record = execution_ledger.create_execution("job-scoped", source="builtin")
     job = {"id": "job-scoped", "execution_id": record["id"], "deliver": "telegram"}
@@ -1036,10 +1061,17 @@ def test_dispatch_failure_notice_resolves_the_owning_profiles_home_channel(
     finally:
         secret_scope.set_multiplex_active(False)
 
-    assert resolved == ["111111111"]
+    # The notice is accepted into the durable queue with the destination resolved NOW, under the
+    # owning profile's scope; retrying later never reinterprets it from another profile's home.
+    from cron import delivery_queue
+
+    queued = delivery_queue.get_status(record["id"])
+    assert queued["status"] == "pending" and queued["for_failure"] == 1
+    pinned = json.loads(queued["job_json"])["_queued_delivery_targets"]
+    assert [(t["platform"], t["chat_id"]) for t in pinned] == [("telegram", "111111111")]
     assert len(incidents.list_incidents()) == 1
     finished = execution_ledger.get_execution(record["id"])
-    assert finished["delivery_outcome"] == "delivered"
+    assert finished["delivery_outcome"] == "queued"
 
 
 def test_shutdown_does_not_interrupt_restart_safe_waiter():
@@ -1075,12 +1107,12 @@ def test_worker_delivery_queue_is_keyed_by_the_delivering_jobs_own_execution(
     monkeypatch.setattr(
         scheduler,
         "_resolve_delivery_targets",
-        lambda job, for_failure=False: [{"platform": "telegram", "chat_id": "123"}],
+        lambda job, for_failure=False, skipped=None: [{"platform": "telegram", "chat_id": "123"}],
     )
     monkeypatch.setattr(
         scheduler_delivery,
         "_resolve_delivery_targets",
-        lambda job, for_failure=False: [{"platform": "telegram", "chat_id": "123"}],
+        lambda job, for_failure=False, skipped=None: [{"platform": "telegram", "chat_id": "123"}],
     )
 
     def _standalone(*_args, **_kwargs):
@@ -1367,3 +1399,98 @@ def test_restart_wait_counts_exclude_only_scoped_workers(tmp_path, monkeypatch):
     keys = {scheduler._inflight_key(job_id) for job_id in jobs}
     assert not keys & scheduler._scope_isolated_job_ids
     assert not keys & set(scheduler._running_worker_pids)
+
+@pytest.mark.platforms("linux")
+def test_strict_cron_uses_healthy_worker_bus_after_gateway_refusal(tmp_path, monkeypatch):
+    from cron import scheduler
+    from tools import process_registry as pr
+
+    gateway = "unix:abstract=gateway"
+    worker = "unix:abstract=routed"
+    monkeypatch.setattr(scheduler, "_get_hermes_home", lambda: tmp_path)
+    monkeypatch.setattr(scheduler, "load_config_readonly", lambda: {"cron": {"require_restart_safe_scope": True}})
+    monkeypatch.setattr(pr, "_is_supervised_gateway_process", lambda: True)
+    monkeypatch.setenv("INVOCATION_ID", "managed")
+    monkeypatch.setattr(pr, "systemd_user_bus_env", lambda base_env=None: {
+        **(base_env or {}), "DBUS_SESSION_BUS_ADDRESS": gateway if base_env is None else worker,
+    })
+    refusal = b"Failed to connect to user bus: Connection refused"
+    assert pr.scoped_spawn_unavailable(pr.systemd_user_bus_env(), 1, refusal)
+    probes = []
+
+    def probe(argv, **kwargs):
+        probes.append(kwargs["env"]["DBUS_SESSION_BUS_ADDRESS"])
+        return subprocess.CompletedProcess(argv, 0)
+
+    spawned, _, _, _ = _stub_external_worker_launch(scheduler, monkeypatch)
+    monkeypatch.setattr(pr.subprocess, "run", probe)
+    monkeypatch.setattr("shutil.which", lambda name: "/usr/bin/systemd-run")
+    assert scheduler._launch_external_cron_worker({"id": "job-bus", "execution_id": "exec-1"})
+    assert probes == [worker]
+    assert "--scope" in spawned[0][0]
+    assert spawned[0][1]["env"]["DBUS_SESSION_BUS_ADDRESS"] == worker
+    assert not pr._systemd_run_user_scope_available()
+
+
+@pytest.mark.platforms("linux")
+@pytest.mark.parametrize("ledger_already_finished", [False, True])
+def test_delayed_scoped_wrapper_exit_classifies_refusal_without_ack(tmp_path, monkeypatch, ledger_already_finished):
+    import threading
+    from cron import scheduler
+    from tools import process_registry as pr
+
+    address = "unix:abstract=late-refusal"
+    monkeypatch.setattr(pr, "systemd_user_bus_env", lambda base_env=None: {
+        **(base_env or {}), "DBUS_SESSION_BUS_ADDRESS": address,
+    })
+    # Seed a confirmed success so only the delayed wrapper can change the verdict.
+    pr.scoped_spawn_unavailable(pr.systemd_user_bus_env(), 1, b"unrelated failure")
+    monkeypatch.setattr("shutil.which", lambda name: "/usr/bin/systemd-run")
+    monkeypatch.setattr(pr.subprocess, "run", lambda argv, **kw: subprocess.CompletedProcess(argv, 0))
+    assert pr._systemd_run_user_scope_available()
+    monkeypatch.setattr(scheduler, "_get_hermes_home", lambda: tmp_path)
+    monkeypatch.setattr(pr, "restart_safe_gateway_child_argv", lambda command, **kwargs:
+                        pr.GatewayChildDispatch("scoped", ["systemd-run", "--", *command]))
+    monkeypatch.setattr(scheduler, "mark_execution_handoff_pending", lambda eid: {"id": eid})
+    monkeypatch.setattr(scheduler, "HANDOFF_ADOPTION_GRACE_SECONDS", 0)
+    monkeypatch.setattr(scheduler, "get_execution", lambda eid: {"status": "completed" if ledger_already_finished else "running"})
+    recover = Mock(return_value=True)
+    monkeypatch.setattr(scheduler, "terminalize_dead_owner", recover)
+    refusal = b"Failed to connect to user bus: Connection refused"
+
+    release = threading.Event()
+    observed = threading.Event()
+    classify = pr.scoped_spawn_unavailable
+
+    def record_exit(env, code, stderr):
+        refused = classify(env, code, stderr)
+        observed.set()
+        return refused
+
+    monkeypatch.setattr(pr, "scoped_spawn_unavailable", record_exit)
+
+    def wait(timeout=None):
+        if ledger_already_finished:
+            if timeout is not None:
+                raise subprocess.TimeoutExpired("wrapper", timeout)
+            assert release.wait(5)
+        return 1
+
+    def spawn(argv, **kwargs):
+        os.write(kwargs["stderr"], refusal)
+        return Mock(wait=wait, poll=lambda: None)
+
+    monkeypatch.setattr(scheduler.subprocess, "Popen", spawn)
+    job = {"id": "job-late", "execution_id": "exec-1"}
+    if ledger_already_finished:
+        assert scheduler._launch_external_cron_worker(job)
+        recover.assert_not_called()
+        release.set()
+        assert observed.wait(5)
+    else:
+        with pytest.raises(scheduler._ExternalWorkerPostHandoffError, match="Connection refused"):
+            scheduler._launch_external_cron_worker(job)
+        recover.assert_called_once()
+        assert recover.call_args.args == ("exec-1",)
+    monkeypatch.setattr(pr.subprocess, "run", lambda *a, **kw: pytest.fail("lost wrapper refusal"))
+    assert not pr._systemd_run_user_scope_available()

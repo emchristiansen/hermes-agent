@@ -88,7 +88,12 @@ def _mirror_subagent_to_child(event_type: str, payload: dict, profile_home) -> N
             _emit("tool.start", csid, tool)
         else:
             summary = str(payload.get("summary") or payload.get("text") or "")
-            _emit("message.complete", csid, {"text": summary})
+            # A completed child may summarize an HTTP response. Preserve its success
+            # verdict so Desktop does not mistake "HTTP 200 OK" for a provider failure.
+            terminal = {"text": summary}
+            if payload.get("status") == "completed":
+                terminal["status"] = "complete"
+            _emit("message.complete", csid, terminal)
             _child_mirrors.pop(key, None)
 
 
@@ -192,11 +197,12 @@ def _agent_cbs(sid: str) -> dict:
     return callbacks
 
 
-def _apply_project_workspace(task_id: str, path: str, _name: str = "") -> None:
+def _apply_project_workspace(task_id: str, path: str, _name: str = "") -> bool:
     """Intentional workspace move from the project_* tools: re-anchor the live session's cwd
-    and push session.info. The ONLY auto-cwd path — an explicit tool call, never a `cd`."""
+    and push session.info. The ONLY auto-cwd path — an explicit tool call, never a `cd`.
+    False when no live session owns *task_id* (the tool then reports ``moved: false``)."""
     if not path:
-        return
+        return False
     # task_id is the durable session_key; _sessions (and desktop event routing) key by sid.
     key = str(task_id or "")
     with _sessions_lock:
@@ -206,7 +212,7 @@ def _apply_project_workspace(task_id: str, path: str, _name: str = "") -> None:
             ("", None))
     resolved = os.path.abspath(os.path.expanduser(str(path)))
     if session is None or not os.path.isdir(resolved):
-        return
+        return False
     # explicit switch supersedes a settle-adopted cwd
     session.update(cwd=resolved, explicit_cwd=True, cwd_from_settle=False)
     _register_session_cwd(session)
@@ -220,6 +226,7 @@ def _apply_project_workspace(task_id: str, path: str, _name: str = "") -> None:
         _emit("session.info", sid, info)
     except Exception:
         logger.debug("failed to emit session.info after project workspace move", exc_info=True)
+    return True
 
 
 def _wire_callbacks(sid: str):
@@ -425,7 +432,9 @@ def _background_agent_kwargs(agent, task_id: str) -> dict:
         # The side agent persists into the PARENT's store: a named-profile chat's ``bg_*`` rows
         # belong to that profile's state.db, not the launch handle.
         "platform": "tui", "session_db": getattr(agent, "_session_db", None) or _get_db(), "fallback_model": fallback,
-        "side_agent": True}
+        "side_agent": True,
+        # A --skip-memory session's /bg agent loads no memory provider and no MEMORY.md/USER.md either.
+        **({"skip_memory": True} if getattr(agent, "_session_skip_memory", False) is True else {})}
 
 
 def _ephemeral_preview_agent_kwargs(agent, task_id: str) -> dict:
@@ -433,23 +442,27 @@ def _ephemeral_preview_agent_kwargs(agent, task_id: str) -> dict:
             "enabled_toolsets": ["terminal", "file"], "session_db": None, "skip_memory": True}
 
 
+def _inherit_session_skip_memory(parent, side_agent) -> None:
+    """A --skip-memory session's side agent carries the session opt-out, not just ``skip_memory``: its own
+    delegates then stay memoryless (``tools/delegate_tool.py``). A legacy ``skip_memory`` agent is unchanged."""
+    if getattr(parent, "_session_skip_memory", False) is True:
+        from agent.agent_init_skip_memory import apply_session_skip_memory
+        apply_session_skip_memory(side_agent)
+
+
 @contextlib.contextmanager
 def _side_agent_session_db(parent_db):
-    """A side agent's OWN registry reference on the parent's store for the duration of its turn.
+    """A side agent's OWN reference on the parent's store for the duration of its turn.
     Handing the parent's object across is not enough: the parent releases its reference from
-    ``AIAgent.close()`` / a session reset, and when it was the last holder the registry tears the
-    connection down under the still-running background turn (the delegated-child path acquires
+    ``AIAgent.close()`` / a session reset, and when it was the last holder the store closes
+    under the still-running background turn (the delegated-child path opens its own reference
     the same way, ``tools/delegate_tool._open_child_session_db``). Released on exit."""
-    path = getattr(parent_db, "db_path", None)
-    if parent_db is None or path is None:
+    if not _is_handle(parent_db):
         yield parent_db
         return
-    from hermes_state_registry import acquire, release_or_close
-    db = acquire(path)
-    try:
+    from persistence_assembly import open_persistence
+    with open_persistence(parent_db.scope, eager=True) as db:
         yield db
-    finally:
-        release_or_close(db)
 
 
 def _preview_restart_history(messages: list[dict] | None, max_messages: int = 24,
@@ -543,7 +556,7 @@ def _rebuild_session_agent(sid: str, session: dict, **kwargs):
     """
     old_agent = session.get("agent")
     profile_home = session.get("profile_home")
-    session_db = getattr(old_agent, "_session_db", None)
+    session_db, persistence = getattr(old_agent, "_session_db", None), getattr(old_agent, "persistence", None)
     # No live agent to inherit from (rebuild before the deferred build ran): open the profile's store the
     # same FAIL-CLOSED way _start_agent_build does rather than letting _make_agent reach for the launch db.
     opened = session_db is None and bool(profile_home)
@@ -553,6 +566,7 @@ def _rebuild_session_agent(sid: str, session: dict, **kwargs):
         config_model_seen = _config_model_target()
         if opened:
             session_db = _open_profile_session_db(profile_home)
+            persistence = _persistence_beside(session_db)
         # A rebuild is not a conversation boundary (/new pops the pins before calling us): carry the
         # session's /model, /reasoning and /fast picks, else config_model_seen below hides the
         # reversion from the per-turn sync.
@@ -562,11 +576,12 @@ def _rebuild_session_agent(sid: str, session: dict, **kwargs):
                            ("create_service_tier_override", "service_tier_override")):
             if kwarg not in kwargs and session.get(pin) is not None:
                 kwargs[kwarg] = session[pin]
-        agent = _make_agent(sid, session["session_key"], session_db=session_db, **kwargs)
+        agent = _make_agent(sid, session["session_key"], session_db=session_db, persistence=persistence, **kwargs)
     except BaseException:
         if opened and session_db is not None:
             with contextlib.suppress(Exception):
                 session_db.close()
+            _release_persistence(persistence)
         raise
     finally:
         if scopes is not None:
@@ -590,6 +605,7 @@ def _rebuild_session_agent(sid: str, session: dict, **kwargs):
             elif opened:
                 with contextlib.suppress(Exception):
                     session_db.close()
+                _release_persistence(persistence)
     if closed_midbuild:
         with contextlib.suppress(Exception), _session_profile_runtime_scope(session):
             if hasattr(agent, "close"):
@@ -597,6 +613,7 @@ def _rebuild_session_agent(sid: str, session: dict, **kwargs):
         if opened:
             with contextlib.suppress(Exception):
                 session_db.close()
+            _release_persistence(persistence)
         raise RuntimeError("session was closed while its agent was being rebuilt")
     return agent
 

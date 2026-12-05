@@ -41,8 +41,10 @@ def test_client_config_projection_keeps_session_policy_and_secrets_private(tmp_p
                 assert (await rpc(ws, 'config.get', key='project', session_id=sid, cwd=str(home)))['result']['cwd'] == str(home)
                 assert (await rpc(ws, 'config.get', key='approvals.mode'))['result']['value'] == 'manual'
                 assert (await rpc(ws, 'config.get', key='theme'))['result']['value'] == 'light'
-                assert (await rpc(ws, 'config.set', key='busy', session_id=sid, value='queue'))['result']['value'] == 'queue'
-                assert (await rpc(ws, 'config.get', key='busy', session_id=sid))['result']['value'] == 'queue'
+                # Every message steers (Eric, 2026-11-04; gateway/session_busy_controls.py busy_config): a
+                # client asking for ``queue`` is told ``steer``.
+                assert (await rpc(ws, 'config.set', key='busy', session_id=sid, value='queue'))['result']['value'] == 'steer'
+                assert (await rpc(ws, 'config.get', key='busy', session_id=sid))['result']['value'] == 'steer'
                 for method, params, reason in [
                     ('config.get', {'key': 'full', 'profile': 'foreign'}, 'profile_mismatch'),
                     ('config.get', {'key': 'full', 'session_id': sid, 'source': 'gui'}, 'invalid_params'),

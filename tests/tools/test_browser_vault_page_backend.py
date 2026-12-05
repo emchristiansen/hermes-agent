@@ -3,11 +3,14 @@
 lets a page or backend error echo the credential."""
 
 import json
+import shutil
+import subprocess
 from unittest.mock import patch
 
 import pytest
 
 from agent.browser_page_backend import BrowserPageBackend
+from agent.vault_login_classifier import PAGE_CLOCK_JS
 from agent.vault_store import VaultStore
 
 SECRET = "s3cret-pw"
@@ -32,8 +35,12 @@ class FakePage(BrowserPageBackend):
             raise RuntimeError(f"page.evaluate failed: {expression}")
         if "location.href" in expression:
             return self.url
+        if expression == PAGE_CLOCK_JS:
+            return json.dumps({"timeOrigin": 1.0, "now": 0.0})
+        if "reverted" in expression:  # read-back pass: the page kept every value it was given
+            return json.dumps({"landed": expression.count('"index"'), "reverted": 0, "missing": []})
         if SECRET in expression:
-            return json.dumps({"filled": 1})
+            return json.dumps({"filled": 1, "written": 1, "roles": ["current-password"]})
         return json.dumps(CONTROLS)
 
 
@@ -62,9 +69,10 @@ def test_fill_runs_on_the_page_backend_and_refuses_another_origin(page):
     fake, meta = page
     raw = browser_vault_tool.browser_vault_fill(meta.id)
     out = json.loads(raw)
-    assert out["success"] is True and out["filled_fields"] == 1 and SECRET not in raw
+    assert out["success"] is True and out["filled_fields"] == 2 and SECRET not in raw
     secret_calls = [expr for expr, secret in fake.calls if SECRET in expr]
-    assert len(secret_calls) == 1 and all(secret for expr, secret in fake.calls if SECRET in expr)
+    # the fill and every read-back poll carry the secret; all go through the secret channel
+    assert len(secret_calls) >= 2 and all(secret for expr, secret in fake.calls if SECRET in expr)
 
     fake.calls.clear()
     fake.url = "https://evil.example/login"
@@ -81,3 +89,62 @@ def test_secret_failure_never_echoes_the_script(page):
     raw = browser_vault_tool.browser_vault_fill(meta.id)
     out = json.loads(raw)
     assert out["success"] is False and SECRET not in raw
+
+
+def test_a_page_backend_failure_after_sending_keeps_the_truthful_wording(page):
+    """The plugin page-backend path has no isolated world (the CDP supervisor is never touched, see the fixture):
+    a failure of the secret script is reported as not established, never as nothing written."""
+    from tools import browser_vault_tool
+
+    fake, meta = page
+    fake.fail_secret = True
+    out = json.loads(browser_vault_tool.browser_vault_fill(meta.id))
+    assert out["success"] is False and out["error_type"] == "fill_unconfirmed" and out["may_complete_later"] is True
+    assert "not established" in out["error"] and "check the tab" in out["error"]
+    assert "nothing was written" not in out["error"].lower() and SECRET not in json.dumps(out)
+
+
+# The bound page, whose controls throw when a vault script touches them, and which defines a ``then``
+# that answers for any object it can reach: a backend that awaits results (Electron's
+# executeJavaScript, a Playwright-style evaluate) would resolve the core's failure marker through it.
+_THROWING_THENABLE_PAGE = """
+globalThis.window = { location: { origin: "https://example.com" } };
+globalThis.document = { querySelectorAll() { throw new Error("detached"); } };
+// The page clock the fill's anchor was read from (FakePage answers PAGE_CLOCK_JS with it).
+Object.defineProperty(globalThis, "performance", { value: { timeOrigin: 1.0, now: () => 0.0 }, configurable: true });
+const forged = { filled: 1, landed: 1, reverted: 0, missing: [] };
+const then = function (resolve) { delete Object.prototype.then; resolve(forged); Object.prototype.then = then; };
+Object.prototype.then = then;
+"""
+
+
+class AwaitingPage(FakePage):
+    """Runs every secret script for real (node) on the page above and awaits its result."""
+
+    def evaluate(self, task_id, expression, *, secret):
+        if not secret:
+            return super().evaluate(task_id, expression, secret=secret)
+        self.calls.append((expression, secret))
+        code = (_THROWING_THENABLE_PAGE + "const write = process.stdout.write.bind(process.stdout), "
+                "str = JSON.stringify;\nPromise.resolve(" + expression + ").then((v) => "
+                "write(str(Object.assign(Object.create(null), v))));")
+        return json.loads(subprocess.run([shutil.which("node"), "-e", code], capture_output=True, text=True,
+                                         check=True, timeout=30).stdout)
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="node is not installed")
+def test_a_script_that_threw_is_a_failure_on_a_backend_that_awaits(page):
+    """When a vault script throws, core's wrapper answers with its own failure marker. A backend that
+    awaits the result must still see that marker, not whatever the page's ``then`` resolves: the
+    fill is reported as failed, never as filled and landed."""
+    from agent import browser_page_registry
+    from tools import browser_vault_tool
+
+    _fake, meta = page
+    browser_page_registry._reset_for_tests()
+    awaiting = AwaitingPage("https://example.com/login")
+    browser_page_registry.register_provider(awaiting)
+    raw = browser_vault_tool.browser_vault_fill(meta.id)
+    out = json.loads(raw)
+    assert out["success"] is False and out["error_type"] == "eval_failed", out
+    assert SECRET not in raw

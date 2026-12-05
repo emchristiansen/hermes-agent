@@ -327,6 +327,11 @@ stdenv.mkDerivation (finalAttrs: {
            for arg in ("--set", key, value)]
     for command in description["commands"].values():
         print(shlex.join(["makeAgentWrapper", command["source"], command["destination"], *env]))
+    # Keep the task cwd while ensuring the selected package precedes inherited
+    # PYTHONPATH and Python does not prepend the caller's current directory.
+    print(shlex.join(["makeAgentWrapper", "${hermesVenv}/bin/python3", "bin/hermes-managed-worker",
+                      *env, "--prefix", "PYTHONPATH", ":", "${hermesVenv}/${sitePackagesPath}",
+                      "--add-flags", "-P -m agent.managed_worker"]))
     PY
     source "$TMPDIR/agent-wrappers.sh"
 

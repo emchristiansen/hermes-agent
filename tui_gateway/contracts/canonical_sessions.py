@@ -7,7 +7,7 @@ from typing import Literal
 from pydantic import RootModel
 
 from .base import JsonValue, Params, Result
-from .common import ProfileParams, TranscriptMessage
+from .common import CanonicalClientIdentity, ProfileParams, TranscriptMessage
 from .connectors_operation import ConnectionRequestPayload
 from .sessions import OpenRequestEntry, TodoState
 from .canonical import (AdmissionStatus, CanonicalClientLabel, CanonicalSessionRef, PromptResponseResult,
@@ -17,14 +17,6 @@ from .registry import canonical_method
 
 class CanonicalSessionParams(ProfileParams):
     session_id: str
-
-
-class CanonicalClientIdentity(Params):
-    """A client naming itself: ``name`` matches ``[a-z0-9][a-z0-9._-]{0,63}``, ``version`` is 1-64
-    printable ASCII without spaces. Attribution only (owners advertising ``session-client-v1``)."""
-
-    name: str
-    version: str | None = None
 
 
 class CanonicalCreateParams(ProfileParams):
@@ -42,6 +34,8 @@ class CanonicalCreateParams(ProfileParams):
     reasoning: str | None = None
     max_turns: int | str | None = None
     ignore_rules: bool = False
+    # `--skip-memory`: no memory provider and no MEMORY.md/USER.md for this session; rules, SOUL and skills load.
+    skip_memory: bool = False
     yolo: bool = False
     safe_mode: bool = False
     ignore_user_config: bool = False
@@ -182,7 +176,7 @@ class CanonicalListParams(ProfileParams):
     title: str | None = None
     include_hidden: bool = False
     # Only conversations of this folder, judged on each conversation's first row by the classic CLI's
-    # ``hermes -c`` rule (``hermes_state_sessions.workspace_key``): its git repo root equals this, or
+    # ``hermes -c`` rule (``persistence.conversation.sessions.workspace_key``): its git repo root equals this, or
     # (no root recorded) its cwd is this folder or under it. Pass the caller's repo root (else its cwd).
     workspace: str | None = None
     # Each row also carries the picker fields below (off by default: a live-list poll does not pay for them).
@@ -318,6 +312,13 @@ class CanonicalCorrectionAck(Result):
     # Only on a 'rejected' no agent ever saw (none was live): safe to admit as the next prompt. A plain
     # 'rejected' may follow delivery (a Codex steer whose ACK timed out), so clients never re-send it.
     delivered: Literal[False] | None = None
+    # A managed worker keeps each correction durably before this ACK: ``admission_id`` names its kept
+    # copy, a queued admission of the session that settles ``steered`` when the running turn confirms
+    # it consumed the text, and otherwise runs as the session's own next turn.
+    admission_id: str | None = None
+    # A running Kanban card attempt's correction that the attempt did not take: kept on its task as a
+    # comment, which the task's next attempt reads (comes with ``rejected``, ``delivered: false``).
+    kept: Literal['task_comment'] | None = None
 
 
 class CanonicalCorrectionResult(RootModel):

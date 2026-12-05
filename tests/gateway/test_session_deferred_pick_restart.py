@@ -97,9 +97,11 @@ def test_a_guarded_deferred_pick_is_asked_again_after_an_owner_restart(tmp_path)
                OPENAI_API_KEY='loopback-only', OPENAI_BASE_URL=url, PYTHONUNBUFFERED='1')
 
     def terminal(name):
+        # A follower admitted behind a running turn is first handed to it (terminal, outcome ``steering``:
+        # every message steers, Eric 2026-11-04) and settles with it, so wait past that hand-off.
         with sqlite3.connect(home / 'state.db') as db:
-            row = db.execute('SELECT status FROM session_admissions WHERE request_id=?', (name,)).fetchone()
-        return row and row[0] == 'terminal'
+            row = db.execute('SELECT status, outcome FROM session_admissions WHERE request_id=?', (name,)).fetchone()
+        return row and row[0] == 'terminal' and row[1] != 'steering'
 
     def pending(sid):
         with sqlite3.connect(home / 'state.db') as db:

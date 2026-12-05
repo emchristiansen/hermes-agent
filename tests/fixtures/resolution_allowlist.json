@@ -128,11 +128,6 @@
     "kind": "bare_which"
   },
   {
-    "path": "hermes_cli/boot_bootstrap.py",
-    "symbol": "_git_binary",
-    "kind": "bare_which"
-  },
-  {
     "path": "hermes_cli/cli_session_mixin.py",
     "symbol": "CLISessionMixin._clear_terminal_on_exit",
     "kind": "bare_which"
@@ -205,11 +200,6 @@
   {
     "path": "hermes_cli/gateway_windows.py",
     "symbol": "_exec_schtasks",
-    "kind": "bare_which"
-  },
-  {
-    "path": "hermes_cli/git_credentials.py",
-    "symbol": "_credential_fill",
     "kind": "bare_which"
   },
   {
@@ -294,11 +284,6 @@
   },
   {
     "path": "hermes_cli/main_tui_launch.py",
-    "symbol": "_restore_tui_workspace",
-    "kind": "bare_which"
-  },
-  {
-    "path": "hermes_cli/main_tui_launch.py",
     "symbol": "_tui_node_bin",
     "kind": "bare_which"
   },
@@ -318,9 +303,10 @@
     "kind": "bare_which"
   },
   {
-    "path": "hermes_cli/session_lost_and_found.py",
+    "path": "persistence/sqlite/admin/_lost_and_found.py",
     "symbol": "find_sqlite3_cli",
-    "kind": "bare_which"
+    "kind": "bare_which",
+    "reason": "the SQLite backend's salvage resolves the sqlite3 CLI the way hermes_cli/session_lost_and_found.py::find_sqlite3_cli does"
   },
   {
     "path": "hermes_cli/setup_tts.py",
@@ -444,21 +430,6 @@
     "kind": "bare_which"
   },
   {
-    "path": "tools/checkpoint_manager.py",
-    "symbol": "_init_store",
-    "kind": "bare_which"
-  },
-  {
-    "path": "tools/checkpoint_manager.py",
-    "symbol": "_run_git",
-    "kind": "bare_which"
-  },
-  {
-    "path": "tools/checkpoint_manager_profile_rename.py",
-    "symbol": "migrate_profile_checkpoint_projects",
-    "kind": "bare_which"
-  },
-  {
     "path": "tools/computer_use/cua_backend_daemon.py",
     "symbol": "_validate_cua_driver_app_signature",
     "kind": "bare_which"
@@ -534,6 +505,18 @@
     "kind": "bare_which"
   },
   {
+    "path": "tools/process_registry_scope_custody.py",
+    "symbol": "_journal_records_oom_kill",
+    "kind": "bare_which",
+    "reason": "asks the host's own systemd journal (journalctl --user) whether the process registry's transient scope was OOM-killed, beside process_registry's systemd-run/systemctl sites; absent journalctl means unknown"
+  },
+  {
+    "path": "tools/process_registry_scope_custody.py",
+    "symbol": "_scope_cgroup",
+    "kind": "bare_which",
+    "reason": "asks the host's own systemd user manager (systemctl --user show) for the registry scope's cgroup, beside process_registry's systemd-run/systemctl sites; absent systemctl raises _ScopeUnknown"
+  },
+  {
     "path": "tools/read_extract.py",
     "symbol": "_pdf_page_texts",
     "kind": "bare_which"
@@ -596,11 +579,6 @@
   {
     "path": "tools/voice_mode.py",
     "symbol": "_wsl_powershell_tts_available",
-    "kind": "bare_which"
-  },
-  {
-    "path": "tools/working_diff.py",
-    "symbol": "_run",
     "kind": "bare_which"
   },
   {

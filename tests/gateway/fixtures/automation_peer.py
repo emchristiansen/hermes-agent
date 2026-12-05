@@ -161,7 +161,10 @@ async def probe(root, base, mode):
                     automatic = [r for r in ledger if r['principal_id'].startswith('automation:')]
                     assert automatic, {'failure': 'producer ACK bypassed canonical durable FIFO', 'ledger': ledger,
                                        'daemon_tail': (home / 'daemon.log').read_text()[-6000:]}
-                    assert automatic[0]['status'] == 'queued', automatic
+                    # Fork: every message steers (Eric 2026-11-04, gateway/session_busy_ingress.py): a process/timer notice
+                    # admitted while a claim runs is handed to that claim (terminal/'steering', still its own FIFO row);
+                    # one no boundary reads goes back to its queue place. Either is the committed, not-yet-run state.
+                    assert (automatic[0]['status'], automatic[0]['outcome']) in {('queued', None), ('terminal', 'steering')}, automatic
                     assert next(r for r in ledger if r['request_id'] == 'held')['status'] == 'started'
                     assert automatic[0]['seq'] > next(r for r in ledger if r['request_id'] == 'human-follower')['seq']
                     model.release.set()

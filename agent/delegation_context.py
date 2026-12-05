@@ -19,6 +19,8 @@ _NON_DISPATCHER_OWNED_CONTEXT: ContextVar[bool] = ContextVar("hermes_non_dispatc
 
 DELEGATED_CHILD_ENV_MARKER = "HERMES_DELEGATED_CHILD_CONTEXT"
 
+COCKPIT_OWNER_ENV = "COCKPIT_OWNER_RECEIPT_DIR"
+
 KANBAN_ENV_KEYS: tuple[str, ...] = (
     "HERMES_KANBAN_TASK", "HERMES_KANBAN_RUN_ID", "HERMES_KANBAN_CLAIM_LOCK",
     "HERMES_KANBAN_GOAL_MODE", "HERMES_KANBAN_GOAL_MAX_TURNS",
@@ -133,6 +135,8 @@ def scrub_kanban_env(env: Mapping[str, str] | MutableMapping[str, str]) -> dict[
     onto its scratch root and unfence the real one).
     """
     cleaned = {k: v for k, v in env.items() if k not in KANBAN_ENV_KEYS}
+    if not is_dispatcher_owned_worker_context() or env.get(DELEGATED_CHILD_ENV_MARKER):
+        cleaned.pop(COCKPIT_OWNER_ENV, None)
     # Only the gateway mints ``kanban`` sessions: a descendant ``hermes chat`` sending it is refused.
     if cleaned.get("HERMES_SESSION_SOURCE") == "kanban":
         del cleaned["HERMES_SESSION_SOURCE"]
@@ -146,10 +150,11 @@ def kanban_path_is_fenced(path: os.PathLike[str] | str) -> bool:
     process: always for an in-process delegate child (the parent's own board); for a spawned
     descendant only when *path* is the dispatcher-pinned ``HERMES_KANBAN_DB`` or lies under the
     fenced root the marker carries. A legacy ``"1"`` marker fences everything."""
+    from agent.swarm_capabilities import worker_board_management_enabled
     if _DELEGATED_CHILD_CONTEXT.get():
-        return True
+        return not worker_board_management_enabled()
     marker = os.environ.get(DELEGATED_CHILD_ENV_MARKER, "")
-    if not marker:
+    if not marker or worker_board_management_enabled():
         return False
     if marker == "1":
         return True
@@ -181,7 +186,7 @@ def delegated_child_subprocess_env(
     Location and credentials are untouched; callers retain their existing secret policy.
     Dispatcher workers and supervised tool transports grant their own explicit scope.
     """
-    if not (is_delegated_child_process_context() or os.environ.get("HERMES_KANBAN_TASK")
-            or (env and (env.get("HERMES_KANBAN_TASK") or env.get(DELEGATED_CHILD_ENV_MARKER)))):
+    if (is_dispatcher_owned_worker_context() and not os.environ.get("HERMES_KANBAN_TASK")
+            and not (env and (env.get("HERMES_KANBAN_TASK") or env.get(DELEGATED_CHILD_ENV_MARKER)))):
         return None if env is None else dict(env)
     return scrub_kanban_env(os.environ if env is None else env)

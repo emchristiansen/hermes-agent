@@ -8,6 +8,7 @@ pairing code to the chat.
 """
 
 import asyncio
+import threading
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -24,11 +25,23 @@ from tools.process_registry import ProcessRegistry, ProcessSession
 # Helpers
 # ---------------------------------------------------------------------------
 
+def _with_settlement_state(session):
+    """A fake session carrying the fields the fork's settled-completion read takes under the session lock
+    (``process_registry_awaiting.completion_settled``, 60444cf07c): a real ProcessSession always has them."""
+    defaults = {"_lock": threading.Lock(), "_reader_thread": None, "_outcome_final": False, "_kills_in_flight": 0,
+                "_finish_claimed": False, "_completion_event": threading.Event(),
+                "_reader_finish_requested": threading.Event()}
+    for name, value in defaults.items():
+        if not hasattr(session, name):
+            setattr(session, name, value)
+    return session
+
+
 class _FakeRegistry:
     """Return pre-canned sessions, then None once exhausted."""
 
     def __init__(self, sessions):
-        self._sessions = list(sessions)
+        self._sessions = [_with_settlement_state(s) for s in sessions]
         self._completion_consumed: set = set()
 
     def get(self, session_id):

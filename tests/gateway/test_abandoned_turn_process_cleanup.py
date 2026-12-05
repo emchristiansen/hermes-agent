@@ -434,7 +434,7 @@ def test_dump_wedged_turn_stacks_never_raises(monkeypatch):
 def _plain_spawn(monkeypatch):
     """The systemd-run --user --scope wrapper is irrelevant here and stalls under pytest."""
     import tools.process_registry as _pr
-    monkeypatch.setattr(_pr, "_SYSTEMD_SCOPE_AVAILABLE", False)
+    monkeypatch.setattr(_pr, "_systemd_run_user_scope_available", lambda env=None: False)
 
 
 def _bind_session(session_key, session_id, platform="telegram"):

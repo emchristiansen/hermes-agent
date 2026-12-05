@@ -168,14 +168,8 @@ class CLIModalMixin:
             return
 
         if self._agent_running:
-            # Agent busy → honour the configured busy-input behaviour (interrupt/steer remain
-            # reachable via the normal Enter path).
-            if self.busy_input_mode == "interrupt":
-                self._interrupt_queue.put(text)
-            else:
-                self._pending_input.put(text)
-            preview = text[:80] + ("..." if len(text) > 80 else "")
-            _cprint(f"  {t('cli.editor.queued_next_turn', preview=preview)}")
+            # Agent busy → the Enter path's own routing: every message steers the running turn.
+            self._tui_enter_while_busy(text, [], text)
         else:
             self._pending_input.put(text)
         _done()
@@ -347,12 +341,14 @@ class CLIModalMixin:
                 "selected": 0,
                 "response_queue": response_queue}
             self._slash_confirm_deadline = _time.monotonic() + timeout
+            self._sync_program_status()  # repaints via the throttled path, not _paint_now
             self._invalidate()
 
         def _teardown_modal() -> None:
             self._slash_confirm_state = None
             self._slash_confirm_deadline = 0
             self._restore_modal_input_snapshot()
+            self._sync_program_status()
             self._invalidate()
 
         def _run_on_app_loop(fn) -> bool:
