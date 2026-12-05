@@ -165,6 +165,74 @@ def test_settlement_records_done_retains_workspace_and_attributes_nothing_to_the
     assert f"retained:  {ws}" in out and "no expiry" in out
 
 
+def test_lost_settlement_reply_recovers_the_committed_outcome(env, capsys):
+    conn, _, _ = env
+    tid, ws = scratch(conn)
+    original = crashed_and_blocked(conn, tid)
+    other = kb.create_task(conn, title="eligible for promotion", assignee="implementer")
+    with kb.write_txn(conn):
+        conn.execute("UPDATE tasks SET status='todo' WHERE id=?", (other,))
+    assert kb.get_task(conn, tid).consecutive_failures > 0
+
+    # Terminate immediately after the settlement transaction has committed, before the CLI replies.
+    crash_after_commit = """
+import os, runpy
+from hermes_cli import kanban_db_retention as retention
+settle = retention._settle_fenced
+def lose_reply(*args, **kwargs):
+    result = settle(*args, **kwargs)
+    if result[0]:
+        os._exit(73)
+    return result
+retention._settle_fenced = lose_reply
+runpy.run_module("hermes_cli.main", run_name="__main__")
+"""
+    args = settle_args(tid, original)
+    lost = subprocess.run([sys.executable, "-c", crash_after_commit, "kanban", *args],
+                          cwd=Path(__file__).resolve().parents[2], capture_output=True,
+                          text=True, timeout=180)
+    assert lost.returncode == 73, lost.stderr
+    with kbc.connect_closing() as reopened:
+        task = kb.get_task(reopened, tid)
+        assert (task.status, task.result, task.consecutive_failures) == ("done", RESULT, 0)
+        assert task.completed_at is not None and task.block_kind is None
+        assert kb.get_task(reopened, other).status == "ready"
+        committed = image(reopened, tid)
+        _, runs, events, retentions = committed
+        book, = [r for r in runs if r["id"] != original]
+        event, = [e for e in events if e["kind"] == "completed"]
+        retention, = retentions
+        assert event["run_id"] == book["id"]
+        assert json.loads(retention["settlement"])["expected_terminal_run"] == original
+
+    corrected = "Corrected handoff after the lost reply"
+    rc, out = outcome(capsys, "edit", tid, "--result", corrected, "--metadata", "{}")
+    assert rc == 0, out
+    edited = image(conn, tid)
+    assert kb.get_task(conn, tid).result == corrected
+    assert edited[1][-1]["summary"] == corrected
+    assert json.loads(edited[1][-1]["metadata"]) == {}
+
+    rc, out = outcome(capsys, *args)
+    assert rc == 0, out
+    assert f"bookkeeping run {book['id']}; workspace retained at {ws}" in out
+    assert image(conn, tid) == edited
+
+
+def test_retry_without_workspace_returns_the_recorded_receipt_after_event_gc(env, capsys):
+    conn, _, _ = env
+    tid = kb.create_task(conn, title="accepted without a workspace", assignee="implementer")
+    original = crashed_and_blocked(conn, tid)
+    args = settle_args(tid, original)
+    first = outcome(capsys, *args)
+    assert first[0] == 0 and "no workspace to retain" in first[1]
+    with kb.write_txn(conn):
+        conn.execute("DELETE FROM task_events WHERE task_id=? AND kind='completed'", (tid,))
+    committed = image(conn, tid)
+    assert outcome(capsys, *args) == first
+    assert image(conn, tid) == committed
+
+
 def test_ordinary_completion_still_cleans_an_unretained_workspace(env, capsys):
     conn, calls, _ = env
     tid, ws = scratch(conn)
@@ -326,17 +394,17 @@ def test_refuses_a_running_card_with_a_live_claim(env, capsys):
     conn, _, _ = env
     tid, ws = scratch(conn)
     task = kb.claim_task(conn, tid, claimer="dispatcher")
-    assert_refused(capsys, conn, tid, ws, settle_args(tid, task.current_run_id), "status is running")
+    assert_refused(capsys, conn, tid, ws, settle_args(tid, task.current_run_id), "still holds a run or claim")
 
 
-def test_refuses_review_scheduled_and_todo(env, capsys):
+@pytest.mark.parametrize("status", ["done", "archived", "failed", "cancelled"])
+def test_refuses_terminal_card(env, capsys, status):
     conn, _, _ = env
-    for status in ("review", "scheduled", "todo", "done"):
-        tid, ws = scratch(conn, title=status)
-        original = crashed_and_blocked(conn, tid)
-        with kb.write_txn(conn):
-            conn.execute("UPDATE tasks SET status=? WHERE id=?", (status, tid))
-        assert_refused(capsys, conn, tid, ws, settle_args(tid, original), f"status is {status}")
+    tid, ws = scratch(conn, title=status)
+    original = crashed_and_blocked(conn, tid)
+    with kb.write_txn(conn):
+        conn.execute("UPDATE tasks SET status=? WHERE id=?", (status, tid))
+    assert_refused(capsys, conn, tid, ws, settle_args(tid, original), f"status is {status}")
 
 
 @pytest.mark.parametrize("reason_args", [(), ("--no-change-reason", "  ")])
@@ -348,10 +416,15 @@ def test_refuses_a_pr_completion_contract_without_a_reason(env, capsys, reason_a
                    "requires a non-empty --no-change-reason")
 
 
-def test_settles_a_pr_completion_contract_with_a_reason(env, capsys):
+@pytest.mark.parametrize("status", ["scheduled", "ready", "blocked", "triage", "todo", "review", "running"])
+def test_settles_an_unclaimed_open_card_with_a_no_change_reason(env, capsys, status):
     conn, _, _ = env
     tid, ws = scratch(conn, completion_contract="o/r")
-    original = crashed_and_blocked(conn, tid)
+    original = kb.claim_task(conn, tid, claimer="dispatcher").current_run_id
+    assert kb.schedule_task(conn, tid, expected_run_id=original, reason="awaiting settlement")
+    assert kb.get_task(conn, tid).status == "scheduled"
+    with kb.write_txn(conn):
+        conn.execute("UPDATE tasks SET status=? WHERE id=?", (status, tid))
     before = tree(ws)
     reason = "The existing regression test already verifies the requested behavior."
 
@@ -363,6 +436,7 @@ def test_settles_a_pr_completion_contract_with_a_reason(env, capsys):
     assert tree(ws) == before
     _, runs, events, retentions = image(conn, tid)
     settlement = json.loads(runs[-1]["metadata"])[kbr.SETTLEMENT_KEY]
+    assert settlement["from_status"] == status
     assert settlement["no_change_reason"] == reason
     assert json.loads(events[-1]["payload"])["settlement"] == settlement
     assert json.loads(retentions[0]["settlement"]) == settlement
