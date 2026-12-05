@@ -112,7 +112,18 @@ WATCH_GLOBAL_COOLDOWN_SECONDS = 30
 # containers), and cache the verdict for a bounded TTL. See #70716.
 _UserBusAddress = tuple[Optional[str], Optional[str]]
 _SYSTEMD_SCOPE_VERDICTS: dict[_UserBusAddress, tuple[bool, float]] = {}
-_SYSTEMD_SCOPE_PROBE_LOCK = threading.Lock()
+_SCOPE_BUS_LOCKS: dict[_UserBusAddress, threading.Lock] = {}
+_SCOPE_BUS_LOCKS_GUARD = threading.Lock()
+
+
+def _scope_bus_lock(bus: _UserBusAddress):
+    # Only allocating a bus lock is shared across buses.
+    with _SCOPE_BUS_LOCKS_GUARD:
+        if bus not in _SCOPE_BUS_LOCKS:
+            _SCOPE_BUS_LOCKS[bus] = threading.Lock()
+        return _SCOPE_BUS_LOCKS[bus]
+
+
 # Both verdicts expire: the user bus can vanish after a True (session logout without linger,
 # #110803) and reappear after a False (linger enabled later, #104893).
 _SYSTEMD_SCOPE_PROBE_TTL_SECONDS = 60.0
@@ -291,8 +302,9 @@ def _probe_systemd_user_scope(env: dict[str, str]) -> _ScopeProbeOutcome:
     while True:
         try:
             # NixOS supplies /bin/sh even when /bin/true is absent.
+            argv = _systemd_scope_argv(binary, probe_unit, "/bin/sh", "-c", "exit 0")
             result = subprocess.run(
-                _systemd_scope_argv(binary, probe_unit, "/bin/sh", "-c", "exit 0"),
+                argv,
                 stdin=subprocess.DEVNULL, capture_output=True,
                 env=env, check=False,
             )
@@ -304,7 +316,7 @@ def _probe_systemd_user_scope(env: dict[str, str]) -> _ScopeProbeOutcome:
         if result.returncode == 0:
             return _ScopeProbeOutcome.AVAILABLE
         detail = (result.stderr or b"").strip()
-        if result.returncode > 0 and _SYSTEMD_RUN_NO_EXPAND and detail in (
+        if result.returncode > 0 and "--expand-environment=no" in argv and detail in (
             b"systemd-run: unrecognized option '--expand-environment=no'",
             os.fsencode(binary) + b": unrecognized option '--expand-environment=no'",
         ):
@@ -334,7 +346,7 @@ def _systemd_run_user_scope_available(env: Optional[dict[str, str]] = None) -> b
     if env is None:
         env = systemd_user_bus_env()
     bus = _user_bus_address(env)
-    with _SYSTEMD_SCOPE_PROBE_LOCK:
+    with _scope_bus_lock(bus):
         verdict = _systemd_scope_cached(bus)
         if verdict is not None:
             return verdict
@@ -374,8 +386,7 @@ def _build_systemd_scope_argv(shell_argv: list[str], unit_suffix: str) -> list[s
 
     binary = shutil.which("systemd-run")
     if binary is None:
-        # Caller should have probed availability; never pass None into Popen anyway.
-        return shell_argv
+        raise RestartSafeScopeUnavailable("systemd-run disappeared after the availability probe")
     return _systemd_scope_argv(binary, f"hermes-worker-{unit_suffix}", *shell_argv)
 
 
@@ -439,8 +450,9 @@ def _user_bus_address(env: dict[str, str]) -> _UserBusAddress:
 def scoped_spawn_unavailable(spawn_env: dict[str, str], returncode: int, stderr: bytes) -> bool:
     """Reconcile a pre-ack exit with the gateway probe cache using the wrapper's own evidence."""
     outcome = _failed_scope_outcome(returncode, stderr)
-    with _SYSTEMD_SCOPE_PROBE_LOCK:
-        _remember_scope_outcome(_user_bus_address(spawn_env), outcome)
+    bus = _user_bus_address(spawn_env)
+    with _scope_bus_lock(bus):
+        _remember_scope_outcome(bus, outcome)
     return outcome is _ScopeProbeOutcome.UNAVAILABLE
 
 
@@ -476,28 +488,31 @@ def restart_safe_gateway_child_argv(
     if not supervised_gateway and not outlives_parent:
         return GatewayChildDispatch("in_process", command)
 
-    def _degrade(detail: str) -> GatewayChildDispatch:
+    try:
+        scoped = _require_scoped_argv(command, unit_suffix, spawn_env)
+    except RestartSafeScopeUnavailable as exc:
         if supervised_gateway:
             if require_restart_safe_scope:
-                # Stored as the cron execution's error and shown on the job row: name the remedy.
                 raise RestartSafeScopeUnavailable(
-                    f"cannot create restart-safe systemd scope for gateway child: {detail}"
-                )
-            _warn_scope_degraded_once(f"managed gateway: {detail}", consequence=_CRON_DEGRADED_CONSEQUENCE)
+                    f"cannot create restart-safe systemd scope for gateway child: {exc}"
+                ) from exc
+            _warn_scope_degraded_once(f"managed gateway: {exc}", consequence=_CRON_DEGRADED_CONSEQUENCE)
         else:
-            _warn_scope_degraded_once(f"systemd unit dispatch: {detail}", consequence=_UNIT_DEGRADED_CONSEQUENCE)
+            _warn_scope_degraded_once(f"systemd unit dispatch: {exc}", consequence=_UNIT_DEGRADED_CONSEQUENCE)
         return GatewayChildDispatch("degraded", command)
+    return GatewayChildDispatch("scoped", scoped)
 
+
+def _require_scoped_argv(
+    command: list[str], unit_suffix: str, spawn_env: Optional[dict[str, str]],
+) -> list[str]:
     if not _systemd_run_user_scope_available(spawn_env):
-        return _degrade(
+        raise RestartSafeScopeUnavailable(
             "systemd-run --user --scope is unavailable (usually no reachable user D-Bus session at "
-            f"/run/user/{os.getuid()}/bus). On a system-level service install, run "  # windows-footgun: ok — behind the _IS_LINUX return above
+            f"/run/user/{os.getuid()}/bus). On a system-level service install, run "  # windows-footgun: ok — called only on Linux
             "`sudo loginctl enable-linger <gateway-user>` and restart the gateway."
         )
-    scoped = _build_systemd_scope_argv(command, unit_suffix=unit_suffix)
-    if scoped == command:
-        return _degrade("systemd-run disappeared after the availability probe")
-    return GatewayChildDispatch("scoped", scoped)
+    return _build_systemd_scope_argv(command, unit_suffix=unit_suffix)
 
 
 def _stop_systemd_unit(unit_name: str) -> bool:
@@ -1169,13 +1184,18 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
             return command
 
         scope_env = systemd_user_bus_env(spawn_env) if in_supervised_gateway or session.guard_owner else None
-        if scope_env is not None and _systemd_run_user_scope_available(scope_env):
-            spawn_env.update(scope_env)
-            session.systemd_unit = session.scope_unit = f"hermes-worker-{unit_suffix}.scope"
-            inner = guard_argv("confirm", job_argv(argv, session.scope_unit))
-            return guard_argv("identify", _build_systemd_scope_argv(inner, unit_suffix=unit_suffix))
-        if session.guard_owner and in_supervised_gateway:
-            raise RestartSafeScopeUnavailable("Kanban guard requires an independent user scope")
+        if scope_env is not None:
+            unit = f"hermes-worker-{unit_suffix}.scope"
+            inner = guard_argv("confirm", job_argv(argv, unit))
+            try:
+                scoped = _require_scoped_argv(inner, unit_suffix, scope_env)
+            except RestartSafeScopeUnavailable:
+                if session.guard_owner and in_supervised_gateway:
+                    raise
+            else:
+                spawn_env.update(scope_env)
+                session.systemd_unit = session.scope_unit = unit
+                return guard_argv("identify", scoped)
         if in_supervised_gateway:  # no private cgroup: a worker OOM can still take the whole gateway down
             logger.debug("%s background executor not isolated in a systemd scope "
                          "(systemd-run --user unavailable); worker shares the gateway cgroup.", label)
@@ -1249,6 +1269,8 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
         if use_pty and log is None:
             try:
                 return self._spawn_local_pty(session, safe_command, env_vars)
+            except RestartSafeScopeUnavailable:
+                raise
             except ImportError:
                 session.pty_fallback = "the PTY library (ptyprocess/pywinpty) is not installed"
                 logger.warning("ptyprocess not installed, falling back to pipe mode")

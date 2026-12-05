@@ -3065,3 +3065,85 @@ def test_model_not_found_notice_absent_when_fallback_chain_configured(monkeypatc
     text = _format_async(evt)
     assert text.count("SUBAGENT MODEL REJECTED") == 1
     assert "No fallback chain is configured" not in text
+
+
+@pytest.mark.platforms("linux")
+@pytest.mark.parametrize("pty", [False, True], ids=["pipe", "pty"])
+def test_guarded_launch_loses_wrapper(registry, monkeypatch, tmp_path, pty):
+    from ptyprocess import PtyProcess
+    import tools.process_registry as pr
+
+    session = _make_session()
+    session.guard_owner = pr.GuardOwner(board="board", card="card", run=1, boot="boot")
+    wrapper = tmp_path / "systemd-run"
+    wrapper.write_text("#!/bin/sh\nexit 0\n")
+    wrapper.chmod(0o755)
+    monkeypatch.setenv("PATH", str(tmp_path))
+    monkeypatch.setattr(pr, "_SYSTEMD_SCOPE_VERDICTS", {})
+    monkeypatch.setattr(pr, "_is_supervised_gateway_process", lambda: True)
+    monkeypatch.setattr(pr, "_find_shell", lambda: "/bin/sh")
+    monkeypatch.setattr(registry, "_new_session", lambda *args, **kwargs: session)
+    monkeypatch.setattr(registry, "_spawn_env", lambda _: dict(os.environ))
+    monkeypatch.setattr(pr, "worker_output_log", lambda *args, **kwargs: None)
+
+    def successful_probe(argv, **kwargs):
+        assert argv[0] == str(wrapper)
+        wrapper.unlink()
+        return subprocess.CompletedProcess(argv, 0)
+
+    monkeypatch.setattr(subprocess, "run", successful_probe)
+    with (
+        patch.object(registry, "_spawn_job", side_effect=AssertionError("unscoped pipe spawn")) as pipe_spawn,
+        patch.object(PtyProcess, "spawn", side_effect=AssertionError("unscoped PTY spawn")) as pty_spawn,
+    ):
+        with pytest.raises(pr.RestartSafeScopeUnavailable):
+            if pty:
+                registry._spawn_local_pty(session, "true", {})
+            else:
+                registry.spawn_local("true")
+        pipe_spawn.assert_not_called()
+        pty_spawn.assert_not_called()
+    assert not wrapper.exists()
+    assert not session.systemd_unit and not session.scope_unit
+
+
+@pytest.mark.platforms("linux")
+def test_independent_bus_dispatch_and_reap_while_another_probe_waits(monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    import tools.process_registry as pr
+
+    bus_a = {"DBUS_SESSION_BUS_ADDRESS": "unix:path=/test/a"}
+    bus_b = {"DBUS_SESSION_BUS_ADDRESS": "unix:path=/test/b"}
+    monkeypatch.setattr(pr, "_SYSTEMD_SCOPE_VERDICTS", {})
+    monkeypatch.setattr(pr, "_is_supervised_gateway_process", lambda: True)
+    monkeypatch.setenv("INVOCATION_ID", "test")
+    monkeypatch.setattr(shutil, "which", lambda _: "/usr/bin/systemd-run")
+    entered, release = threading.Event(), threading.Event()
+
+    def probe(argv, *, env, **kwargs):
+        if env == bus_a:
+            entered.set()
+            release.wait()
+        return subprocess.CompletedProcess(argv, 0)
+
+    def dispatch(env):
+        return pr.restart_safe_gateway_child_argv(
+            ["worker"], unit_suffix="test", require_restart_safe_scope=True, spawn_env=env,
+        )
+
+    def dispatch_and_reap():
+        assert dispatch(bus_b).mode == "scoped"
+        assert pr.scoped_spawn_unavailable(bus_b, 1, b"Failed to connect to user bus: Connection refused")
+        with pytest.raises(pr.RestartSafeScopeUnavailable):
+            dispatch(bus_b)
+
+    monkeypatch.setattr(subprocess, "run", probe)
+    assert dispatch(bus_b).mode == "scoped"
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        slow = pool.submit(dispatch, bus_a)
+        try:
+            assert entered.wait(10)
+            pool.submit(dispatch_and_reap).result(timeout=10)
+        finally:
+            release.set()
+        assert slow.result().mode == "scoped"
