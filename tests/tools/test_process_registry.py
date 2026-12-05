@@ -2515,7 +2515,7 @@ class TestSystemdCgroupIsolation:
         def fake_run(*args, **kwargs):
             probe_calls.append(args)
             return subprocess.CompletedProcess(
-                args=args[0], returncode=probe_results.pop(0)
+                args=args[0], returncode=probe_results.pop(0), stderr=b"Failed to connect to user bus"
             )
 
         monkeypatch.setattr("shutil.which", lambda name: "/usr/bin/systemd-run")
@@ -2639,6 +2639,45 @@ class TestSystemdCgroupIsolation:
         assert len(executed) == 1, "payload must really run (exit 0) on the host, not just be spelled right"
 
     @pytest.mark.platforms("linux")
+    def test_slow_or_inconclusive_probe_keeps_dispatch_scoped(self, monkeypatch):
+        import tools.process_registry as pr
+
+        monkeypatch.setenv("INVOCATION_ID", "test")
+        monkeypatch.setattr(pr, "_is_supervised_gateway_process", lambda: True)
+        monkeypatch.setattr(pr, "_SYSTEMD_SCOPE_AVAILABLE", None)
+        monkeypatch.setattr("shutil.which", lambda name: "/usr/bin/systemd-run")
+        probes = iter(["interrupted", "slow", "bus-failure"])
+        clock = [0.0]
+        monkeypatch.setattr(pr.time, "monotonic", lambda: clock[0])
+
+        def probe(argv, **kwargs):
+            outcome = next(probes)
+            if outcome == "interrupted":
+                raise subprocess.TimeoutExpired(argv, 3)
+            if outcome == "slow":
+                clock[0] += 10
+                if kwargs.get("timeout") is not None and kwargs["timeout"] < 10:
+                    raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
+                return subprocess.CompletedProcess(argv, 0)
+            return subprocess.CompletedProcess(argv, 1, stderr=b"Failed to connect to user bus")
+
+        monkeypatch.setattr(subprocess, "run", probe)
+
+        def dispatch():
+            return pr.restart_safe_gateway_child_argv(
+                ["worker"], unit_suffix="test", require_restart_safe_scope=True,
+            )
+
+        assert "--scope" in dispatch().argv
+        assert pr._systemd_scope_cached() is None
+        assert "--scope" in dispatch().argv
+        assert pr._systemd_scope_cached() is True
+        clock[0] += pr._SYSTEMD_SCOPE_PROBE_TTL_SECONDS
+        with pytest.raises(pr.RestartSafeScopeUnavailable):
+            dispatch()
+        assert pr._systemd_scope_cached() is False
+
+    @pytest.mark.platforms("linux")
     def test_systemd_scope_first_probe_is_serialized(self, monkeypatch):
         """Concurrent first-use callers must wait for one definitive probe.
 
@@ -2699,7 +2738,7 @@ class TestSystemdCgroupIsolation:
         def fake_run(*args, **kwargs):
             probe_calls.append(args)
             return subprocess.CompletedProcess(
-                args=args[0], returncode=probe_results.pop(0)
+                args=args[0], returncode=probe_results.pop(0), stderr=b"Failed to connect to user bus"
             )
 
         monkeypatch.setattr("shutil.which", lambda name: "/usr/bin/systemd-run")

@@ -5,6 +5,7 @@ Nothing runs on the host unless TERMINAL_ENV=local; other backends run in their 
 """
 
 import codecs
+from enum import Enum, auto
 from contextlib import suppress
 import json
 import logging
@@ -245,15 +246,50 @@ def _systemd_scope_cached() -> Optional[bool]:
     return None if stale else _SYSTEMD_SCOPE_AVAILABLE
 
 
-def _systemd_run_user_scope_available() -> bool:
-    """True if ``systemd-run --user --scope`` can create a cgroup.
-    ``shutil.which`` alone is insufficient: system services and containers may lack
-    the user D-Bus bus even with the binary on PATH (every spawn would fail with
-    ``Failed to connect to user bus``), so a cheap probe is run and cached.
+class _ScopeProbeOutcome(Enum):
+    AVAILABLE = auto()
+    UNAVAILABLE = auto()
+    UNDECIDED = auto()
 
-    Use ``/bin/sh -c 'exit 0'``: NixOS provides ``/bin/sh`` but not ``/bin/true``
-    (#105365), regardless of the gateway service's PATH."""
-    global _SYSTEMD_SCOPE_AVAILABLE, _SYSTEMD_SCOPE_PROBED_AT, _SYSTEMD_RUN_NO_EXPAND
+
+def _probe_systemd_user_scope() -> _ScopeProbeOutcome:
+    import shutil
+
+    global _SYSTEMD_RUN_NO_EXPAND
+    binary = shutil.which("systemd-run") if _IS_LINUX else None
+    if binary is None:
+        return _ScopeProbeOutcome.UNAVAILABLE
+
+    probe_unit = f"hermes-probe-scope-{os.getpid()}-{uuid.uuid4().hex[:8]}"
+    while True:
+        try:
+            # NixOS supplies /bin/sh even when /bin/true is absent.
+            result = subprocess.run(
+                _systemd_scope_argv(binary, probe_unit, "/bin/sh", "-c", "exit 0"),
+                stdin=subprocess.DEVNULL, capture_output=True,
+                env=systemd_user_bus_env(), check=False,
+            )
+        except FileNotFoundError:
+            return _ScopeProbeOutcome.UNAVAILABLE
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            logger.debug("systemd scope probe inconclusive: %s", exc)
+            return _ScopeProbeOutcome.UNDECIDED
+        if result.returncode == 0:
+            return _ScopeProbeOutcome.AVAILABLE
+        detail = (result.stderr or b"").strip()
+        if result.returncode < 0 or not detail:
+            return _ScopeProbeOutcome.UNDECIDED
+        if _SYSTEMD_RUN_NO_EXPAND and b"expand-environment" in detail:
+            # Older systemd rejects the option and does not expand scope commands.
+            _SYSTEMD_RUN_NO_EXPAND = False
+            continue
+        logger.debug("systemd scope probe failed (rc=%s): %s", result.returncode, detail)
+        return _ScopeProbeOutcome.UNAVAILABLE
+
+
+def _systemd_run_user_scope_available() -> bool:
+    """Try scoped dispatch unless a completed probe establishes unavailability."""
+    global _SYSTEMD_SCOPE_AVAILABLE, _SYSTEMD_SCOPE_PROBED_AT
     verdict = _systemd_scope_cached()
     if verdict is not None:
         return verdict
@@ -263,36 +299,11 @@ def _systemd_run_user_scope_available() -> bool:
         verdict = _systemd_scope_cached()
         if verdict is not None:
             return verdict
-        available = False
-        if _IS_LINUX:
-            try:
-                import shutil
-
-                binary = shutil.which("systemd-run")
-                if binary:
-                    # Unique unit avoids collisions; the timeout bounds D-Bus.
-                    probe_unit = f"hermes-probe-scope-{os.getpid()}-{uuid.uuid4().hex[:8]}"
-                    for _attempt in range(2):
-                        result = subprocess.run(
-                            _systemd_scope_argv(binary, probe_unit, "/bin/sh", "-c", "exit 0"),
-                            stdin=subprocess.DEVNULL, capture_output=True,
-                            timeout=3,
-                            env=systemd_user_bus_env(),
-                            check=False,
-                        )
-                        if not (result.returncode and _SYSTEMD_RUN_NO_EXPAND
-                                and b"expand-environment" in (result.stderr or b"")):
-                            break
-                        # systemd < 254 rejects the option: drop it and probe again.
-                        _SYSTEMD_RUN_NO_EXPAND = False
-                    available = result.returncode == 0
-                    if not available:
-                        logger.debug(
-                            "systemd-run --user --scope probe failed (rc=%s): %s",
-                            result.returncode, (result.stderr or b"").decode("utf-8", "replace").strip(),
-                        )
-            except Exception as exc:
-                logger.debug("systemd-run --user --scope probe error: %s", exc)
+        outcome = _probe_systemd_user_scope()
+        if outcome is _ScopeProbeOutcome.UNDECIDED:
+            # The actual launch still uses systemd-run and never bypasses isolation.
+            return True
+        available = outcome is _ScopeProbeOutcome.AVAILABLE
         _SYSTEMD_SCOPE_AVAILABLE = available
         _SYSTEMD_SCOPE_PROBED_AT = time.monotonic()
         return available
