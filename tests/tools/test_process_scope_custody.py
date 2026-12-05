@@ -18,18 +18,19 @@ from tools.process_registry_results import load_result_record
 
 SID = "proc_custody0001"
 UNIT = f"hermes-worker-{SID}.scope"
+WORKER_BUS = {"DBUS_SESSION_BUS_ADDRESS": "unix:path=/worker/bus"}
 
 
 @pytest.fixture()
 def stops(monkeypatch):
     calls, results = [], []
     monkeypatch.setattr("tools.process_registry._stop_systemd_unit",
-                        lambda unit: calls.append(unit) or (results.pop(0) if results else True))
+                        lambda unit, _bus: calls.append(unit) or (results.pop(0) if results else True))
     return calls, results
 
 
 def _populated(monkeypatch, value):
-    monkeypatch.setattr(custody, "scope_populated", lambda unit: value)
+    monkeypatch.setattr(custody, "scope_populated", lambda unit, _bus: value)
 
 
 def _checkpoint():
@@ -39,7 +40,7 @@ def _checkpoint():
 def _finished_root(registry, monkeypatch, populated):
     _populated(monkeypatch, populated)
     session = ProcessSession(id=SID, command="daemonize", task_id="t1", pid=999_999_999, pid_scope="host",
-                             started_at=time.time(), systemd_unit=UNIT, output_buffer="done\n")
+                             started_at=time.time(), systemd_unit=UNIT, scope_bus=WORKER_BUS, output_buffer="done\n")
     registry._running[SID] = session
     registry._finish_exited(session, 0)
     return session
@@ -85,6 +86,7 @@ def test_a_failed_stop_keeps_custody_for_the_next_interpreter(monkeypatch, stops
     successor = ProcessRegistry()  # a later interpreter of the same profile
     assert successor.recover_from_checkpoint() == 0
     restored = successor._finished[SID]
+    assert restored.scope_bus == _checkpoint()[0]["scope_bus"] == load_result_record(SID)["scope_bus"] == WORKER_BUS
     assert restored.exited and restored.exit_code == 0 and restored.output_buffer == "done\n"
     assert stops[0] == [UNIT]  # recovery of a populated scope does not stop it
     assert successor.kill_process(SID)["status"] == "already_exited"
@@ -138,15 +140,15 @@ def test_scope_populated_reads_the_kernel_cgroup(monkeypatch, tmp_path):
     scope = tmp_path / "app.slice" / "x.scope"
     scope.mkdir(parents=True)
     (scope / "cgroup.procs").write_text("4242\n")
-    assert custody.scope_populated("x.scope") is True
+    assert custody.scope_populated("x.scope", {}) is True
     (scope / "cgroup.procs").write_text("")
-    assert custody.scope_populated("x.scope") is False
+    assert custody.scope_populated("x.scope", {}) is False
     (scope / "cgroup.procs").unlink()
-    assert custody.scope_populated("x.scope") is False
+    assert custody.scope_populated("x.scope", {}) is False
     Shown.stdout = "LoadState=not-found\nControlGroup=\n"
-    assert custody.scope_populated("x.scope") is False
+    assert custody.scope_populated("x.scope", {}) is False
     Shown.returncode = 1  # no user bus: unknown, so custody is kept
-    assert custody.scope_populated("x.scope") is None
+    assert custody.scope_populated("x.scope", {}) is None
 
 
 def _hold_before_the_file_lock(monkeypatch, thread_name):
@@ -167,7 +169,7 @@ def _hold_before_the_file_lock(monkeypatch, thread_name):
 
 def _root(logged):
     session = ProcessSession(id=SID, command="daemonize", task_id="t1", pid=999_999_999, pid_scope="host",
-                             started_at=time.time(), systemd_unit=UNIT, notify_on_complete=True)
+                             started_at=time.time(), systemd_unit=UNIT, scope_bus={}, notify_on_complete=True)
     if logged:  # a worker spawn: its log and recorded exit outlive it
         from tools.process_registry_output_log import output_dir
         output_dir().mkdir(parents=True, exist_ok=True)

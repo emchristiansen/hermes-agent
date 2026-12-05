@@ -59,7 +59,7 @@ def durable():
 stops, signals, lock_failures = [], [], []
 
 
-def stop(unit):
+def stop(unit, _bus):
     at_entry = durable()
     if schedule == "stop-race":  # hold the stop until the owner is acting, then give it time to land
         mark("stopping")
@@ -70,7 +70,7 @@ def stop(unit):
     return True
 
 
-def populated(unit):  # the descendant runs in the scope until a stop empties it
+def populated(unit, _bus):  # the descendant runs in the scope until a stop empties it
     return not (sync / "stopped").exists()
 
 
@@ -97,7 +97,7 @@ with patch.object(custody, "scope_populated", side_effect=populated), \
         refresh = action.startswith("refresh")
         session = ProcessSession(id=SID, command="daemonize", task_id="owner", owner_task_id="owner",
                                  pid=999_999_999, pid_scope="host", host_start_time=123, started_at=time.time(),
-                                 systemd_unit=UNIT, output_buffer="completed\n", notify_on_complete=True,
+                                 systemd_unit=UNIT, scope_bus={}, output_buffer="completed\n", notify_on_complete=True,
                                  detached=refresh)  # refresh: an earlier adoption of a pipe-backed command
         if logged:  # a worker spawn: its log and recorded exit outlive it
             output_dir().mkdir(parents=True, exist_ok=True)

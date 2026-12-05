@@ -222,7 +222,7 @@ class ProcessCheckpointMixin:
             if custody and self._readopt_scope_custody(entry):
                 return "held"
             systemd_unit = entry.get("systemd_unit", "")
-            if systemd_unit and not (fenced and _stop_systemd_unit(systemd_unit)):
+            if systemd_unit and not (fenced and _stop_systemd_unit(systemd_unit, entry.get("scope_bus"))):
                 logger.warning(
                     "Could not reap persisted scope %s for dead wrapper pid %s; "
                     "retaining checkpoint entry for the next startup",

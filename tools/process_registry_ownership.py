@@ -87,7 +87,7 @@ class ProcessOwnershipMixin:
             if session.systemd_unit:
                 # Scope teardown is the authoritative cleanup for the worker cgroup;
                 # the systemd-run wrapper PID is terminated below as fallback.
-                _stop_systemd_unit(session.systemd_unit)
+                _stop_systemd_unit(session.systemd_unit, session.scope_bus)
             # _terminate_host_pid revalidates the kernel start time captured at
             # spawn before signalling: pgid == pid would only prove the pid leads a
             # group, and a reaped child can be recycled onto an unrelated leader.

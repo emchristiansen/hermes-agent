@@ -2659,7 +2659,7 @@ def _worker_argv(task: Task, profile_arg: str, hermes_home: Optional[str]) -> li
     return [sys.executable, "-m", "hermes_cli.kanban_worker_client"]
 
 
-def _restart_safe_worker_argv(task: Task, command: list[str]) -> list[str]:
+def _restart_safe_worker_argv(task: Task, command: list[str], spawn_env: Optional[dict[str, str]] = None) -> list[str]:
     """Wrap a systemd-hosted dispatcher's worker in the shared restart-safe scope.
 
     Kanban workers are long-lived agentic runs that outlive the dispatcher tick, so they never take
@@ -2679,7 +2679,7 @@ def _restart_safe_worker_argv(task: Task, command: list[str]) -> list[str]:
             command,
             unit_suffix=f"kanban-{task.id}-run-missing",
             require_restart_safe_scope=True,
-            outlives_parent=True,
+            outlives_parent=True, spawn_env=spawn_env,
         )
         if dispatch.mode != "in_process":
             raise RuntimeError(
@@ -2691,7 +2691,7 @@ def _restart_safe_worker_argv(task: Task, command: list[str]) -> list[str]:
     try:
         return restart_safe_gateway_child_argv(
             command, unit_suffix=f"kanban-{task.id}-run-{task.current_run_id}",
-            require_restart_safe_scope=True, outlives_parent=True,
+            require_restart_safe_scope=True, outlives_parent=True, spawn_env=spawn_env,
         ).argv
     except RestartSafeScopeUnavailable as exc:
         exc.kanban_refused_run = task.current_run_id
@@ -2818,9 +2818,9 @@ def _default_spawn(task: Task, workspace: str, *, board: Optional[str] = None) -
     # A worker spawned by a managed systemd gateway must leave the gateway's
     # cgroup before startup; otherwise restarting the service kills the worker
     # that is performing the handoff.
-    cmd = _restart_safe_worker_argv(task, cmd)
     from tools.process_registry import systemd_user_bus_env
     env = systemd_user_bus_env(env)
+    cmd = _restart_safe_worker_argv(task, cmd, env)
     log_f = _open_worker_log(task, board)
     try:
         proc = subprocess.Popen(

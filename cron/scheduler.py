@@ -3453,6 +3453,9 @@ def _wait_for_external_cron_worker_body(
     *,
     execution_id: str,
     stderr_path: Optional[Path] = None,
+    pending_ack: Optional[Path] = None,
+    scoped_env: Optional[dict[str, str]] = None,
+    cleanup: Optional[contextlib.ExitStack] = None,
 ) -> bool:
     """Preserve ``run_one_job``'s synchronous contract after handoff.
 
@@ -3465,6 +3468,16 @@ def _wait_for_external_cron_worker_body(
     def _is_terminal() -> bool:
         current = get_execution(execution_id)
         return bool(current and current.get("status") in _TERMINAL_STATES)
+
+    def classify_unacknowledged_exit(returncode: int) -> bool:
+        from cron.scheduler_diagnostics import read_worker_stderr
+        from tools.process_registry import scoped_spawn_unavailable
+
+        return (
+            scoped_env is not None and pending_ack is not None and not pending_ack.exists()
+            and stderr_path is not None
+            and scoped_spawn_unavailable(scoped_env, returncode, read_worker_stderr(stderr_path))
+        )
 
     # The worker commits its terminal row before its process exits, so exit is
     # the correct wakeup.  Each ledger read opens a connection and re-runs
@@ -3483,11 +3496,22 @@ def _wait_for_external_cron_worker_body(
             if returncode is None:
                 from cron.scheduler_detached_worker import reap_terminal_worker_in_background
 
-                reap_terminal_worker_in_background(process)
+                if pending_ack is not None and scoped_env is not None and cleanup is not None:
+                    # Keep the acknowledgement and stderr until the reaper observes the actual exit.
+                    files = cleanup.pop_all()
+
+                    def on_exit(code: int) -> None:
+                        with files:
+                            classify_unacknowledged_exit(code)
+
+                    reap_terminal_worker_in_background(process, on_exit=on_exit)
+                else:
+                    reap_terminal_worker_in_background(process)
                 return True
         # The worker can commit its terminal row and exit between the first
         # read and wait(). Re-read the exact attempt before declaring that
         # it died without terminalizing.
+        scope_refused = classify_unacknowledged_exit(returncode)
         current = get_execution(execution_id)
         if current and current.get("status") in FIRER_FINISHED_STATES:
             return True
@@ -3506,6 +3530,8 @@ def _wait_for_external_cron_worker_body(
         from cron.scheduler_worker_failure import external_worker_exited_reason
 
         reason = external_worker_exited_reason(returncode)
+        if scope_refused:
+            reason += "; restart-safe systemd scope could not be created"
         if not terminalize_dead_owner(execution_id, reason=reason):
             recover_interrupted_executions()
             # A concurrent sweep may have won the unknown transition. Still
@@ -3513,12 +3539,10 @@ def _wait_for_external_cron_worker_body(
             current = get_execution(execution_id)
             if current and current.get("status") in FIRER_FINISHED_STATES:
                 return True
-        stderr_tail = ""
-        if stderr_path is not None:
-            from cron.scheduler_diagnostics import external_worker_stderr_tail
+        from cron.scheduler_diagnostics import external_worker_stderr_tail
 
-            stderr_tail = external_worker_stderr_tail(stderr_path)
-        raise RuntimeError(f"{reason}{stderr_tail}")
+        suffix = external_worker_stderr_tail(stderr_path) if stderr_path is not None else ""
+        raise RuntimeError(f"{reason}{suffix}")
 
 
 class _ExternalWorkerPostHandoffError(RuntimeError):
@@ -3532,10 +3556,21 @@ def _wait_for_external_cron_worker(
     job_id: Optional[str] = None,
     handoff_files: tuple[Path, ...] = (),
     stderr_path: Optional[Path] = None,
+    pending_ack: Optional[Path] = None,
+    scoped_env: Optional[dict[str, str]] = None,
 ) -> bool:
+    cleanup = contextlib.ExitStack()
+
+    def remove_file(path: Path) -> None:
+        with contextlib.suppress(OSError):
+            path.unlink(missing_ok=True)
+
+    for path in handoff_files:
+        cleanup.callback(remove_file, path)
     try:
         return _wait_for_external_cron_worker_body(
-            process, execution_id=execution_id, stderr_path=stderr_path
+            process, execution_id=execution_id, stderr_path=stderr_path,
+            pending_ack=pending_ack, scoped_env=scoped_env, cleanup=cleanup,
         )
     except Exception as wait_error:
         raise _ExternalWorkerPostHandoffError(str(wait_error)) from wait_error
@@ -3545,13 +3580,7 @@ def _wait_for_external_cron_worker(
             with _running_lock:
                 _restart_safe_waiter_job_ids.discard(_key)
                 _scope_isolated_job_ids.discard(_key)
-        # The execution is terminal or its worker is dead: nobody will read a
-        # payload or acknowledgement left behind by a late/unread handoff.
-        for stale in handoff_files:
-            try:
-                stale.unlink(missing_ok=True)
-            except OSError:
-                pass
+        cleanup.close()
 
 
 def _launch_external_cron_worker(job: dict) -> bool:
@@ -3591,7 +3620,7 @@ def _launch_external_cron_worker(job: dict) -> bool:
     from tools.environments.local import build_subprocess_env, strip_launch_profile_env
     from tools.process_registry import (
         restart_safe_gateway_child_argv,
-        scoped_spawn_lost_user_bus,
+        scoped_spawn_unavailable,
         systemd_user_bus_env,
     )
 
@@ -3606,10 +3635,41 @@ def _launch_external_cron_worker(job: dict) -> bool:
         )
     except Exception:
         require_restart_safe_scope = False
+    profile_home = _get_hermes_home().resolve()
+    # Same hydrate -> scope -> (routed) multiplex-context install the in-process fire uses, for exactly
+    # the env build; the helper's reset order keeps the context from outliving its scope.
+    with _fire_secret_scope():
+        # No restore_managed_env here: the worker re-runs load_hermes_dotenv -> _apply_managed_env at
+        # import, and strip_launch_profile_env leaves managed keys in place.
+        worker_env = strip_launch_profile_env(build_subprocess_env(
+            scrub_secrets=multiplex_active,
+            inherit_profile_home=True,
+            extra={"HERMES_HOME": str(profile_home)},
+        ))
+    worker_env = systemd_user_bus_env(worker_env)
+    # Unattended worker: the gateway sets HERMES_EXEC_ASK at startup (interactive launches set
+    # the other two), and an inherited presence var makes every env-fallback consumer in the
+    # child (`_is_interactive_cli`, sudo prompting, `check_cronjob_requirements`) believe a
+    # human is present to answer (#110932).
+    for _presence_var in (
+        "HERMES_INTERACTIVE",
+        "HERMES_GATEWAY_SESSION",
+        "HERMES_EXEC_ASK",
+    ):
+        worker_env.pop(_presence_var, None)
+    # `-m cron.scheduler` has no hermes_cli.main bootstrap; pin this checkout explicitly
+    # (PYTHONSAFEPATH / stale editable mapping, #112729), hand the child the committed
+    # dependency generation (#122222), and mark it so its own entry runs the PM dependency
+    # boot. See cron/scheduler_worker_env.py and cron/worker_bootstrap.py.
+    from cron.scheduler_worker_env import pin_hermes_tree_on_pythonpath
+    repo_root = Path(project_root_str())
+    worker_env = pin_hermes_tree_on_pythonpath(worker_env, repo_root)
+    worker_env[WORKER_MARKER] = "1"
     dispatch = restart_safe_gateway_child_argv(
         command,
         unit_suffix=f"cron-{job_id}-exec-{execution_id}",
         require_restart_safe_scope=require_restart_safe_scope,
+        spawn_env=worker_env,
     )
     if dispatch.mode == "in_process":
         return False
@@ -3641,36 +3701,6 @@ def _launch_external_cron_worker(job: dict) -> bool:
         payload_path.unlink(missing_ok=True)
         raise
 
-    profile_home = _get_hermes_home().resolve()
-    # Same hydrate -> scope -> (routed) multiplex-context install the in-process fire uses, for exactly
-    # the env build; the helper's reset order keeps the context from outliving its scope.
-    with _fire_secret_scope():
-        # No restore_managed_env here: the worker re-runs load_hermes_dotenv -> _apply_managed_env at
-        # import, and strip_launch_profile_env leaves managed keys in place.
-        worker_env = strip_launch_profile_env(build_subprocess_env(
-            scrub_secrets=multiplex_active,
-            inherit_profile_home=True,
-            extra={"HERMES_HOME": str(profile_home)},
-        ))
-    worker_env = systemd_user_bus_env(worker_env)
-    # Unattended worker: the gateway sets HERMES_EXEC_ASK at startup (interactive launches set
-    # the other two), and an inherited presence var makes every env-fallback consumer in the
-    # child (`_is_interactive_cli`, sudo prompting, `check_cronjob_requirements`) believe a
-    # human is present to answer (#110932).
-    for _presence_var in (
-        "HERMES_INTERACTIVE",
-        "HERMES_GATEWAY_SESSION",
-        "HERMES_EXEC_ASK",
-    ):
-        worker_env.pop(_presence_var, None)
-    # `-m cron.scheduler` has no hermes_cli.main bootstrap; pin this checkout explicitly
-    # (PYTHONSAFEPATH / stale editable mapping, #112729), hand the child the committed
-    # dependency generation (#122222), and mark it so its own entry runs the PM dependency
-    # boot. See cron/scheduler_worker_env.py and cron/worker_bootstrap.py.
-    from cron.scheduler_worker_env import pin_hermes_tree_on_pythonpath
-    repo_root = Path(project_root_str())
-    worker_env = pin_hermes_tree_on_pythonpath(worker_env, repo_root)
-    worker_env[WORKER_MARKER] = "1"
     try:
         stderr_fd = os.open(stderr_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         try:
@@ -3756,21 +3786,18 @@ def _launch_external_cron_worker(job: dict) -> bool:
             )
         returncode = process.poll()
         if returncode is not None:
+            # The worker may have acknowledged between the path check and observing its exit.
+            if ack_path.exists():
+                continue
             with _running_lock:
                 _restart_safe_waiter_job_ids.discard(_inflight_key(job_id))
             payload_path.unlink(missing_ok=True)
-            from cron.scheduler_diagnostics import external_worker_stderr_tail
-            stderr_tail = external_worker_stderr_tail(stderr_path)
+            from cron.scheduler_diagnostics import read_worker_stderr, worker_stderr_suffix
+            stderr = read_worker_stderr(stderr_path)
             stderr_path.unlink(missing_ok=True)
-            if dispatch.mode == "scoped" and scoped_spawn_lost_user_bus(worker_env):
-                # systemd-run itself failed before any worker ran, so the captured stderr
-                # holds nothing useful: name the cause, not the exit code.
-                raise RuntimeError(
-                    "restart-safe systemd scope could not be created: the user D-Bus session at "
-                    f"/run/user/{os.getuid()}/bus disappeared after the gateway started. On a "  # windows-footgun: ok — scoped dispatch exists only on Linux
-                    "system-level service install, run `sudo loginctl enable-linger <gateway-user>`; "
-                    "the next fire dispatches without scope isolation."
-                )
+            stderr_tail = worker_stderr_suffix(stderr)
+            if dispatch.mode == "scoped" and scoped_spawn_unavailable(worker_env, returncode, stderr):
+                raise RuntimeError(f"restart-safe systemd scope could not be created{stderr_tail}")
             raise RuntimeError(
                 f"cron external worker exited before ownership acknowledgement "
                 f"(exit {returncode}){stderr_tail}"
@@ -3792,7 +3819,8 @@ def _launch_external_cron_worker(job: dict) -> bool:
         execution_id=execution_id,
         job_id=job_id,
         handoff_files=(payload_path, ack_path, stderr_path),
-        stderr_path=stderr_path,
+        stderr_path=stderr_path, pending_ack=ack_path,
+        scoped_env=worker_env if dispatch.mode == "scoped" else None,
     )
 
 
