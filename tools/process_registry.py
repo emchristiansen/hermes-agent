@@ -515,7 +515,21 @@ def _require_scoped_argv(
     return _build_systemd_scope_argv(command, unit_suffix=unit_suffix)
 
 
-def _stop_systemd_unit(unit_name: str) -> bool:
+_SCOPE_BUS_KEYS = ("DBUS_SESSION_BUS_ADDRESS", "XDG_RUNTIME_DIR")
+
+
+def recorded_scope_env(bus: dict[str, str]) -> dict[str, str]:
+    """Restore the scope's launch route, including variables absent at launch."""
+    env = dict(os.environ)
+    for key in _SCOPE_BUS_KEYS:
+        if key in bus:
+            env[key] = bus[key]
+        else:
+            env.pop(key, None)
+    return env
+
+
+def _stop_systemd_unit(unit_name: str, bus: Optional[dict[str, str]]) -> bool:
     """Stop a transient systemd user scope by unit name.
     Reaps the *entire* cgroup — catching double-forked descendants reparented to init
     inside the scope that survive a plain PID signal (SIGTERM all, SIGKILL after
@@ -527,7 +541,7 @@ def _stop_systemd_unit(unit_name: str) -> bool:
     import shutil
 
     binary = shutil.which("systemctl")
-    if binary is None:
+    if binary is None or bus is None:
         return False
     try:
         result = subprocess.run(
@@ -535,12 +549,12 @@ def _stop_systemd_unit(unit_name: str) -> bool:
             capture_output=True,
             timeout=15,
             stdin=subprocess.DEVNULL,
-            env=systemd_user_bus_env(),
+            env=recorded_scope_env(bus),
             check=False,
         )
         if result.returncode != 0:
             stderr = (result.stderr or b"").decode(errors="replace").strip()
-            if any(marker in stderr.lower() for marker in ("not loaded", "not found", "does not exist")):
+            if any(f"{unit_name} {marker}" in stderr for marker in ("not loaded", "not found", "does not exist")):
                 return True
             logger.debug("systemctl --user stop %s exited %d: %s", unit_name, result.returncode, stderr)
             return False
@@ -612,6 +626,7 @@ class ProcessSession:
     detached: bool = False                      # Recovered from checkpoint (no pipe)
     pid_scope: str = "host"                     # "host" for local/PTY PIDs, "sandbox" for env-local PIDs
     systemd_unit: str = ""                      # transient scope unit name when spawned under systemd-run
+    scope_bus: Optional[dict[str, str]] = None  # None on records predating launch routes
     scope_unit: str = ""                        # the scope it ran in: provenance, kept after custody ends
     wsl_chain: bool = False                     # spawned via wsl[.exe]: the host PID is the short-lived
                                                 # launcher; Linux-side workers outlive it (#120546)
@@ -712,7 +727,7 @@ _WATCHER_ROUTE_KEYS = ("platform", "chat_id", "user_id", "user_name", "thread_id
 # Session fields persisted verbatim in the crash-recovery checkpoint (plus
 # ``session_id``; ``command`` is redacted and ``owner_task_id`` defaulted on write).
 _CHECKPOINT_FIELDS = (
-    "command", "pid", "pid_scope", "host_start_time", "systemd_unit", "scope_unit", "wsl_chain", "cwd",
+    "command", "pid", "pid_scope", "host_start_time", "systemd_unit", "scope_unit", "scope_bus", "wsl_chain", "cwd",
     "started_at", "task_id", "owner_task_id", "session_key",
     *(f"watcher_{k}" for k in _WATCHER_ROUTE_KEYS), "watcher_interval",
     "parent_session_id", "notify_on_complete", "completion_output_chars", "watch_patterns",
@@ -1194,6 +1209,7 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
                     raise
             else:
                 spawn_env.update(scope_env)
+                session.scope_bus = {key: scope_env[key] for key in _SCOPE_BUS_KEYS if key in scope_env}
                 session.systemd_unit = session.scope_unit = unit
                 return guard_argv("identify", scoped)
         if in_supervised_gateway:  # no private cgroup: a worker OOM can still take the whole gateway down
@@ -1271,20 +1287,21 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
                 return self._spawn_local_pty(session, safe_command, env_vars)
             except RestartSafeScopeUnavailable:
                 raise
-            except ImportError:
-                session.pty_fallback = "the PTY library (ptyprocess/pywinpty) is not installed"
-                logger.warning("ptyprocess not installed, falling back to pipe mode")
             except Exception as e:
-                session.pty_fallback = f"the PTY spawn failed ({e})"
-                logger.warning("PTY spawn failed (%s), falling back to pipe mode", e)
+                if isinstance(e, ImportError) and not session.systemd_unit:
+                    session.pty_fallback = "the PTY library (ptyprocess/pywinpty) is not installed"
+                else:
+                    session.pty_fallback = f"the PTY spawn failed ({e})"
                 if session.systemd_unit:
                     pty_scope_attempted = True
-                    if not _stop_systemd_unit(session.systemd_unit):
+                    if not _stop_systemd_unit(session.systemd_unit, session.scope_bus):
                         raise RuntimeError(
                             "PTY scope could not be reaped; refusing pipe fallback "
                             "to avoid duplicate command execution"
                         ) from e
                     session.systemd_unit = session.scope_unit = ""
+                    session.scope_bus = None
+                logger.warning("%s, falling back to pipe mode", session.pty_fallback)
         # Pipe path (non-PTY or PTY fallback).
         _popen_kwargs = {"creationflags": windows_hide_flags()} if _IS_WINDOWS else {}
         unit_suffix = f"{session.id}-pipe-fallback" if pty_scope_attempted else session.id
@@ -1680,7 +1697,7 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
             "exit_code": session.exit_code,
             "completion_reason": session.completion_reason,
             "termination_source": session.termination_source,
-            **({"scope_unit": session.scope_unit} if session.scope_unit else {}),
+            **({"scope_unit": session.scope_unit, "scope_bus": session.scope_bus} if session.scope_unit else {}),
             **({} if session.scope_oom_killed is None else {"scope_oom_killed": session.scope_oom_killed}),
         }
 

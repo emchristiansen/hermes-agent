@@ -184,14 +184,14 @@ def test_a_worker_scope_that_will_not_stop_aborts_the_update(monkeypatch, tmp_pa
     try:
         (tmp_path / "processes.json").write_text(json.dumps([
             {"session_id": "proc_w", "pid": None, "pid_scope": "host", "host_start_time": None,
-             "systemd_unit": "hermes-worker-proc_w.scope", "owner_pid": gateway.pid, "command": "x"}]))
-        monkeypatch.setattr(process_registry, "_stop_systemd_unit", lambda unit: False)
-        monkeypatch.setattr(force_stop, "_kill_scope", killed.append, raising=False)
+             "systemd_unit": "hermes-worker-proc_w.scope", "scope_bus": {"XDG_RUNTIME_DIR": "/worker"}, "owner_pid": gateway.pid, "command": "x"}]))
+        monkeypatch.setattr(process_registry, "_stop_systemd_unit", lambda unit, _bus: False)
+        monkeypatch.setattr(force_stop, "_kill_scope", lambda unit, bus: killed.append((unit, bus)), raising=False)
         monkeypatch.setattr(force_stop, "FORCE_KILL_AFTER_S", 0.5)
         monkeypatch.setattr(force_stop, "_live_work", lambda entry: [])
         with pytest.raises(posix_pause.StopUnsettled, match="hermes-worker-proc_w.scope"):
             force_stop.force_stop_gateways({}, [{"pid": gateway.pid, "home": str(tmp_path), "ct": None}])
-        assert killed == ["hermes-worker-proc_w.scope"], "the scope was not SIGKILLed before giving up"
+        assert killed == [("hermes-worker-proc_w.scope", {"XDG_RUNTIME_DIR": "/worker"})], "the scope was not SIGKILLed before giving up"
     finally:
         if gateway.poll() is None:
             gateway.kill()

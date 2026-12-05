@@ -1818,6 +1818,7 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
             "completion_reason": getattr(session, "completion_reason", "exited"),
             "termination_source": getattr(session, "termination_source", ""),
             "scope_unit": getattr(session, "scope_unit", ""),
+            "scope_bus": getattr(session, "scope_bus", None),
             "scope_oom_killed": getattr(session, "scope_oom_killed", None),
             "output": _redact_gateway_user_facing_secrets(_out),
             # Spawning session-db id: lets pre-flight drop this completion if the user /new'd first.

@@ -159,7 +159,7 @@ def test_scope_custody_survives_the_root_exit_until_a_stop_empties_it(scoped_dae
     assert job.durable() == ([(job.id, True, job.scope)], job.scope)
     failed = job.interpreter(f"""
         import tools.process_registry as module
-        module._stop_systemd_unit = lambda _unit: False
+        module._stop_systemd_unit = lambda _unit, _bus: False
         print(json.dumps([recovered, registry.kill_all(source='gateway_shutdown'),
                           registry.get({job.id!r}).systemd_unit]))
     """)

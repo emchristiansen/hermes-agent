@@ -58,17 +58,17 @@ def _checkpoint_homes(entry: dict) -> list[Path]:
     return list(unique.values())
 
 
-def _kill_scope(unit: str) -> None:
+def _kill_scope(unit: str, bus: dict[str, str]) -> None:
     """SIGKILL every process in a worker scope: what a timed-out ``systemctl stop`` left (a detached
     child ignoring SIGTERM). Same user bus and client as ``process_registry._stop_systemd_unit``."""
     import subprocess
     from hermes_platform.resolver import locate_command
-    from tools.process_registry import systemd_user_bus_env
+    from tools.process_registry import recorded_scope_env
     if not (found := locate_command("systemctl").command):
         return
     with suppress(OSError, subprocess.TimeoutExpired):
         subprocess.run([*found, "--user", "kill", "--signal=SIGKILL", unit], capture_output=True, timeout=15,
-                       stdin=subprocess.DEVNULL, env=systemd_user_bus_env(), check=False)
+                       stdin=subprocess.DEVNULL, env=recorded_scope_env(bus), check=False)
 
 
 def _sweep_one(record: dict) -> tuple[bool, str | None]:
@@ -81,9 +81,11 @@ def _sweep_one(record: dict) -> tuple[bool, str | None]:
     if ours:
         ProcessRegistry._terminate_host_pid(pid, born)
     leftover = None
-    if (unit := record.get("systemd_unit")) and not _stop_systemd_unit(unit):  # reaps double-forked descendants
-        _kill_scope(unit)
-        leftover = None if _stop_systemd_unit(unit) else unit
+    bus = record.get("scope_bus")
+    if (unit := record.get("systemd_unit")) and not _stop_systemd_unit(unit, bus):  # reaps double-forked descendants
+        if bus is not None:
+            _kill_scope(unit, bus)
+        leftover = None if bus is not None and _stop_systemd_unit(unit, bus) else unit
     return ours and not ProcessRegistry._host_pid_is_ours(pid, born), leftover
 
 

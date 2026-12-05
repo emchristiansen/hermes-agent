@@ -202,7 +202,7 @@ class TestCheckpointReadopt:
             )
             monkeypatch.setattr(
                 "tools.process_registry._stop_systemd_unit",
-                lambda unit: stopped.append(unit) or True,
+                lambda unit, _bus: stopped.append(unit) or True,
             )
 
             recovered = registry.recover_from_checkpoint()

@@ -197,7 +197,7 @@ def test_kill_with_a_failed_scope_stop_keeps_the_session_running(monkeypatch):
     monkeypatch.setattr(registry, "_signal_kill", lambda *_args: None)
     monkeypatch.setattr(registry, "_post_kill_survivors", lambda _session: [])
     monkeypatch.setattr(registry, "_write_checkpoint", lambda *_a, **_k: None)
-    monkeypatch.setattr(module, "_stop_systemd_unit", lambda _unit: False)
+    monkeypatch.setattr(module, "_stop_systemd_unit", lambda _unit, _bus: False)
 
     result = registry.kill_process(session.id)
 
@@ -214,7 +214,7 @@ def test_kill_of_an_exited_session_reports_a_failed_scope_stop(monkeypatch):
     session.mark_exited(0)
     session._finish_claimed = True  # finished as _move_to_finished leaves it: claimed once its receipt is written
     registry._finished[session.id] = session
-    monkeypatch.setattr(module, "_stop_systemd_unit", lambda _unit: False)
+    monkeypatch.setattr(module, "_stop_systemd_unit", lambda _unit, _bus: False)
 
     result = registry.kill_process(session.id)
 
@@ -230,7 +230,7 @@ def test_a_reader_exit_during_a_failed_scope_stop_is_not_reported_as_killed(monk
     monkeypatch.setattr(registry, "_signal_kill", lambda *_args: None)
     monkeypatch.setattr(registry, "_write_checkpoint", lambda *_a, **_k: None)
 
-    def stop_while_the_reader_finishes(_unit):
+    def stop_while_the_reader_finishes(_unit, _bus):
         registry._finish_exited(session, 0)
         return False
 
@@ -359,7 +359,7 @@ def _scoped_session(registry, monkeypatch, sid, stops, **fields) -> ProcessSessi
     session = _session(sid, systemd_unit=f"hermes-worker-{sid}.scope", **fields)
     registry._running[session.id] = session
     monkeypatch.setattr(registry, "_write_checkpoint", lambda *_a, **_k: None)
-    monkeypatch.setattr(module, "_stop_systemd_unit", lambda _unit: stops.pop(0))
+    monkeypatch.setattr(module, "_stop_systemd_unit", lambda _unit, _bus: stops.pop(0))
     return session
 
 

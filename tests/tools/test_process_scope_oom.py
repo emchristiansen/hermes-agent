@@ -59,23 +59,23 @@ def host(monkeypatch, tmp_path):
 
 def test_the_scope_cgroup_counter_decides_while_it_exists(host):
     host.live_scope(oom_kill=2)
-    assert custody.scope_oom_killed(UNIT) is True
+    assert custody.scope_oom_killed(UNIT, {}) is True
     host.live_scope(oom_kill=0)
     host.journal = custody._UNIT_OOM_MESSAGE_ID + "\n"  # not consulted while the cgroup answers
-    assert custody.scope_oom_killed(UNIT) is False
+    assert custody.scope_oom_killed(UNIT, {}) is False
     assert "/bin/journalctl" not in host.calls
 
 
 def test_a_collected_scope_is_decided_by_systemds_journal_record(host):
     host.journal = custody._UNIT_OOM_MESSAGE_ID + "\n"
-    assert custody.scope_oom_killed(UNIT) is True
+    assert custody.scope_oom_killed(UNIT, {}) is True
     host.journal = ""  # no record is not proof of no kill
-    assert custody.scope_oom_killed(UNIT) is None
+    assert custody.scope_oom_killed(UNIT, {}) is None
 
 
 def _finish(registry, exit_code):
     session = ProcessSession(id=SID, command="nix flake check", task_id="t1", pid=999_999_999,
-                             pid_scope="host", started_at=time.time(), systemd_unit=UNIT, scope_unit=UNIT,
+                             pid_scope="host", started_at=time.time(), systemd_unit=UNIT, scope_bus={}, scope_unit=UNIT,
                              output_buffer="evaluating...\n", notify_on_complete=True,
                              parent_session_id="owner-session")
     registry._running[SID] = session
@@ -135,11 +135,11 @@ def test_a_kill_that_wins_during_the_slow_observation_keeps_its_receipt_whole(ho
     must not add the observation to the session or the durable receipt afterwards."""
     registry = ProcessRegistry()
     session = ProcessSession(id=SID, command="nix flake check", task_id="t1", pid=999_999_999,
-                             pid_scope="host", started_at=time.time(), systemd_unit=UNIT, scope_unit=UNIT,
+                             pid_scope="host", started_at=time.time(), systemd_unit=UNIT, scope_bus={}, scope_unit=UNIT,
                              parent_session_id="owner-session")
     registry._running[SID] = session
 
-    def observed_while_killed(unit):
+    def observed_while_killed(unit, _bus):
         with session._lock:  # the kill's commit, as kill_process records it
             session.exited, session.exit_code = True, -15
             session.completion_reason, session.termination_source = "killed", "process.kill"
@@ -161,7 +161,7 @@ def test_the_orphaned_pipe_reconcile_records_the_scope_oom_too(host):
     host.journal = custody._UNIT_OOM_MESSAGE_ID + "\n"
     registry = ProcessRegistry()
     session = ProcessSession(id=SID, command="nix build", task_id="t1", pid=999_999_999, pid_scope="host",
-                             started_at=time.time(), systemd_unit=UNIT, scope_unit=UNIT,
+                             started_at=time.time(), systemd_unit=UNIT, scope_bus={}, scope_unit=UNIT,
                              parent_session_id="owner-session")
     session.process = MagicMock(stdout=None)
     session.process.poll.return_value = 143
@@ -190,13 +190,13 @@ def test_competing_finishers_report_the_one_outcome_the_winner_persisted(host, m
     registry = ProcessRegistry()
     stream = _Stream()
     session = ProcessSession(id=SID, command="nix flake check", task_id="t1", pid=999_999_999,
-                             pid_scope="host", started_at=time.time(), systemd_unit=UNIT, scope_unit=UNIT,
+                             pid_scope="host", started_at=time.time(), systemd_unit=UNIT, scope_bus={}, scope_unit=UNIT,
                              notify_on_complete=True, parent_session_id="owner-session")
     session.process = type("Popen", (), {"stdout": stream, "stderr": None, "stdin": None})()
     registry._running[SID] = session
     observing, winner_done = threading.Event(), threading.Event()
 
-    def observe(unit):
+    def observe(unit, _bus):
         if threading.current_thread().name == "loser":
             observing.set()
             winner_done.wait(10)  # its slow lookup returns only after the winner persisted
@@ -242,7 +242,7 @@ def test_a_lost_adopted_command_keeps_its_unknown_exit_and_the_known_scope_oom(h
     log.write_bytes(b"evaluating...\n")  # and no proc.exit beside it
     registry = ProcessRegistry()
     session = ProcessSession(id=SID, command="nix flake check", task_id="t1", pid=999_999_999, pid_scope="host",
-                             detached=True, started_at=time.time(), systemd_unit=UNIT, scope_unit=UNIT,
+                             detached=True, started_at=time.time(), systemd_unit=UNIT, scope_bus={}, scope_unit=UNIT,
                              output_log=str(log), notify_on_complete=True, parent_session_id="owner-session")
     registry._running[SID] = session
     monkeypatch.setattr(registry, "_detached_host_fate", lambda *_args: "exited")
@@ -293,7 +293,7 @@ def test_a_kill_and_the_normal_finisher_report_one_outcome(host, monkeypatch, or
     host.journal = custody._UNIT_OOM_MESSAGE_ID + "\n"
     registry = ProcessRegistry()
     session = ProcessSession(id=SID, command="nix flake check", task_id="t1", started_at=time.time(),
-                             systemd_unit=UNIT, scope_unit=UNIT, output_buffer="evaluating...\n",
+                             systemd_unit=UNIT, scope_bus={}, scope_unit=UNIT, output_buffer="evaluating...\n",
                              notify_on_complete=True, parent_session_id="owner-session")
     session.process = _Popen()
     registry._running[SID] = session
@@ -303,7 +303,7 @@ def test_a_kill_and_the_normal_finisher_report_one_outcome(host, monkeypatch, or
         session.process.returncode = 143
         registry._finish_exited(session, 143)
 
-    def stop(unit):
+    def stop(unit, _bus):
         stops.append(unit)
         if order == "exit-during-failed-scope-stop":
             reader_finishes()
@@ -365,12 +365,12 @@ def test_an_overlapping_kill_that_fails_never_releases_another_kills_claim(host,
     host.journal = custody._UNIT_OOM_MESSAGE_ID + "\n"
     registry = ProcessRegistry()
     session = ProcessSession(id=SID, command="nix flake check", task_id="t1", started_at=time.time(),
-                             systemd_unit=UNIT, scope_unit=UNIT, output_buffer="evaluating...\n",
+                             systemd_unit=UNIT, scope_bus={}, scope_unit=UNIT, output_buffer="evaluating...\n",
                              notify_on_complete=True, parent_session_id="owner-session")
     session.process = _Popen()
     registry._running[SID] = session
     stops = []
-    monkeypatch.setattr(module, "_stop_systemd_unit", lambda unit: stops.append(unit) or True)
+    monkeypatch.setattr(module, "_stop_systemd_unit", lambda unit, _bus: stops.append(unit) or True)
     monkeypatch.setattr(registry, "_KILL_SETTLE_SECONDS", 0.05)
     a_signalling, a_release = threading.Event(), threading.Event()
 
@@ -432,12 +432,12 @@ def test_a_second_kill_never_reports_an_unsettled_exit_as_final(host, monkeypatc
     host.journal = custody._UNIT_OOM_MESSAGE_ID + "\n"
     registry = ProcessRegistry()
     session = ProcessSession(id=SID, command="nix flake check", task_id="t1", started_at=time.time(),
-                             systemd_unit=UNIT, scope_unit=UNIT, output_buffer="evaluating...\n",
+                             systemd_unit=UNIT, scope_bus={}, scope_unit=UNIT, output_buffer="evaluating...\n",
                              notify_on_complete=True, parent_session_id="owner-session")
     session.process = _Popen()
     registry._running[SID] = session
     stops = []
-    monkeypatch.setattr(module, "_stop_systemd_unit", lambda unit: stops.append(unit) or True)
+    monkeypatch.setattr(module, "_stop_systemd_unit", lambda unit, _bus: stops.append(unit) or True)
     a_signalling, a_release = threading.Event(), threading.Event()
 
     def signal(pid, *_args):
@@ -513,13 +513,13 @@ def test_a_pending_outcome_is_never_persisted_or_reported_as_final(host, monkeyp
     registry = ProcessRegistry()
     monkeypatch.setattr(module, "process_registry", registry)
     session = ProcessSession(id=SID, command="nix flake check", task_id="t1", started_at=time.time(),
-                             systemd_unit=UNIT, scope_unit=UNIT, output_buffer="evaluating...\n",
+                             systemd_unit=UNIT, scope_bus={}, scope_unit=UNIT, output_buffer="evaluating...\n",
                              notify_on_complete=True, parent_session_id="owner-session")
     session.process = _Popen()
     registry._running[SID] = session
     stop_plan = [b_stop == "b-stops", a_stop == "a-stops", True]  # B's stop, A's stop, a later retry
     stops = []
-    monkeypatch.setattr(module, "_stop_systemd_unit", lambda unit: stops.append(unit) or stop_plan[len(stops) - 1])
+    monkeypatch.setattr(module, "_stop_systemd_unit", lambda unit, _bus: stops.append(unit) or stop_plan[len(stops) - 1])
     a_signalling, a_release = threading.Event(), threading.Event()
 
     def signal(pid, *_args):
@@ -595,13 +595,13 @@ def test_a_failed_late_scope_stop_writes_no_receipt_for_a_pending_outcome(host, 
     host.journal = custody._UNIT_OOM_MESSAGE_ID + "\n"
     registry = ProcessRegistry()
     session = ProcessSession(id=SID, command="nix flake check", task_id="t1", started_at=time.time(),
-                             systemd_unit=UNIT, scope_unit=UNIT, output_buffer="evaluating...\n",
+                             systemd_unit=UNIT, scope_bus={}, scope_unit=UNIT, output_buffer="evaluating...\n",
                              notify_on_complete=True, parent_session_id="owner-session")
     session.process = _Popen()
     registry._running[SID] = session
     stop_plan = [False, True]  # B's stop fails, A's stop works
     stops = []
-    monkeypatch.setattr(module, "_stop_systemd_unit", lambda unit: stops.append(unit) or stop_plan[len(stops) - 1])
+    monkeypatch.setattr(module, "_stop_systemd_unit", lambda unit, _bus: stops.append(unit) or stop_plan[len(stops) - 1])
     a_signalling, a_release = threading.Event(), threading.Event()
 
     def signal(pid, *_args):

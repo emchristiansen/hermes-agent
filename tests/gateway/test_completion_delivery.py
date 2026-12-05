@@ -463,7 +463,7 @@ def test_the_watcher_waits_for_the_reader_to_settle_a_reconciled_exit(monkeypatc
     session._reader_selectable = True
     held, release = threading.Event(), threading.Event()
 
-    def observe(_unit):  # the reader's slow lookup, held until the watcher has looked
+    def observe(_unit, _bus):  # the reader's slow lookup, held until the watcher has looked
         held.set()
         release.wait(10)
         return observed
@@ -477,7 +477,7 @@ def test_the_watcher_waits_for_the_reader_to_settle_a_reconciled_exit(monkeypatc
         registry._finish_exited(session, exit_code)
 
     monkeypatch.setattr(custody, "scope_oom_killed", observe)
-    monkeypatch.setattr(custody, "scope_populated", lambda _unit: False)
+    monkeypatch.setattr(custody, "scope_populated", lambda _unit, _bus: False)
     monkeypatch.setattr(pr_module, "_READER_FINAL_DRAIN_WAIT_SECONDS", 0.01)
     monkeypatch.setattr(pr_module, "process_registry", registry)
     session._reader_thread = threading.Thread(target=reader, daemon=True)
@@ -655,8 +655,8 @@ def test_an_accepted_batch_keeps_every_scope_oom_kill_beyond_its_first_ten(
     OOM-killed in still carries its id, unchanged exit and cause in the one delivered text (its output is left to
     the process tool), since the whole batch is marked delivered. Real finalizer, receipt, formatter and flush."""
     import tools.process_registry_scope_custody as custody
-    monkeypatch.setattr(custody, "scope_oom_killed", lambda _unit: observed)
-    monkeypatch.setattr(custody, "scope_populated", lambda _unit: False)
+    monkeypatch.setattr(custody, "scope_oom_killed", lambda _unit, _bus: observed)
+    monkeypatch.setattr(custody, "scope_populated", lambda _unit, _bus: False)
     registry = ProcessRegistry()
     scoped = {count - 1, 10} if count > 11 else {count - 1}
     events = []

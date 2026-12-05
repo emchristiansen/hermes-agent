@@ -1097,6 +1097,7 @@ class TestCheckpoint:
             "pid_scope": "host",
             "host_start_time": 123.0,
             "systemd_unit": "hermes-worker-proc_dead_scope.scope",
+            "scope_bus": {"DBUS_SESSION_BUS_ADDRESS": "unix:path=/worker/bus"},
         }
         checkpoint.write_text(json.dumps([entry]))
         monkeypatch.setattr(registry, "_host_pid_is_ours", lambda *_args: False)
@@ -1107,7 +1108,7 @@ class TestCheckpoint:
         ) as stop_unit:
             assert registry.recover_from_checkpoint() == 0
 
-        stop_unit.assert_called_once_with(entry["systemd_unit"])
+        stop_unit.assert_called_once_with(entry["systemd_unit"], entry["scope_bus"])
         assert json.loads(checkpoint.read_text()) == [entry]
 
     def test_recover_dead_wrapper_drops_reaped_systemd_scope(
@@ -1121,6 +1122,7 @@ class TestCheckpoint:
             "pid_scope": "host",
             "host_start_time": 123.0,
             "systemd_unit": "hermes-worker-proc_dead_scope.scope",
+            "scope_bus": {"DBUS_SESSION_BUS_ADDRESS": "unix:path=/worker/bus"},
         }
         checkpoint.write_text(json.dumps([entry]))
         monkeypatch.setattr(registry, "_host_pid_is_ours", lambda *_args: False)
@@ -1131,7 +1133,7 @@ class TestCheckpoint:
         ) as stop_unit:
             assert registry.recover_from_checkpoint() == 0
 
-        stop_unit.assert_called_once_with(entry["systemd_unit"])
+        stop_unit.assert_called_once_with(entry["systemd_unit"], entry["scope_bus"])
         assert json.loads(checkpoint.read_text()) == []
 
 
@@ -2298,6 +2300,14 @@ class TestSystemdCgroupIsolation:
         """A failed PTY scope must not collide with the pipe fallback scope."""
         from ptyprocess import PtyProcess
 
+        gateway = "unix:path=/gateway/bus"
+        worker = "unix:path=/worker/bus"
+        bus_key = "DBUS_SESSION_BUS_ADDRESS"
+        monkeypatch.setenv(bus_key, gateway)
+        monkeypatch.setattr(registry, "_spawn_env", lambda _: {bus_key: worker})
+        monkeypatch.setattr("tools.process_registry.systemd_user_bus_env",
+                            lambda env=None: dict(os.environ if env is None else env))
+        live = set()
         events = []
         fake_proc = MagicMock()
         fake_proc.pid = 4321
@@ -2306,14 +2316,22 @@ class TestSystemdCgroupIsolation:
         fake_proc.poll.return_value = None
 
         def fake_popen(argv, **_kwargs):
+            assert not live, "the original PTY is still running"
             events.append(("pipe", list(argv)))
             return fake_proc
 
-        def fake_stop(unit_name):
-            events.append(("stop", unit_name))
-            return True
+        def stop(argv, *, env, **kwargs):
+            assert argv[1:3] == ["--user", "stop"]
+            unit = argv[-1]
+            events.append(("stop", unit))
+            if (env[bus_key], unit) not in live:
+                return subprocess.CompletedProcess(argv, 5, stderr=f"Unit {unit} not loaded.".encode())
+            live.remove((env[bus_key], unit))
+            return subprocess.CompletedProcess(argv, 0)
 
-        def fail_pty(*_args, **_kwargs):
+        def fail_pty(argv, *, env, **kwargs):
+            assert env[bus_key] == worker
+            live.add((env[bus_key], argv[argv.index("--unit") + 1] + ".scope"))
             events.append(("pty", None))
             raise RuntimeError("PTY wrapper failed after scope creation")
 
@@ -2330,12 +2348,13 @@ class TestSystemdCgroupIsolation:
 
         with patch.object(PtyProcess, "spawn", side_effect=fail_pty), \
             patch("subprocess.Popen", side_effect=fake_popen), \
-            patch("tools.process_registry._stop_systemd_unit", side_effect=fake_stop), \
+            patch("subprocess.run", side_effect=stop), \
             patch("threading.Thread", return_value=MagicMock()), \
             patch.object(registry, "_write_checkpoint"):
             session = registry.spawn_local("codex", cwd="/tmp", use_pty=True)
 
         assert [event[0] for event in events] == ["pty", "stop", "pipe"]
+        assert session.scope_bus == {bus_key: worker}
         stopped_unit = events[1][1]
         fallback_argv = events[2][1]
         assert stopped_unit == f"hermes-worker-{session.id}.scope"
@@ -2428,7 +2447,7 @@ class TestSystemdCgroupIsolation:
         terminated = []
         monkeypatch.setattr(registry, "_host_pid_is_ours", lambda pid, start: False)
         monkeypatch.setattr(registry, "_terminate_host_pid", lambda pid, start: terminated.append((pid, start)))
-        monkeypatch.setattr("tools.process_registry._stop_systemd_unit", lambda unit: stopped.append(unit) or True)
+        monkeypatch.setattr("tools.process_registry._stop_systemd_unit", lambda unit, _bus: stopped.append(unit) or True)
 
         with patch.object(registry, "_write_checkpoint"):
             result = registry.kill_process(session.id)
@@ -2786,7 +2805,8 @@ class TestSystemdCgroupIsolation:
             ),
         )
 
-        assert pr._stop_systemd_unit("hermes-worker-gone.scope") is True
+        assert pr._stop_systemd_unit("hermes-worker-gone.scope", None) is False
+        assert pr._stop_systemd_unit("hermes-worker-gone.scope", {}) is True
 
 
 

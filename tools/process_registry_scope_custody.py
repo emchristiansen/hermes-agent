@@ -40,16 +40,16 @@ class _ScopeUnknown(Exception):
     """systemd cannot be asked (no ``systemctl``, no user bus) or no cgroup hierarchy is mounted."""
 
 
-def _scope_cgroup(unit: str) -> Optional[Path]:
+def _scope_cgroup(unit: str, bus: dict[str, str]) -> Optional[Path]:
     """*unit*'s kernel cgroup directory; None once the unit is garbage-collected or has no cgroup."""
-    from tools.process_registry import systemd_user_bus_env
+    from tools.process_registry import recorded_scope_env
     binary = shutil.which("systemctl")
     if binary is None:
         raise _ScopeUnknown("no systemctl")
     try:
         out = subprocess.run(
             [binary, "--user", "show", "-p", "LoadState", "-p", "ControlGroup", unit], capture_output=True,
-            text=True, timeout=15, stdin=subprocess.DEVNULL, env=systemd_user_bus_env(), check=False)
+            text=True, timeout=15, stdin=subprocess.DEVNULL, env=recorded_scope_env(bus), check=False)
     except (OSError, subprocess.SubprocessError) as exc:
         logger.debug("systemctl --user show %s failed: %s", unit, exc)
         raise _ScopeUnknown(str(exc)) from exc
@@ -66,13 +66,15 @@ def _scope_cgroup(unit: str) -> Optional[Path]:
     return base / props["ControlGroup"].lstrip("/")
 
 
-def scope_populated(unit: str) -> Optional[bool]:
+def scope_populated(unit: str, bus: Optional[dict[str, str]]) -> Optional[bool]:
     """True while *unit*'s cgroup holds a live process, False once it is verifiably empty or gone,
     None when that cannot be established (no ``systemctl``, no user bus): keep custody then."""
     if not unit:
         return False
+    if bus is None:
+        return None
     try:
-        cgroup = _scope_cgroup(unit)
+        cgroup = _scope_cgroup(unit, bus)
     except _ScopeUnknown:
         return None
     if cgroup is None:
@@ -87,7 +89,7 @@ def scope_populated(unit: str) -> Optional[bool]:
         return None
 
 
-def scope_oom_killed(unit: str) -> Optional[bool]:
+def scope_oom_killed(unit: str, bus: Optional[dict[str, str]]) -> Optional[bool]:
     """Whether the kernel OOM killer killed a process in *unit*'s scope; None when not established.
 
     Neither the root's exit status nor ``termination_source`` (Hermes's own kills) shows a cgroup OOM:
@@ -95,8 +97,10 @@ def scope_oom_killed(unit: str) -> Optional[bool]:
     reports an ordinary 143/-15. While the scope's cgroup exists its ``memory.events`` counter decides;
     once ``--collect`` removed it, systemd's journal record of the kill, logged before that stop, does.
     A journal without the record is no proof (it may be volatile or rate-limited): None, never False."""
+    if bus is None:
+        return None
     try:
-        cgroup = _scope_cgroup(unit)
+        cgroup = _scope_cgroup(unit, bus)
     except _ScopeUnknown:
         cgroup = None
     if cgroup is not None:
@@ -107,10 +111,11 @@ def scope_oom_killed(unit: str) -> Optional[bool]:
             pass  # removed after the query: the journal still has the kill
         except (OSError, ValueError, KeyError):
             return None
-    return _journal_records_oom_kill(unit)
+    return _journal_records_oom_kill(unit, bus)
 
 
-def _journal_records_oom_kill(unit: str) -> Optional[bool]:
+def _journal_records_oom_kill(unit: str, bus: dict[str, str]) -> Optional[bool]:
+    from tools.process_registry import recorded_scope_env
     binary = shutil.which("journalctl")
     if binary is None:
         return None
@@ -118,7 +123,7 @@ def _journal_records_oom_kill(unit: str) -> Optional[bool]:
         out = subprocess.run(
             [binary, "--user", "--no-pager", "--quiet", "-o", "cat", "--output-fields=MESSAGE_ID", "-u", unit,
              f"MESSAGE_ID={_UNIT_OOM_MESSAGE_ID}"],
-            capture_output=True, text=True, timeout=15, stdin=subprocess.DEVNULL, check=False)
+            capture_output=True, text=True, timeout=15, stdin=subprocess.DEVNULL, env=recorded_scope_env(bus), check=False)
     except (OSError, subprocess.SubprocessError) as exc:
         logger.debug("journalctl --user -u %s failed: %s", unit, exc)
         return None
@@ -164,7 +169,7 @@ class ProcessScopeCustodyMixin:
         scope? Read-only and slow (systemctl, journal), so taken outside every lock; the finisher hands
         it to ``mark_exited``, which records it with the exit or, after a raced kill, not at all. An
         exit 0 is not checked."""
-        return scope_oom_killed(session.systemd_unit) if session.systemd_unit and exit_code != 0 else None
+        return scope_oom_killed(session.systemd_unit, session.scope_bus) if session.systemd_unit and exit_code != 0 else None
 
     @staticmethod
     def _hold_scope_if_populated(session) -> None:
@@ -172,7 +177,7 @@ class ProcessScopeCustodyMixin:
         empty. Called before the session is persisted as finished, so its receipt and checkpoint
         carry the unit."""
         if session.systemd_unit:
-            session._scope_stop_pending = scope_populated(session.systemd_unit) is not False
+            session._scope_stop_pending = scope_populated(session.systemd_unit, session.scope_bus) is not False
 
     def _finish_with_scope(self, session, mark_exited, *, block: bool = True) -> bool:
         """A reader-observed exit: hold the scope if it is populated, record the exit (``mark_exited``,
@@ -225,7 +230,7 @@ class ProcessScopeCustodyMixin:
             return True
         from tools.process_registry import _stop_systemd_unit
         held = session._scope_stop_pending
-        stopped = _stop_systemd_unit(session.systemd_unit)
+        stopped = _stop_systemd_unit(session.systemd_unit, session.scope_bus)
         session._scope_stop_pending = not stopped
         if session.exited and held != session._scope_stop_pending:
             from tools.process_registry_awaiting import completion_settled
@@ -253,7 +258,7 @@ class ProcessScopeCustodyMixin:
             return entry
         if not record["systemd_unit"]:
             return None
-        return {**entry, "scope_custody": True, "systemd_unit": record["systemd_unit"],
+        return {**entry, "scope_custody": True, "systemd_unit": record["systemd_unit"], "scope_bus": record.get("scope_bus"),
                 **{key: record.get(key) for key in ("exit_code", "completion_reason", "termination_source")}}
 
     def _durable_entry(self, entry: dict) -> Optional[dict]:
@@ -275,7 +280,7 @@ class ProcessScopeCustodyMixin:
         return True; never signal it here. False: the scope is verifiably empty, so the caller reaps
         it on the dead-PID path."""
         unit = entry.get("systemd_unit", "")
-        if not unit or scope_populated(unit) is False:
+        if not unit or scope_populated(unit, entry.get("scope_bus")) is False:
             return False
         from tools.process_registry import ProcessSession, _CHECKPOINT_DEFAULTS, _CHECKPOINT_FIELDS
         from tools.process_registry_output_log import adoptable_log
