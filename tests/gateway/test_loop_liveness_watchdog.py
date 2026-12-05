@@ -619,7 +619,7 @@ def test_liveness_kill_survives_a_failing_memory_sampler(tmp_path, monkeypatch):
 # --- The kill is bounded even when forensics stall (#148527) ------------------------------------
 
 _SLACK_S = 3.0  # scheduling slack on a loaded runner, on top of the sampling budget
-_KILL_LINE = "missed 1 consecutive liveness probes"
+_KILL_LINE = "missed 1 liveness probes it had the opportunity to answer"
 
 
 @contextlib.contextmanager
