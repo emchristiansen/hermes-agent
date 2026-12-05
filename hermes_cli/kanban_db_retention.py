@@ -69,6 +69,40 @@ CREATE TABLE IF NOT EXISTS task_workspace_retentions (
 CREATE INDEX IF NOT EXISTS idx_retentions_task ON task_workspace_retentions(task_id);
 """
 
+
+def initialize_receipts(conn: sqlite3.Connection) -> None:
+    """Preserve existing settlements before edits or event GC can erase their legacy receipts."""
+    if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' "
+                    "AND name='task_record_only_receipts'").fetchone():
+        return
+    conn.executescript("""
+BEGIN IMMEDIATE;
+CREATE TABLE task_record_only_receipts (
+    task_id              TEXT NOT NULL,
+    original_run_id      INTEGER NOT NULL,
+    bookkeeping_run_id   INTEGER NOT NULL,
+    workspace_path       TEXT,
+    PRIMARY KEY (task_id, original_run_id)
+);
+WITH legacy AS (
+    SELECT book.task_id, book.id,
+           CASE WHEN event.id IS NULL THEN book.metadata ELSE event.payload END AS document,
+           CASE WHEN event.id IS NULL THEN '$.record_only_settlement' ELSE '$.settlement' END AS root
+    FROM task_runs book LEFT JOIN task_events event
+      ON event.task_id=book.task_id AND event.run_id=book.id AND event.kind='completed'
+    WHERE book.profile IS NULL AND book.outcome='completed' AND book.ended_at IS NOT NULL
+)
+INSERT OR IGNORE INTO task_record_only_receipts (task_id, original_run_id, bookkeeping_run_id, workspace_path)
+SELECT legacy.task_id, original.id, legacy.id, json_extract(document, root || '.workspace_retained.path')
+FROM legacy JOIN task_runs original ON original.id=CASE WHEN json_valid(document) THEN
+    json_extract(document, root || '.expected_terminal_run') END
+WHERE original.task_id=legacy.task_id AND original.id<legacy.id AND original.ended_at IS NOT NULL
+  AND CASE WHEN json_valid(document) THEN json_extract(document, root || '.kind')='record_only'
+      AND json_type(document, root || '.expected_terminal_run')='integer' END
+ORDER BY legacy.id DESC;
+COMMIT;
+""")
+
 FENCE_TIMEOUT_SECONDS = 10.0
 _FENCE_POLL_SECONDS = 0.05
 
@@ -327,20 +361,11 @@ def settle_record_only(conn: sqlite3.Connection, task_id: str, *, expected_termi
 
 
 def _committed_settlement(conn, task_id, expected_terminal_run):
-    """Recover the receipt from the bookkeeping run, even after event GC."""
-    rows = conn.execute(
-        "SELECT book.id, book.metadata FROM task_runs original JOIN task_runs book "
-        "ON book.task_id=original.task_id AND book.id>original.id "
-        "WHERE original.id=? AND original.task_id=? AND original.ended_at IS NOT NULL "
-        "AND book.profile IS NULL AND book.ended_at IS NOT NULL AND book.outcome='completed' "
-        "ORDER BY book.id DESC", (expected_terminal_run, task_id))
-    for book in rows:
-        record = _kb._json_dict(book["metadata"]).get(SETTLEMENT_KEY)
-        if (isinstance(record, dict) and record.get("kind") == "record_only"
-                and record.get("expected_terminal_run") == expected_terminal_run):
-            retained = record["workspace_retained"]
-            return book["id"], retained["path"] if retained else None
-    return None
+    """Read the committed reply independently of the editable handoff and event history."""
+    return conn.execute(
+        "SELECT bookkeeping_run_id, workspace_path FROM task_record_only_receipts "
+        "WHERE task_id=? AND original_run_id=?", (task_id, expected_terminal_run),
+    ).fetchone()
 
 
 def _settle_fenced(conn, task_id, expected_terminal_run, result, accepted_by, custody, author, metadata, *,
@@ -395,6 +420,11 @@ def _settle_fenced(conn, task_id, expected_terminal_run, result, accepted_by, cu
         # No profile: nobody executed this run. The original attempt keeps its profile.
         run_id = _kb._synthesize_ended_run(
             conn, task_id, outcome="completed", summary=result, metadata=run_metadata, profile=None)
+        conn.execute(
+            "INSERT INTO task_record_only_receipts "
+            "(task_id, original_run_id, bookkeeping_run_id, workspace_path) VALUES (?, ?, ?, ?)",
+            (task_id, expected_terminal_run, run_id, path),
+        )
         _kb._append_event(conn, task_id, "completed", {
             **_kb._completed_event_payload(result, result, [], metadata),
             "settlement": settlement,
