@@ -67,41 +67,14 @@ CREATE TABLE IF NOT EXISTS task_workspace_retentions (
     created_at     INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_retentions_task ON task_workspace_retentions(task_id);
-"""
-
-
-def initialize_receipts(conn: sqlite3.Connection) -> None:
-    """Preserve existing settlements before edits or event GC can erase their legacy receipts."""
-    if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' "
-                    "AND name='task_record_only_receipts'").fetchone():
-        return
-    conn.executescript("""
-BEGIN IMMEDIATE;
-CREATE TABLE task_record_only_receipts (
+CREATE TABLE IF NOT EXISTS task_record_only_receipts (
     task_id              TEXT NOT NULL,
     original_run_id      INTEGER NOT NULL,
     bookkeeping_run_id   INTEGER NOT NULL,
     workspace_path       TEXT,
     PRIMARY KEY (task_id, original_run_id)
 );
-WITH legacy AS (
-    SELECT book.task_id, book.id,
-           CASE WHEN event.id IS NULL THEN book.metadata ELSE event.payload END AS document,
-           CASE WHEN event.id IS NULL THEN '$.record_only_settlement' ELSE '$.settlement' END AS root
-    FROM task_runs book LEFT JOIN task_events event
-      ON event.task_id=book.task_id AND event.run_id=book.id AND event.kind='completed'
-    WHERE book.profile IS NULL AND book.outcome='completed' AND book.ended_at IS NOT NULL
-)
-INSERT OR IGNORE INTO task_record_only_receipts (task_id, original_run_id, bookkeeping_run_id, workspace_path)
-SELECT legacy.task_id, original.id, legacy.id, json_extract(document, root || '.workspace_retained.path')
-FROM legacy JOIN task_runs original ON original.id=CASE WHEN json_valid(document) THEN
-    json_extract(document, root || '.expected_terminal_run') END
-WHERE original.task_id=legacy.task_id AND original.id<legacy.id AND original.ended_at IS NOT NULL
-  AND CASE WHEN json_valid(document) THEN json_extract(document, root || '.kind')='record_only'
-      AND json_type(document, root || '.expected_terminal_run')='integer' END
-ORDER BY legacy.id DESC;
-COMMIT;
-""")
+"""
 
 FENCE_TIMEOUT_SECONDS = 10.0
 _FENCE_POLL_SECONDS = 0.05

@@ -233,29 +233,6 @@ def test_retry_without_workspace_returns_the_recorded_receipt_after_event_gc(env
     assert image(conn, tid) == committed
 
 
-@pytest.mark.parametrize("surviving_record", ["event", "handoff"])
-def test_upgrade_preserves_existing_settlement_receipt(env, capsys, surviving_record):
-    conn, _, _ = env
-    tid = kb.create_task(conn, title="settled before upgrade", assignee="implementer")
-    original = crashed_and_blocked(conn, tid)
-    args = settle_args(tid, original)
-    first = outcome(capsys, *args)
-    assert first[0] == 0, first[1]
-    if surviving_record == "event":
-        rc, out = outcome(capsys, "edit", tid, "--result", "legacy correction", "--metadata", "{}")
-        assert rc == 0, out
-    with kb.write_txn(conn):
-        conn.execute("DROP TABLE task_record_only_receipts")
-        if surviving_record == "handoff":
-            conn.execute("DELETE FROM task_events WHERE task_id=? AND kind='completed'", (tid,))
-    kbr.initialize_receipts(conn)
-    rc, out = outcome(capsys, "edit", tid, "--result", "post-upgrade correction", "--metadata", "{}")
-    assert rc == 0, out
-    edited = image(conn, tid)
-    assert outcome(capsys, *args) == first
-    assert image(conn, tid) == edited
-
-
 def test_ordinary_completion_still_cleans_an_unretained_workspace(env, capsys):
     conn, calls, _ = env
     tid, ws = scratch(conn)
