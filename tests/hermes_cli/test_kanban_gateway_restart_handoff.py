@@ -73,7 +73,7 @@ def test_managed_gateway_worker_is_spawned_in_restart_safe_scope(
     monkeypatch.setattr("agent.secret_scope.is_multiplex_active", lambda: True)
     monkeypatch.setattr(subprocess, "Popen", fake_popen)
     monkeypatch.setattr("tools.process_registry._is_supervised_gateway_process", lambda: True)
-    monkeypatch.setattr("tools.process_registry._systemd_run_user_scope_available", lambda: True)
+    monkeypatch.setattr("tools.process_registry._systemd_run_user_scope_available", lambda env=None: True)
     monkeypatch.setattr("tools.process_registry._worker_memory_max_bytes", lambda: 536_870_912)
     monkeypatch.setattr("shutil.which", lambda name: "/usr/bin/systemd-run")
 
@@ -102,7 +102,7 @@ def test_managed_gateway_worker_spawn_fails_closed_without_scope(
     monkeypatch.setenv("INVOCATION_ID", "managed-gateway-test")
     monkeypatch.setattr(subprocess, "Popen", lambda cmd, **kwargs: popen_calls.append(list(cmd)))
     monkeypatch.setattr("tools.process_registry._is_supervised_gateway_process", lambda: True)
-    monkeypatch.setattr("tools.process_registry._systemd_run_user_scope_available", lambda: False)
+    monkeypatch.setattr("tools.process_registry._systemd_run_user_scope_available", lambda env=None: False)
 
     with pytest.raises(RuntimeError, match="restart-safe systemd scope"):
         kbd._default_spawn(task, str(workspace))
@@ -116,7 +116,7 @@ def test_managed_gateway_scope_builder_fails_closed_if_binary_disappears(
     workspace, task = worker_setup
     monkeypatch.setenv("INVOCATION_ID", "managed-gateway-test")
     monkeypatch.setattr("tools.process_registry._is_supervised_gateway_process", lambda: True)
-    monkeypatch.setattr("tools.process_registry._systemd_run_user_scope_available", lambda: True)
+    monkeypatch.setattr("tools.process_registry._systemd_run_user_scope_available", lambda env=None: True)
     monkeypatch.setattr("shutil.which", lambda _name: None)
     monkeypatch.setattr(subprocess, "Popen", lambda *_args, **_kwargs: pytest.fail("unsafe direct spawn"))
 
@@ -139,7 +139,7 @@ def test_standalone_dispatcher_keeps_direct_worker_spawn(
     monkeypatch.setattr("tools.process_registry._is_supervised_gateway_process", lambda: False)
     monkeypatch.setattr(
         "tools.process_registry._systemd_run_user_scope_available",
-        lambda: pytest.fail("scope probe must not run outside managed gateway"),
+        lambda env=None: pytest.fail("scope probe must not run outside managed gateway"),
     )
 
     assert kbd._default_spawn(task, str(workspace)) == 4243
@@ -167,7 +167,7 @@ def test_oneshot_unit_dispatcher_scope_wraps_or_warns_never_dooms_silently(
     monkeypatch.setattr(subprocess, "Popen", lambda cmd, **kwargs: spawned.append(list(cmd)) or FakeProc())
     monkeypatch.setenv("INVOCATION_ID", "oneshot-dispatch-timer")
     monkeypatch.setattr(process_registry, "_is_supervised_gateway_process", lambda: False)
-    monkeypatch.setattr(process_registry, "_systemd_run_user_scope_available", lambda: True)
+    monkeypatch.setattr(process_registry, "_systemd_run_user_scope_available", lambda env=None: True)
     monkeypatch.setattr(
         process_registry, "_build_systemd_scope_argv",
         lambda cmd, unit_suffix: ["systemd-run", "--user", "--scope", "--unit", f"hermes-worker-{unit_suffix}", *cmd],
@@ -177,7 +177,7 @@ def test_oneshot_unit_dispatcher_scope_wraps_or_warns_never_dooms_silently(
     assert spawned[-1][:3] == ["systemd-run", "--user", "--scope"]
     assert f"hermes-worker-kanban-{task.id}-run-{task.current_run_id}" in spawned[-1]
 
-    monkeypatch.setattr(process_registry, "_systemd_run_user_scope_available", lambda: False)
+    monkeypatch.setattr(process_registry, "_systemd_run_user_scope_available", lambda env=None: False)
     monkeypatch.setattr(process_registry, "_scope_degraded_warned", False)
     with caplog.at_level("WARNING", logger=process_registry.logger.name):
         kbd._default_spawn(task, str(workspace))

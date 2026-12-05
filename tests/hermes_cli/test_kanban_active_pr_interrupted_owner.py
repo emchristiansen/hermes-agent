@@ -584,7 +584,7 @@ def _host_cannot_place_workers(monkeypatch) -> None:
     from tools import process_registry
     monkeypatch.setenv("INVOCATION_ID", "synthetic-managed-gateway")
     monkeypatch.setattr(process_registry, "_is_supervised_gateway_process", lambda: True)
-    monkeypatch.setattr(process_registry, "_systemd_run_user_scope_available", lambda: False)
+    monkeypatch.setattr(process_registry, "_systemd_run_user_scope_available", lambda env=None: False)
 
     def never(*_args, **_kwargs):
         raise AssertionError("a host refusal must come before any worker launch")

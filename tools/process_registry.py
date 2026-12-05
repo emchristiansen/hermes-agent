@@ -110,9 +110,9 @@ WATCH_GLOBAL_COOLDOWN_SECONDS = 30
 # active turn. We probe whether ``systemd-run --user --scope`` is actually usable (the binary can
 # exist on the PATH while the user D-Bus session is unavailable — common for system services and
 # containers), and cache the verdict for a bounded TTL. See #70716.
-_SYSTEMD_SCOPE_AVAILABLE: Optional[bool] = None
+_UserBusAddress = tuple[Optional[str], Optional[str]]
+_SYSTEMD_SCOPE_VERDICTS: dict[_UserBusAddress, tuple[bool, float]] = {}
 _SYSTEMD_SCOPE_PROBE_LOCK = threading.Lock()
-_SYSTEMD_SCOPE_PROBED_AT = 0.0
 # Both verdicts expire: the user bus can vanish after a True (session logout without linger,
 # #110803) and reappear after a False (linger enabled later, #104893).
 _SYSTEMD_SCOPE_PROBE_TTL_SECONDS = 60.0
@@ -238,14 +238,6 @@ def systemd_user_bus_env(base_env: Optional[dict[str, str]] = None) -> dict[str,
     return env
 
 
-def _systemd_scope_cached() -> Optional[bool]:
-    """Cached probe verdict, or None when a (re)probe is due."""
-    if _SYSTEMD_SCOPE_AVAILABLE is None:
-        return None
-    stale = time.monotonic() - _SYSTEMD_SCOPE_PROBED_AT >= _SYSTEMD_SCOPE_PROBE_TTL_SECONDS
-    return None if stale else _SYSTEMD_SCOPE_AVAILABLE
-
-
 class _ScopeProbeOutcome(Enum):
     AVAILABLE = auto()
     UNAVAILABLE = auto()
@@ -287,7 +279,7 @@ def _failed_scope_outcome(returncode: int, stderr: bytes) -> _ScopeProbeOutcome:
     return _ScopeProbeOutcome.UNAVAILABLE if refused else _ScopeProbeOutcome.UNDECIDED
 
 
-def _probe_systemd_user_scope() -> _ScopeProbeOutcome:
+def _probe_systemd_user_scope(env: dict[str, str]) -> _ScopeProbeOutcome:
     import shutil
 
     global _SYSTEMD_RUN_NO_EXPAND
@@ -302,7 +294,7 @@ def _probe_systemd_user_scope() -> _ScopeProbeOutcome:
             result = subprocess.run(
                 _systemd_scope_argv(binary, probe_unit, "/bin/sh", "-c", "exit 0"),
                 stdin=subprocess.DEVNULL, capture_output=True,
-                env=systemd_user_bus_env(), check=False,
+                env=env, check=False,
             )
         except FileNotFoundError:
             return _ScopeProbeOutcome.UNAVAILABLE
@@ -323,26 +315,32 @@ def _probe_systemd_user_scope() -> _ScopeProbeOutcome:
         return _failed_scope_outcome(result.returncode, detail)
 
 
-def _systemd_run_user_scope_available() -> bool:
-    """Try scoped dispatch unless a completed probe establishes unavailability."""
-    global _SYSTEMD_SCOPE_AVAILABLE, _SYSTEMD_SCOPE_PROBED_AT
-    verdict = _systemd_scope_cached()
-    if verdict is not None:
-        return verdict
-    # Double-checked locking: a concurrent first-use spawn must not observe a temporary
-    # False mid-probe, or it would launch back inside the gateway cgroup.
+def _remember_scope_outcome(bus: _UserBusAddress, outcome: _ScopeProbeOutcome) -> None:
+    if outcome is _ScopeProbeOutcome.UNDECIDED:
+        _SYSTEMD_SCOPE_VERDICTS.pop(bus, None)
+    else:
+        _SYSTEMD_SCOPE_VERDICTS[bus] = (outcome is _ScopeProbeOutcome.AVAILABLE, time.monotonic())
+
+
+def _systemd_scope_cached(bus: _UserBusAddress) -> Optional[bool]:
+    verdict = _SYSTEMD_SCOPE_VERDICTS.get(bus)
+    if verdict is None or time.monotonic() - verdict[1] >= _SYSTEMD_SCOPE_PROBE_TTL_SECONDS:
+        return None
+    return verdict[0]
+
+
+def _systemd_run_user_scope_available(env: Optional[dict[str, str]] = None) -> bool:
+    """Try scoped dispatch unless this launch's bus has a confirmed refusal."""
+    if env is None:
+        env = systemd_user_bus_env()
+    bus = _user_bus_address(env)
     with _SYSTEMD_SCOPE_PROBE_LOCK:
-        verdict = _systemd_scope_cached()
+        verdict = _systemd_scope_cached(bus)
         if verdict is not None:
             return verdict
-        outcome = _probe_systemd_user_scope()
-        if outcome is _ScopeProbeOutcome.UNDECIDED:
-            # The actual launch still uses systemd-run and never bypasses isolation.
-            return True
-        available = outcome is _ScopeProbeOutcome.AVAILABLE
-        _SYSTEMD_SCOPE_AVAILABLE = available
-        _SYSTEMD_SCOPE_PROBED_AT = time.monotonic()
-        return available
+        outcome = _probe_systemd_user_scope(env)
+        _remember_scope_outcome(bus, outcome)
+        return outcome is not _ScopeProbeOutcome.UNAVAILABLE
 
 
 def _is_supervised_gateway_process() -> bool:
@@ -431,7 +429,7 @@ class GatewayChildDispatch(NamedTuple):
     argv: list[str]
 
 
-def _user_bus_address(env: dict[str, str]) -> tuple[Optional[str], Optional[str]]:
+def _user_bus_address(env: dict[str, str]) -> _UserBusAddress:
     """The explicit bus address takes precedence over the runtime-directory default."""
     if address := env.get("DBUS_SESSION_BUS_ADDRESS"):
         return (address, None)
@@ -440,22 +438,15 @@ def _user_bus_address(env: dict[str, str]) -> tuple[Optional[str], Optional[str]
 
 def scoped_spawn_unavailable(spawn_env: dict[str, str], returncode: int, stderr: bytes) -> bool:
     """Reconcile a pre-ack exit with the gateway probe cache using the wrapper's own evidence."""
-    global _SYSTEMD_SCOPE_AVAILABLE, _SYSTEMD_SCOPE_PROBED_AT
-    refused = _failed_scope_outcome(returncode, stderr) is _ScopeProbeOutcome.UNAVAILABLE
+    outcome = _failed_scope_outcome(returncode, stderr)
     with _SYSTEMD_SCOPE_PROBE_LOCK:
-        # A refusal applies only to the bus that the failed wrapper actually addressed.
-        # Other endpoints and unrelated exits need a fresh probe at the next dispatch.
-        if refused and _user_bus_address(spawn_env) == _user_bus_address(systemd_user_bus_env()):
-            _SYSTEMD_SCOPE_AVAILABLE = False
-            _SYSTEMD_SCOPE_PROBED_AT = time.monotonic()
-        else:
-            _SYSTEMD_SCOPE_AVAILABLE = None
-    return refused
+        _remember_scope_outcome(_user_bus_address(spawn_env), outcome)
+    return outcome is _ScopeProbeOutcome.UNAVAILABLE
 
 
 def restart_safe_gateway_child_argv(
     command: list[str], *, unit_suffix: str, require_restart_safe_scope: bool,
-    outlives_parent: bool = False,
+    outlives_parent: bool = False, spawn_env: Optional[dict[str, str]] = None,
 ) -> GatewayChildDispatch:
     """Place a managed-systemd gateway child outside the gateway cgroup.
 
@@ -497,7 +488,7 @@ def restart_safe_gateway_child_argv(
             _warn_scope_degraded_once(f"systemd unit dispatch: {detail}", consequence=_UNIT_DEGRADED_CONSEQUENCE)
         return GatewayChildDispatch("degraded", command)
 
-    if not _systemd_run_user_scope_available():
+    if not _systemd_run_user_scope_available(spawn_env):
         return _degrade(
             "systemd-run --user --scope is unavailable (usually no reachable user D-Bus session at "
             f"/run/user/{os.getuid()}/bus). On a system-level service install, run "  # windows-footgun: ok — behind the _IS_LINUX return above
@@ -1160,7 +1151,7 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
                 logger.debug("Could not resolve environment temp dir: %s", exc)
         return tempfile.gettempdir()
 
-    def _scope_argv(self, session: ProcessSession, safe_command: str, unit_suffix: str, label: str) -> list[str]:
+    def _scope_argv(self, session: ProcessSession, safe_command: str, unit_suffix: str, label: str, spawn_env: dict) -> list[str]:
         """Login-shell argv for *safe_command* (parity with LocalEnvironment: rc files
         sourced, user tools on PATH), wrapped in a transient systemd scope when we are
         the supervised gateway (own cgroup: an OOM kills only the worker, not the
@@ -1177,7 +1168,9 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
                 return [sys.executable, kanban_guard.__file__, str(_checkpoint_path()), session.id, action, *command]
             return command
 
-        if (in_supervised_gateway or session.guard_owner) and _systemd_run_user_scope_available():
+        scope_env = systemd_user_bus_env(spawn_env) if in_supervised_gateway or session.guard_owner else None
+        if scope_env is not None and _systemd_run_user_scope_available(scope_env):
+            spawn_env.update(scope_env)
             session.systemd_unit = session.scope_unit = f"hermes-worker-{unit_suffix}.scope"
             inner = guard_argv("confirm", job_argv(argv, session.scope_unit))
             return guard_argv("identify", _build_systemd_scope_argv(inner, unit_suffix=unit_suffix))
@@ -1220,10 +1213,8 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
             from winpty import PtyProcess as _PtyProcessCls
         else:
             from ptyprocess import PtyProcess as _PtyProcessCls
-        pty_argv = self._scope_argv(session, safe_command, session.id, "PTY")
         pty_env = self._spawn_env(env_vars)
-        if session.systemd_unit:
-            pty_env = systemd_user_bus_env(pty_env)
+        pty_argv = self._scope_argv(session, safe_command, session.id, "PTY", pty_env)
         # A PTY is a real TTY, so pager-happy tools (git log/diff, man) WILL page and
         # hang waiting for `q` — default them to cat, honoring any pager the user set.
         pty_env.setdefault("GIT_PAGER", "cat")
@@ -1278,11 +1269,9 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
         if session.guard_owner:
             # Keep the exit-file writer alive when a guard uses exec or installs its own EXIT trap.
             safe_command = f"(\n{safe_command}\n)"
-        spawn_argv = self._scope_argv(session, record_exit_command(log, safe_command) if log else safe_command,
-                                      unit_suffix, "Local")
         spawn_env = self._spawn_env(env_vars)
-        if session.systemd_unit:
-            spawn_env = systemd_user_bus_env(spawn_env)
+        spawn_argv = self._scope_argv(session, record_exit_command(log, safe_command) if log else safe_command,
+                                      unit_suffix, "Local", spawn_env)
         # start_new_session is REQUIRED with systemd-run --scope too: the scope does not
         # give the worker a new session, so from an interactive TUI the worker would
         # share the foreground process group and background spawns would stop the whole

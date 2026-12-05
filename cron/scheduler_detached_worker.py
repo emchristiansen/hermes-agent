@@ -12,7 +12,7 @@ import concurrent.futures
 import contextlib
 import subprocess
 import threading
-from typing import Optional
+from typing import Callable, Optional
 
 
 def _close_late_session_db_result(future: concurrent.futures.Future) -> None:
@@ -52,7 +52,9 @@ def defer_teardown_to_running_worker(
     return True
 
 
-def reap_terminal_worker_in_background(process: subprocess.Popen) -> None:
+def reap_terminal_worker_in_background(
+    process: subprocess.Popen, *, on_exit: Optional[Callable[[int], None]] = None,
+) -> None:
     """Keep the reap contract when the waiter returns before the worker exits.
 
     The ledger turning terminal lets ``_wait_for_external_cron_worker_body``
@@ -62,8 +64,13 @@ def reap_terminal_worker_in_background(process: subprocess.Popen) -> None:
     short-lived daemon thread holds that single responsibility and ends with
     the process exit it waits for.
     """
+    def reap() -> None:
+        code = process.wait()
+        if on_exit is not None:
+            on_exit(code)
+
     threading.Thread(
-        target=process.wait,
+        target=reap,
         name=f"cron-worker-reap-{getattr(process, 'pid', '?')}",
         daemon=True,
     ).start()

@@ -29,7 +29,7 @@ def registry(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
-def _reset_systemd_scope_cache():
+def _reset_systemd_scope_cache(monkeypatch):
     """Reset the cached ``systemd-run --user --scope`` availability flag
     before each test so a probe run on a real systemd host (where
     ``INVOCATION_ID`` is set) doesn't leak into tests that mock
@@ -37,10 +37,8 @@ def _reset_systemd_scope_cache():
     cache themselves."""
     import tools.process_registry as _pr
 
-    original = _pr._SYSTEMD_SCOPE_AVAILABLE
-    _pr._SYSTEMD_SCOPE_AVAILABLE = False
-    yield
-    _pr._SYSTEMD_SCOPE_AVAILABLE = original
+    bus = _pr._user_bus_address(_pr.systemd_user_bus_env())
+    monkeypatch.setattr(_pr, "_SYSTEMD_SCOPE_VERDICTS", {bus: (False, _pr.time.monotonic())})
 
 
 def _make_session(
@@ -2020,7 +2018,7 @@ class TestSystemdCgroupIsolation:
         monkeypatch.setattr("tools.process_registry._find_shell", lambda: "/bin/bash")
         monkeypatch.setattr(
             "tools.process_registry._systemd_run_user_scope_available",
-            lambda: True,
+            lambda env=None: True,
         )
         monkeypatch.setattr(
             "gateway.restart.is_gateway_supervisor_process",
@@ -2084,7 +2082,7 @@ class TestSystemdCgroupIsolation:
         monkeypatch.setattr("tools.process_registry._find_shell", lambda: "/bin/bash")
         monkeypatch.setattr(
             "tools.process_registry._systemd_run_user_scope_available",
-            lambda: False,
+            lambda env=None: False,
         )
         monkeypatch.setattr(
             "gateway.restart.is_gateway_supervisor_process",
@@ -2111,7 +2109,7 @@ class TestSystemdCgroupIsolation:
         monkeypatch.setattr("tools.process_registry._find_shell", lambda: "/bin/bash")
         monkeypatch.setattr(
             "tools.process_registry._systemd_run_user_scope_available",
-            lambda: True,
+            lambda env=None: True,
         )
         monkeypatch.setattr(
             "gateway.restart.is_gateway_supervisor_process",
@@ -2143,7 +2141,7 @@ class TestSystemdCgroupIsolation:
         monkeypatch.setattr("tools.process_registry._find_shell", lambda: "/bin/bash")
         monkeypatch.setattr(
             "tools.process_registry._systemd_run_user_scope_available",
-            lambda: True,
+            lambda env=None: True,
         )
         monkeypatch.setattr("shutil.which", lambda name: "/usr/bin/systemd-run")
 
@@ -2194,7 +2192,7 @@ class TestSystemdCgroupIsolation:
         monkeypatch.setattr("tools.process_registry._find_shell", lambda: "/bin/bash")
         monkeypatch.setattr(
             "tools.process_registry._systemd_run_user_scope_available",
-            lambda: True,
+            lambda env=None: True,
         )
         monkeypatch.setattr("shutil.which", lambda name: "/usr/bin/systemd-run")
 
@@ -2237,7 +2235,7 @@ class TestSystemdCgroupIsolation:
         monkeypatch.setattr("tools.process_registry._find_shell", lambda: "/bin/bash")
         monkeypatch.setattr(
             "tools.process_registry._systemd_run_user_scope_available",
-            lambda: True,
+            lambda env=None: True,
         )
         monkeypatch.setattr(
             "gateway.restart.is_gateway_supervisor_process",
@@ -2272,7 +2270,7 @@ class TestSystemdCgroupIsolation:
         monkeypatch.setattr("tools.process_registry._find_shell", lambda: "/bin/bash")
         monkeypatch.setattr(
             "tools.process_registry._systemd_run_user_scope_available",
-            lambda: True,
+            lambda env=None: True,
         )
         monkeypatch.setattr(
             "gateway.restart.is_gateway_supervisor_process",
@@ -2322,7 +2320,7 @@ class TestSystemdCgroupIsolation:
         monkeypatch.setattr("tools.process_registry._find_shell", lambda: "/bin/bash")
         monkeypatch.setattr(
             "tools.process_registry._systemd_run_user_scope_available",
-            lambda: True,
+            lambda env=None: True,
         )
         monkeypatch.setattr(
             "gateway.restart.is_gateway_supervisor_process",
@@ -2359,7 +2357,7 @@ class TestSystemdCgroupIsolation:
         monkeypatch.setattr("tools.process_registry._find_shell", lambda: "/bin/bash")
         monkeypatch.setattr(
             "tools.process_registry._systemd_run_user_scope_available",
-            lambda: True,
+            lambda env=None: True,
         )
         monkeypatch.setattr(
             "gateway.restart.is_gateway_supervisor_process",
@@ -2451,7 +2449,7 @@ class TestSystemdCgroupIsolation:
         import tools.process_registry as pr
 
         # Reset the cache.
-        monkeypatch.setattr(pr, "_SYSTEMD_SCOPE_AVAILABLE", None)
+        monkeypatch.setattr(pr, "_SYSTEMD_SCOPE_VERDICTS", {})
         probe_calls = []
 
         def fake_run(*args, **kwargs):
@@ -2481,7 +2479,7 @@ class TestSystemdCgroupIsolation:
         it there must not cost the scope (#132385)."""
         import tools.process_registry as pr
 
-        monkeypatch.setattr(pr, "_SYSTEMD_SCOPE_AVAILABLE", None)
+        monkeypatch.setattr(pr, "_SYSTEMD_SCOPE_VERDICTS", {})
         monkeypatch.setattr(pr, "_SYSTEMD_RUN_NO_EXPAND", True)
         probes = []
 
@@ -2506,8 +2504,7 @@ class TestSystemdCgroupIsolation:
         """A vanished user bus invalidates a formerly successful scope verdict."""
         import tools.process_registry as pr
 
-        monkeypatch.setattr(pr, "_SYSTEMD_SCOPE_AVAILABLE", None)
-        monkeypatch.setattr(pr, "_SYSTEMD_SCOPE_PROBED_AT", 0.0)
+        monkeypatch.setattr(pr, "_SYSTEMD_SCOPE_VERDICTS", {})
         clock = [100.0]
         probe_results = [0, 1]
         probe_calls = []
@@ -2554,7 +2551,7 @@ class TestSystemdCgroupIsolation:
 
         monkeypatch.delenv("XDG_RUNTIME_DIR", raising=False)
         monkeypatch.delenv("DBUS_SESSION_BUS_ADDRESS", raising=False)
-        monkeypatch.setattr(pr, "_SYSTEMD_SCOPE_AVAILABLE", None)
+        monkeypatch.setattr(pr, "_SYSTEMD_SCOPE_VERDICTS", {})
         monkeypatch.setattr(pr, "_default_user_runtime_dir", lambda: runtime_dir)
         monkeypatch.setattr("shutil.which", lambda name: "/usr/bin/systemd-run")
         derived = pr.systemd_user_bus_env(
@@ -2582,8 +2579,7 @@ class TestSystemdCgroupIsolation:
 
         spawn_env = {"DBUS_SESSION_BUS_ADDRESS": "unix:abstract=hermes-test"}
         monkeypatch.setattr(pr, "_default_user_runtime_dir", lambda: pr.Path("/nonexistent/run/user/0"))
-        monkeypatch.setattr(pr, "_SYSTEMD_SCOPE_AVAILABLE", True)
-        monkeypatch.setattr(pr, "_SYSTEMD_SCOPE_PROBED_AT", pr.time.monotonic())
+        monkeypatch.setattr(pr, "_SYSTEMD_SCOPE_VERDICTS", {pr._user_bus_address(spawn_env): (True, pr.time.monotonic())})
         monkeypatch.setattr(pr, "_is_supervised_gateway_process", lambda: True)
         monkeypatch.setenv("INVOCATION_ID", "test")
         monkeypatch.setenv("DBUS_SESSION_BUS_ADDRESS", spawn_env["DBUS_SESSION_BUS_ADDRESS"])
@@ -2597,7 +2593,7 @@ class TestSystemdCgroupIsolation:
 
         monkeypatch.setattr(subprocess, "run", probe)
         assert not pr.scoped_spawn_unavailable(spawn_env, 127, b"Failed to execute cron worker")
-        assert pr._systemd_scope_cached() is None
+        assert pr._systemd_scope_cached(pr._user_bus_address(pr.systemd_user_bus_env())) is None
         dispatch = pr.restart_safe_gateway_child_argv(
             ["worker"], unit_suffix="test", require_restart_safe_scope=True,
         )
@@ -2609,8 +2605,7 @@ class TestSystemdCgroupIsolation:
         """An absent ``/bin/true`` must not make a usable scope fail its probe."""
         import tools.process_registry as pr
 
-        monkeypatch.setattr(pr, "_SYSTEMD_SCOPE_AVAILABLE", None)
-        monkeypatch.setattr(pr, "_SYSTEMD_SCOPE_PROBED_AT", 0.0)
+        monkeypatch.setattr(pr, "_SYSTEMD_SCOPE_VERDICTS", {})
         real_run = subprocess.run
         executed = []
 
@@ -2642,7 +2637,7 @@ class TestSystemdCgroupIsolation:
 
         monkeypatch.setenv("INVOCATION_ID", "test")
         monkeypatch.setattr(pr, "_is_supervised_gateway_process", lambda: True)
-        monkeypatch.setattr(pr, "_SYSTEMD_SCOPE_AVAILABLE", None)
+        monkeypatch.setattr(pr, "_SYSTEMD_SCOPE_VERDICTS", {})
         monkeypatch.setattr("shutil.which", lambda name: "/usr/bin/systemd-run")
         probes = iter(["interrupted", "payload-failure", "slow", "scope-failure"])
         clock = [0.0]
@@ -2671,15 +2666,15 @@ class TestSystemdCgroupIsolation:
             )
 
         assert "--scope" in dispatch().argv
-        assert pr._systemd_scope_cached() is None
+        assert pr._systemd_scope_cached(pr._user_bus_address(pr.systemd_user_bus_env())) is None
         assert "--scope" in dispatch().argv
-        assert pr._systemd_scope_cached() is None
+        assert pr._systemd_scope_cached(pr._user_bus_address(pr.systemd_user_bus_env())) is None
         assert "--scope" in dispatch().argv
-        assert pr._systemd_scope_cached() is True
+        assert pr._systemd_scope_cached(pr._user_bus_address(pr.systemd_user_bus_env())) is True
         clock[0] += pr._SYSTEMD_SCOPE_PROBE_TTL_SECONDS
         with pytest.raises(pr.RestartSafeScopeUnavailable):
             dispatch()
-        assert pr._systemd_scope_cached() is False
+        assert pr._systemd_scope_cached(pr._user_bus_address(pr.systemd_user_bus_env())) is False
 
     @pytest.mark.platforms("linux")
     @pytest.mark.parametrize("diagnostic", [
@@ -2690,7 +2685,7 @@ class TestSystemdCgroupIsolation:
     def test_systemd_probe_without_a_definite_reply_keeps_dispatch_scoped(self, monkeypatch, diagnostic):
         import tools.process_registry as pr
 
-        monkeypatch.setattr(pr, "_SYSTEMD_SCOPE_AVAILABLE", None)
+        monkeypatch.setattr(pr, "_SYSTEMD_SCOPE_VERDICTS", {})
         monkeypatch.setattr(pr, "_is_supervised_gateway_process", lambda: True)
         monkeypatch.setenv("INVOCATION_ID", "test")
         monkeypatch.setattr("shutil.which", lambda name: "/usr/bin/systemd-run")
@@ -2701,7 +2696,7 @@ class TestSystemdCgroupIsolation:
             ["worker"], unit_suffix="test", require_restart_safe_scope=True,
         )
         assert "--scope" in launch.argv
-        assert pr._SYSTEMD_SCOPE_AVAILABLE is None
+        assert not pr._SYSTEMD_SCOPE_VERDICTS
 
     @pytest.mark.platforms("linux")
     def test_systemd_scope_first_probe_is_serialized(self, monkeypatch):
@@ -2712,7 +2707,7 @@ class TestSystemdCgroupIsolation:
         """
         import tools.process_registry as pr
 
-        monkeypatch.setattr(pr, "_SYSTEMD_SCOPE_AVAILABLE", None)
+        monkeypatch.setattr(pr, "_SYSTEMD_SCOPE_VERDICTS", {})
         probe_started = threading.Event()
         release_probe = threading.Event()
         probe_calls = []
@@ -2755,8 +2750,7 @@ class TestSystemdCgroupIsolation:
     def test_failed_systemd_probe_retries_after_cache_ttl(self, monkeypatch):
         import tools.process_registry as pr
 
-        monkeypatch.setattr(pr, "_SYSTEMD_SCOPE_AVAILABLE", None)
-        monkeypatch.setattr(pr, "_SYSTEMD_SCOPE_PROBED_AT", 0.0, raising=False)
+        monkeypatch.setattr(pr, "_SYSTEMD_SCOPE_VERDICTS", {})
         clock = [100.0]
         probe_results = [1, 0]
         probe_calls = []
