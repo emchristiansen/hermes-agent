@@ -252,14 +252,26 @@ class _ScopeProbeOutcome(Enum):
     UNDECIDED = auto()
 
 
-# systemd-run diagnoses manager connection and StartTransientUnit failures on stderr.
-# A failure to execute the payload inside a scope is a separate diagnostic.
-_SYSTEMD_SCOPE_FAILURES = (
+# systemd-run reports the failed bus operation followed by the error from sd-bus.
+_SYSTEMD_BUS_OPERATIONS = (
     b"Failed to connect to user bus",
     b"Failed to connect to user scope bus",
     b"Failed to connect to bus",
-    b"Failed to start transient scope unit",
 )
+_SYSTEMD_SCOPE_OPERATION = b"Failed to start transient scope unit"
+# ENOENT and ECONNREFUSED from connect(2) identify an absent or refusing bus endpoint.
+_SYSTEMD_BUS_ENDPOINT_ERRORS = (b"No such file or directory", b"Connection refused")
+# D-Bus AccessDenied and EACCES explicitly refuse the attempted operation.
+_SYSTEMD_PERMISSION_ERRORS = (b"Access denied", b"Permission denied")
+
+
+def _scope_probe_refused(detail: bytes) -> bool:
+    operation, _, cause = detail.partition(b": ")
+    if operation == _SYSTEMD_SCOPE_OPERATION:
+        return cause in _SYSTEMD_PERMISSION_ERRORS
+    # systemd may qualify the bus operation with its transport.
+    return (operation.removesuffix(b" via local transport") in _SYSTEMD_BUS_OPERATIONS
+            and cause in _SYSTEMD_BUS_ENDPOINT_ERRORS + _SYSTEMD_PERMISSION_ERRORS)
 
 
 def _probe_systemd_user_scope() -> _ScopeProbeOutcome:
@@ -289,13 +301,15 @@ def _probe_systemd_user_scope() -> _ScopeProbeOutcome:
         detail = (result.stderr or b"").strip()
         if result.returncode < 0 or not detail:
             return _ScopeProbeOutcome.UNDECIDED
-        if _SYSTEMD_RUN_NO_EXPAND and b"expand-environment" in detail:
+        if _SYSTEMD_RUN_NO_EXPAND and detail in (
+            b"systemd-run: unrecognized option '--expand-environment=no'",
+            os.fsencode(binary) + b": unrecognized option '--expand-environment=no'",
+        ):
             # Older systemd rejects the option and does not expand scope commands.
             _SYSTEMD_RUN_NO_EXPAND = False
             continue
         logger.debug("systemd scope probe failed (rc=%s): %s", result.returncode, detail)
-        if any(line.partition(b":")[0].partition(b" via ")[0] in _SYSTEMD_SCOPE_FAILURES
-               for line in detail.splitlines()):
+        if _scope_probe_refused(detail):
             return _ScopeProbeOutcome.UNAVAILABLE
         return _ScopeProbeOutcome.UNDECIDED
 

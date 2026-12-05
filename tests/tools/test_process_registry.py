@@ -2515,7 +2515,7 @@ class TestSystemdCgroupIsolation:
         def fake_run(*args, **kwargs):
             probe_calls.append(args)
             return subprocess.CompletedProcess(
-                args=args[0], returncode=probe_results.pop(0), stderr=b"Failed to connect to user bus"
+                args=args[0], returncode=probe_results.pop(0), stderr=b"Failed to connect to user bus: Connection refused"
             )
 
         monkeypatch.setattr("shutil.which", lambda name: "/usr/bin/systemd-run")
@@ -2640,7 +2640,8 @@ class TestSystemdCgroupIsolation:
 
     @pytest.mark.platforms("linux")
     @pytest.mark.parametrize("scope_failure", [
-        b"Failed to connect to user bus",
+        b"Failed to connect to user bus: Connection refused",
+        b"Failed to connect to user scope bus via local transport: No such file or directory",
         b"Failed to start transient scope unit: Access denied",
     ])
     def test_slow_or_inconclusive_probe_keeps_dispatch_scoped(self, monkeypatch, scope_failure):
@@ -2686,6 +2687,28 @@ class TestSystemdCgroupIsolation:
         with pytest.raises(pr.RestartSafeScopeUnavailable):
             dispatch()
         assert pr._systemd_scope_cached() is False
+
+    @pytest.mark.platforms("linux")
+    @pytest.mark.parametrize("diagnostic", [
+        b"Failed to start transient scope unit: Connection timed out",
+        b"Failed to connect to user scope bus via local transport: Did not receive a reply",
+        b"Failed to connect to user bus",
+    ])
+    def test_systemd_probe_without_a_definite_reply_keeps_dispatch_scoped(self, monkeypatch, diagnostic):
+        import tools.process_registry as pr
+
+        monkeypatch.setattr(pr, "_SYSTEMD_SCOPE_AVAILABLE", None)
+        monkeypatch.setattr(pr, "_is_supervised_gateway_process", lambda: True)
+        monkeypatch.setenv("INVOCATION_ID", "test")
+        monkeypatch.setattr("shutil.which", lambda name: "/usr/bin/systemd-run")
+        monkeypatch.setattr(subprocess, "run", lambda argv, **kwargs:
+                            subprocess.CompletedProcess(argv, 1, stderr=diagnostic))
+
+        launch = pr.restart_safe_gateway_child_argv(
+            ["worker"], unit_suffix="test", require_restart_safe_scope=True,
+        )
+        assert "--scope" in launch.argv
+        assert pr._SYSTEMD_SCOPE_AVAILABLE is None
 
     @pytest.mark.platforms("linux")
     def test_systemd_scope_first_probe_is_serialized(self, monkeypatch):
@@ -2748,7 +2771,7 @@ class TestSystemdCgroupIsolation:
         def fake_run(*args, **kwargs):
             probe_calls.append(args)
             return subprocess.CompletedProcess(
-                args=args[0], returncode=probe_results.pop(0), stderr=b"Failed to connect to user bus"
+                args=args[0], returncode=probe_results.pop(0), stderr=b"Failed to connect to user bus: Connection refused"
             )
 
         monkeypatch.setattr("shutil.which", lambda name: "/usr/bin/systemd-run")
