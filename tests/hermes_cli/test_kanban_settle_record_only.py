@@ -165,6 +165,66 @@ def test_settlement_records_done_retains_workspace_and_attributes_nothing_to_the
     assert f"retained:  {ws}" in out and "no expiry" in out
 
 
+def test_lost_settlement_reply_recovers_the_committed_outcome(env, capsys):
+    conn, _, _ = env
+    tid, ws = scratch(conn)
+    original = crashed_and_blocked(conn, tid)
+    other = kb.create_task(conn, title="eligible for promotion", assignee="implementer")
+    with kb.write_txn(conn):
+        conn.execute("UPDATE tasks SET status='todo' WHERE id=?", (other,))
+    assert kb.get_task(conn, tid).consecutive_failures > 0
+
+    # Terminate immediately after the settlement transaction has committed, before the CLI replies.
+    crash_after_commit = """
+import os, runpy
+from hermes_cli import kanban_db_retention as retention
+settle = retention._settle_fenced
+def lose_reply(*args, **kwargs):
+    result = settle(*args, **kwargs)
+    if result[0]:
+        os._exit(73)
+    return result
+retention._settle_fenced = lose_reply
+runpy.run_module("hermes_cli.main", run_name="__main__")
+"""
+    args = settle_args(tid, original)
+    lost = subprocess.run([sys.executable, "-c", crash_after_commit, "kanban", *args],
+                          cwd=Path(__file__).resolve().parents[2], capture_output=True,
+                          text=True, timeout=180)
+    assert lost.returncode == 73, lost.stderr
+    with kbc.connect_closing() as reopened:
+        task = kb.get_task(reopened, tid)
+        assert (task.status, task.result, task.consecutive_failures) == ("done", RESULT, 0)
+        assert task.completed_at is not None and task.block_kind is None
+        assert kb.get_task(reopened, other).status == "ready"
+        committed = image(reopened, tid)
+        _, runs, events, retentions = committed
+        book, = [r for r in runs if r["id"] != original]
+        event, = [e for e in events if e["kind"] == "completed"]
+        retention, = retentions
+        assert event["run_id"] == book["id"]
+        assert json.loads(retention["settlement"])["expected_terminal_run"] == original
+
+    rc, out = outcome(capsys, *args)
+    assert rc == 0, out
+    assert f"bookkeeping run {book['id']}; workspace retained at {ws}" in out
+    assert image(conn, tid) == committed
+
+
+def test_retry_without_workspace_returns_the_recorded_receipt_after_event_gc(env, capsys):
+    conn, _, _ = env
+    tid = kb.create_task(conn, title="accepted without a workspace", assignee="implementer")
+    original = crashed_and_blocked(conn, tid)
+    args = settle_args(tid, original)
+    first = outcome(capsys, *args)
+    assert first[0] == 0 and "no workspace to retain" in first[1]
+    with kb.write_txn(conn):
+        conn.execute("DELETE FROM task_events WHERE task_id=? AND kind='completed'", (tid,))
+    committed = image(conn, tid)
+    assert outcome(capsys, *args) == first
+    assert image(conn, tid) == committed
+
+
 def test_ordinary_completion_still_cleans_an_unretained_workspace(env, capsys):
     conn, calls, _ = env
     tid, ws = scratch(conn)

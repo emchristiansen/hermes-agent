@@ -322,12 +322,25 @@ def settle_record_only(conn: sqlite3.Connection, task_id: str, *, expected_termi
             no_change_reason=no_change_reason)
     if not ok:
         return False, reason
-    # Bookkeeping only: dependents may now be ready and the failure counter is spent. No
-    # _cleanup_workspace, parent sweep or lifecycle hook.
-    _kb._clear_failure_counter(conn, task_id)
-    _kb.recompute_ready(conn)
     retained = f"; workspace retained at {path}" if path else "; no workspace to retain"
     return True, f"recorded done from run {expected_terminal_run} with bookkeeping run {run_id}{retained}"
+
+
+def _committed_settlement(conn, task_id, expected_terminal_run):
+    """Recover the receipt from the bookkeeping run, even after event GC."""
+    rows = conn.execute(
+        "SELECT book.id, book.metadata FROM task_runs original JOIN task_runs book "
+        "ON book.task_id=original.task_id AND book.id>original.id "
+        "WHERE original.id=? AND original.task_id=? AND original.ended_at IS NOT NULL "
+        "AND book.profile IS NULL AND book.ended_at IS NOT NULL AND book.outcome='completed' "
+        "ORDER BY book.id DESC", (expected_terminal_run, task_id))
+    for book in rows:
+        record = _kb._json_dict(book["metadata"]).get(SETTLEMENT_KEY)
+        if (isinstance(record, dict) and record.get("kind") == "record_only"
+                and record.get("expected_terminal_run") == expected_terminal_run):
+            retained = record["workspace_retained"]
+            return book["id"], retained["path"] if retained else None
+    return None
 
 
 def _settle_fenced(conn, task_id, expected_terminal_run, result, accepted_by, custody, author, metadata, *,
@@ -336,6 +349,13 @@ def _settle_fenced(conn, task_id, expected_terminal_run, result, accepted_by, cu
     Returns ``(ok, reason, run_id, workspace_path)``."""
     now = int(time.time())
     with _kb.write_txn(conn):
+        previous = _committed_settlement(conn, task_id, expected_terminal_run)
+        if previous is not None:
+            refusal = _settlement_db_refusal(conn)
+            if refusal is not None:
+                return False, refusal, None, None
+            run_id, path = previous
+            return True, "", run_id, path
         refusal = record_only_refusal(conn, task_id, expected_terminal_run, no_change_reason=no_change_reason)
         if refusal is not None:
             return False, refusal, None, None
@@ -357,7 +377,8 @@ def _settle_fenced(conn, task_id, expected_terminal_run, result, accepted_by, cu
         if no_change_reason and no_change_reason.strip():
             settlement["no_change_reason"] = no_change_reason
         cur = conn.execute(
-            "UPDATE tasks SET status='done', result=?, completed_at=?, block_kind=NULL, block_recurrences=0 "
+            "UPDATE tasks SET status='done', result=?, completed_at=?, block_kind=NULL, block_recurrences=0, "
+            "consecutive_failures=0, last_failure_error=NULL "
             "WHERE id=? AND status=? AND current_run_id IS NULL AND claim_lock IS NULL "
             "AND claim_expires IS NULL AND worker_pid IS NULL", (result, now, task_id, row["status"]),
         )
@@ -378,6 +399,7 @@ def _settle_fenced(conn, task_id, expected_terminal_run, result, accepted_by, cu
             **_kb._completed_event_payload(result, result, [], metadata),
             "settlement": settlement,
         }, run_id=run_id)
+        _kb._recompute_ready_in_txn(conn, _kb.DEFAULT_FAILURE_LIMIT)
     return True, "", run_id, path
 
 
