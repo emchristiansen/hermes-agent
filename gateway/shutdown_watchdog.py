@@ -5,7 +5,7 @@ KeepAlive only restarts a *dead* process. Hence: (1) an OS-thread shutdown watch
 stacks and ``os._exit``s past ``restart_drain_timeout + grace``; (2) a heartbeat file at
 ``<HERMES_HOME>/state/gateway.heartbeat`` so supervisors can tell "process alive" from "loop
 frozen"; (3) a lifetime thread watchdog that hard-exits when the loop is too frozen to run its
-own callbacks; (4) a self-rescheduling floor timer that keeps the selector timeout finite."""
+own callbacks, counting only misses the host's stalls do not explain (``gateway.loop_stall``); (4) a self-rescheduling floor timer that keeps the selector timeout finite."""
 
 from __future__ import annotations
 
@@ -21,10 +21,11 @@ import threading
 import time
 from datetime import datetime, timezone, UTC
 from pathlib import Path
-from typing import Any, Awaitable, Callable, Dict, Iterator, Optional
+from typing import Any, Awaitable, Callable, Dict, Iterator, Optional, Sequence
 
 # Top-level, not lazy: at fire time the host may be thrashing, and a first import reads disk.
 from gateway.lifecycle_ledger import sample_memory, sample_oom_kills, sample_pressure_stall
+from gateway.loop_stall import MissAssessment, MissVerdict, StallMeter, assess_miss
 from gateway.memory_status import PRESSURE_CRITICAL, _mb, classify_pressure
 from gateway.restart import GATEWAY_SERVICE_RESTART_EXIT_CODE
 from hermes_constants import get_hermes_home, get_process_hermes_home
@@ -45,6 +46,17 @@ DEFAULT_LOOP_WATCHDOG_TIMEOUT_S = 10.0
 # the loop it monitors) is fixed at the root by the off-loop heartbeat write + two-witness probe (#90502),
 # so the default stays tight for genuine wedges.
 DEFAULT_LOOP_WATCHDOG_MAX_STRIKES = 3
+# A missed probe is a strike only when the gateway had at least this share of the probe timeout
+# free of host stalls, or its loop thread ran that long on a CPU (``gateway.loop_stall``). A healthy
+# loop answers a probe in milliseconds of unstalled time, so half the timeout (5 s at the defaults)
+# is ample opportunity, and only a window mostly lost to CPU, memory or I/O stall excuses a miss.
+# The gateway's own cgroup measured io ``some`` avg10 near 6% and avg60 near 3% in ordinary running
+# (inference engineer, 2026-12-05, under a load average near 1000), far below half: a deadlocked
+# loop still strikes on a busy host. Chosen 2026-12-05 after the 11:02:54 PST kill, where a gateway
+# whose loop was blocked behind a state.db commit under host I/O pressure was restarted and five
+# Kanban runs lost their settlement. Re-measure the gateway cgroup's pressure under load before
+# lowering it; raising it toward 1.0 makes any background stall excuse a real wedge.
+LOOP_WATCHDOG_REQUIRED_OPPORTUNITY_SHARE = 0.5
 # What ``asyncio.run`` still does once the gateway coroutine returned (cancel leftover tasks, close async
 # generators, join the default executor) is not gateway work: it gets this long before a hard exit.
 EXIT_TEARDOWN_LEASH_S = 5.0
@@ -167,12 +179,16 @@ def start_loop_liveness_watchdog(
     if not isinstance(loop_thread_id, int):
         loop_thread_id = threading.get_ident()
 
+    required_opportunity_s = probe_timeout * LOOP_WATCHDOG_REQUIRED_OPPORTUNITY_SHARE
+
     def _watchdog() -> None:
         answers = _ProbeAnswers()  # this watchdog generation's own probes only
-        strikes = 0
+        meter = StallMeter(loop_thread_id)
+        strikes: list[MissAssessment] = []  # the misses since the last answer that count
         while not stop_event.wait(timeout=probe_interval):
             if answers.observe_new():  # answered between probes: the next miss starts a fresh sequence
-                strikes = 0
+                strikes = []
+            counters_before = meter.sample()
             probe_event = answers.issue()
             try:
                 loop.call_soon_threadsafe(probe_event.set)
@@ -181,7 +197,8 @@ def start_loop_liveness_watchdog(
             except Exception:
                 logger.debug("Failed to schedule gateway loop liveness probe", exc_info=True)
                 return
-            deadline = time.monotonic() + probe_timeout
+            window_start = time.monotonic()
+            deadline = window_start + probe_timeout
             while not stop_event.is_set():  # poll so a stop() mid-wait is honoured within ~50ms
                 remaining = deadline - time.monotonic()
                 if remaining <= 0 or probe_event.wait(timeout=min(remaining, 0.05)):
@@ -189,22 +206,30 @@ def start_loop_liveness_watchdog(
             else:
                 return
             if answers.observe_new():  # this probe, or an earlier one answering late, during this wait
-                strikes = 0
+                strikes = []
                 continue
             if stop_event.is_set():  # re-checked before each irreversible step: a late stop() wins
                 return
-            strikes += 1
-            if strikes < max_strikes:
+            miss = assess_miss(counters_before, meter.sample(),
+                               window_s=deadline - remaining - window_start,
+                               required_s=required_opportunity_s)
+            if miss.verdict is MissVerdict.HOST_STALL:
+                # Not a strike, and no answer either: the strikes so far stand.
+                _log_host_stall_miss(miss, strikes=len(strikes), max_strikes=max_strikes)
+                continue
+            strikes.append(miss)
+            if len(strikes) < max_strikes:
                 continue
             if stop_event.is_set():
                 return
-            if _run_liveness_forensics(stop_event, strikes=strikes, exit_code=exit_code,
+            if _run_liveness_forensics(stop_event, strikes=len(strikes), exit_code=exit_code,
                                        probe_interval=probe_interval, probe_timeout=probe_timeout,
-                                       loop_thread_id=loop_thread_id, answers=answers):
+                                       loop_thread_id=loop_thread_id, answers=answers,
+                                       strike_assessments=strikes):
                 _hard_exit(exit_code)
             # Stood down: a stop() won (the wait above then ends the loop), or the loop answered a probe while
             # the forensics ran, which withdraws the restart; the next miss starts a fresh strike sequence.
-            strikes = 0
+            strikes = []
             if not stop_event.is_set():
                 with contextlib.suppress(Exception):
                     logger.warning("Gateway event loop answered a liveness probe while its stacks were "
@@ -221,7 +246,8 @@ def start_loop_liveness_watchdog(
 def _run_liveness_forensics(stop_event: threading.Event, *, strikes: int, exit_code: int,
                             probe_interval: float, probe_timeout: float,
                             loop_thread_id: Optional[int] = None,
-                            answers: Optional[_ProbeAnswers] = None) -> bool:
+                            answers: Optional[_ProbeAnswers] = None,
+                            strike_assessments: Sequence[MissAssessment] = ()) -> bool:
     """Log, sample, dump, stamp and drain in one daemon worker the kill waits on for at most
     ``_FIRE_FORENSICS_BUDGET_S``, so a Python-level stall (wedged log handler, stalled disk) costs
     the forensics, not the exit (#148527).  Returns False when a ``stop()`` won the race against
@@ -243,7 +269,8 @@ def _run_liveness_forensics(stop_event: threading.Event, *, strikes: int, exit_c
         nonlocal committed
         with contextlib.suppress(Exception):
             logger.critical(
-                "Gateway event loop missed %d consecutive liveness probes; dumping all thread "
+                "Gateway event loop missed %d liveness probes it had the opportunity to answer "
+                "(misses while the host stalled the gateway are not counted); dumping all thread "
                 "stacks and exiting with code %d so the service supervisor can restart it.",
                 strikes, exit_code)
         memory = _sample_fire_memory()  # bounded, never raises; {} when sampling failed or stalled
@@ -251,7 +278,9 @@ def _run_liveness_forensics(stop_event: threading.Event, *, strikes: int, exit_c
         # liveness death used to leave no stack anywhere (#120356, #91097).
         _write_watchdog_dump(
             get_shutdown_watchdog_dump_path(), delay_s=probe_timeout * strikes,
-            snapshot={"strikes": strikes, "probe_interval_s": probe_interval, **memory},
+            snapshot={"strikes": strikes, "probe_interval_s": probe_interval,
+                      "strike_assessments": [miss.as_record() for miss in strike_assessments],
+                      **memory},
             event="loop_liveness_watchdog_fired", loop_thread_id=loop_thread_id)
         with decided:
             if stand_down_locked():  # the last stand-down point
@@ -273,6 +302,19 @@ def _run_liveness_forensics(stop_event: threading.Event, *, strikes: int, exit_c
         return committed or not stand_down_locked()
     finally:
         decided.release()
+
+
+def _log_host_stall_miss(miss: MissAssessment, *, strikes: int, max_strikes: int) -> None:
+    """One WARNING line for a missed probe the host's stall explains.  Never raises."""
+    with contextlib.suppress(Exception):
+        logger.warning(
+            "Gateway event loop did not answer a liveness probe, but the host stalled the gateway "
+            "for most of the %.1fs window (opportunity %.1fs of the %.1fs required; stall %s; loop "
+            "CPU %s); not a strike (%d of %d strikes stand).",
+            miss.window_s, miss.opportunity_s, miss.required_s,
+            {resource.value: round(s, 1) for resource, s in miss.stall_s.items()},
+            "unmeasured" if miss.loop_cpu_s is None else f"{miss.loop_cpu_s:.1f}s",
+            strikes, max_strikes)
 
 
 def _sample_fire_memory() -> dict[str, Any]:

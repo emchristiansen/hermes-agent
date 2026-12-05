@@ -56,6 +56,28 @@ def _join_api_turn_workers():
         thread.join(30)
 
 
+class _NoStallEvidence:
+    """A loop-stall meter that reads nothing, so every missed probe is a strike."""
+
+    def __init__(self, _loop_thread_ident):
+        pass
+
+    def sample(self):
+        from gateway.loop_stall import StallCounters
+
+        return StallCounters(stall_us={}, loop_cpu_ns=None)
+
+
+@pytest.fixture(autouse=True)
+def _loop_watchdog_sees_no_host_stall(monkeypatch):
+    """The liveness watchdog excuses misses the test runner's own cgroup stalls would explain; on a
+    loaded host that made its kill-path tests depend on the load. Tests that judge stalls install
+    their own meter."""
+    watchdog = sys.modules.get("gateway.shutdown_watchdog")
+    if watchdog is not None:
+        monkeypatch.setattr(watchdog, "StallMeter", _NoStallEvidence)
+
+
 @pytest.fixture
 def private_db_probe_cleanup(tmp_path):
     """Release only this test's probe fds after its explicit SQLite-handle finalizers.
