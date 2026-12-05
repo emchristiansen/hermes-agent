@@ -2639,14 +2639,18 @@ class TestSystemdCgroupIsolation:
         assert len(executed) == 1, "payload must really run (exit 0) on the host, not just be spelled right"
 
     @pytest.mark.platforms("linux")
-    def test_slow_or_inconclusive_probe_keeps_dispatch_scoped(self, monkeypatch):
+    @pytest.mark.parametrize("scope_failure", [
+        b"Failed to connect to user bus",
+        b"Failed to start transient scope unit: Access denied",
+    ])
+    def test_slow_or_inconclusive_probe_keeps_dispatch_scoped(self, monkeypatch, scope_failure):
         import tools.process_registry as pr
 
         monkeypatch.setenv("INVOCATION_ID", "test")
         monkeypatch.setattr(pr, "_is_supervised_gateway_process", lambda: True)
         monkeypatch.setattr(pr, "_SYSTEMD_SCOPE_AVAILABLE", None)
         monkeypatch.setattr("shutil.which", lambda name: "/usr/bin/systemd-run")
-        probes = iter(["interrupted", "slow", "bus-failure"])
+        probes = iter(["interrupted", "payload-failure", "slow", "scope-failure"])
         clock = [0.0]
         monkeypatch.setattr(pr.time, "monotonic", lambda: clock[0])
 
@@ -2654,12 +2658,16 @@ class TestSystemdCgroupIsolation:
             outcome = next(probes)
             if outcome == "interrupted":
                 raise subprocess.TimeoutExpired(argv, 3)
+            if outcome == "payload-failure":
+                return subprocess.CompletedProcess(
+                    argv, 127, stderr=b"Failed to execute /bin/sh: No such file or directory",
+                )
             if outcome == "slow":
                 clock[0] += 10
-                if kwargs.get("timeout") is not None and kwargs["timeout"] < 10:
+                if kwargs.get("timeout") is not None:
                     raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
                 return subprocess.CompletedProcess(argv, 0)
-            return subprocess.CompletedProcess(argv, 1, stderr=b"Failed to connect to user bus")
+            return subprocess.CompletedProcess(argv, 1, stderr=scope_failure)
 
         monkeypatch.setattr(subprocess, "run", probe)
 
@@ -2668,6 +2676,8 @@ class TestSystemdCgroupIsolation:
                 ["worker"], unit_suffix="test", require_restart_safe_scope=True,
             )
 
+        assert "--scope" in dispatch().argv
+        assert pr._systemd_scope_cached() is None
         assert "--scope" in dispatch().argv
         assert pr._systemd_scope_cached() is None
         assert "--scope" in dispatch().argv

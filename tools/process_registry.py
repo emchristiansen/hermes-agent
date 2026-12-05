@@ -252,6 +252,16 @@ class _ScopeProbeOutcome(Enum):
     UNDECIDED = auto()
 
 
+# systemd-run diagnoses manager connection and StartTransientUnit failures on stderr.
+# A failure to execute the payload inside a scope is a separate diagnostic.
+_SYSTEMD_SCOPE_FAILURES = (
+    b"Failed to connect to user bus",
+    b"Failed to connect to user scope bus",
+    b"Failed to connect to bus",
+    b"Failed to start transient scope unit",
+)
+
+
 def _probe_systemd_user_scope() -> _ScopeProbeOutcome:
     import shutil
 
@@ -284,7 +294,10 @@ def _probe_systemd_user_scope() -> _ScopeProbeOutcome:
             _SYSTEMD_RUN_NO_EXPAND = False
             continue
         logger.debug("systemd scope probe failed (rc=%s): %s", result.returncode, detail)
-        return _ScopeProbeOutcome.UNAVAILABLE
+        if any(line.partition(b":")[0].partition(b" via ")[0] in _SYSTEMD_SCOPE_FAILURES
+               for line in detail.splitlines()):
+            return _ScopeProbeOutcome.UNAVAILABLE
+        return _ScopeProbeOutcome.UNDECIDED
 
 
 def _systemd_run_user_scope_available() -> bool:
