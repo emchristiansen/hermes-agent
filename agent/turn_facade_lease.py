@@ -58,6 +58,15 @@ class DurableTurnLease:
         self.interrupt_message: Optional[str] = None
         self.watchdog = None  # TurnLivenessWatchdog when configured
         self.timer_handles: list = []  # periodic_scheduler handles, cancelled in join_threads
+        # A managed worker's client store resends a write the owner refused on writer contention for as
+        # long as this lease's authority lasts (a storage stall is not a loss; the lease bounds the wait).
+        if persistence is None and callable(getattr(type(db), "bind_authority_deadline", None)):
+            self.db.bind_authority_deadline(self.resend_deadline)
+
+    def resend_deadline(self) -> float:
+        """The last wall-clock instant a contended write may still be resent under this lease: its
+        authority less the margin a renewal keeps, so a resend never runs past what this turn holds."""
+        return self._authority_deadline - _REFRESH_EXPIRY_MARGIN_S
 
     def _current_session_id(self) -> str:
         return getattr(self.agent, "session_id", None) or self.session_id
@@ -125,6 +134,9 @@ class DurableTurnLease:
                 self.db.release_session_turn_lease(self.session_id, self.holder)
         except Exception:
             logger.error("Failed to release session turn lease: %s", self.session_id, exc_info=True)
+        # Unbound only now: the release itself is resent through a stall while the lease still holds.
+        if self.persistence is None and callable(getattr(type(self.db), "release_authority_deadline", None)):
+            self.db.release_authority_deadline(self.resend_deadline)
         if getattr(agent, "_active_session_turn_lease_holder", None) == self.holder:
             agent._active_session_turn_lease_holder = None
             agent._active_session_turn_lease_ttl_seconds = None

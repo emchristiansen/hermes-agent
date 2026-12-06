@@ -109,6 +109,17 @@ def _log_storage_failure(profile, method, session_id, exc: sqlite3.Error | Persi
                    method, _profile_label(profile), shown, exc, exc_info=first)
 
 
+def _storage_failure_data(exc: sqlite3.Error | PersistenceError) -> dict:
+    """The ``error.data`` for a storage failure. Writer contention (a write that waited out its patience
+    for the writer mutex or SQLite's write lock: nothing was written) adds ``cause: locked``, so a client
+    can wait and retry within the authority it holds; any other failure (unwritable disk, corruption, a
+    replaced store) carries the bare reason, as before."""
+    from storage_errors import is_lock_contention
+    if is_lock_contention(exc):
+        return {'reason': 'storage_unavailable', 'cause': 'locked'}
+    return {'reason': 'storage_unavailable'}
+
+
 # ``session.detach end_reason``: a short snake_case label, stored verbatim as ``sessions.end_reason``.
 _END_REASON = re.compile(r'[a-z][a-z_]{0,31}')
 # Verbs whose param sets are closed and never carried a ``profile`` key.
@@ -427,7 +438,7 @@ class AuthorityConnection:
             _log_storage_failure(getattr(self.actor, 'profile_id', None), method,
                                  params.get('session_id'), exc)
             return {'jsonrpc': '2.0', 'id': rid, 'error': {
-                'code': 5001, 'message': 'storage_unavailable', 'data': {'reason': 'storage_unavailable'}}}
+                'code': 5001, 'message': 'storage_unavailable', 'data': _storage_failure_data(exc)}}
 
     async def a2a_forward(self, ref, params):
         from gateway.session_a2a import forward

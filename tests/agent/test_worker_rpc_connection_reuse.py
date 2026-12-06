@@ -77,6 +77,14 @@ def owner(monkeypatch, tmp_path):
                 ws.send(json.dumps({'jsonrpc': '2.0', 'id': request['id'],
                                     'error': {'code': -32000, 'message': 'stale_generation'}}))
                 continue
+            if request['method'] in ('contended', 'unavailable'):
+                # The owner's storage refusal: writer contention names its cause, a real failure does not.
+                data = {'reason': 'storage_unavailable'}
+                if request['method'] == 'contended':
+                    data['cause'] = 'locked'
+                ws.send(json.dumps({'jsonrpc': '2.0', 'id': request['id'], 'error': {
+                    'code': 5001, 'message': 'storage_unavailable', 'data': data}}))
+                continue
             ws.send(json.dumps({'jsonrpc': '2.0', 'id': request['id'],
                                 'result': {'n': len(state.requests), **request.get('params', {})}}))
             if request['method'] == 'flood':
@@ -289,6 +297,21 @@ def test_an_owner_error_reply_keeps_the_connection_for_the_next_call(owner, tmp_
         rpc('fail')
     assert rpc('worker.persist') == {'n': 2}
     assert owner.requests == ['fail', 'worker.persist']
+    assert (owner.connections, owner.tickets) == (1, 1)
+
+
+def test_an_owner_contention_refusal_is_typed_contention_and_a_real_failure_is_not(owner, tmp_path):
+    """``cause: locked`` (the owner's write waited out its writer patience) is contention the lease
+    refresh waits through; a bare ``storage_unavailable`` stays the failure it was."""
+    from agent.runtime_session_store import WorkerPersistenceError, WorkerRPC, WorkerStoreContention
+    from storage_errors import classify_persistence_error, is_lock_contention
+    rpc = WorkerRPC(tmp_path)
+    with pytest.raises(WorkerStoreContention, match='storage_unavailable') as contended:
+        rpc('contended')
+    assert is_lock_contention(contended.value) and classify_persistence_error(contended.value) == 'locked'
+    with pytest.raises(WorkerPersistenceError, match='storage_unavailable') as failed:
+        rpc('unavailable')
+    assert not isinstance(failed.value, WorkerStoreContention) and not is_lock_contention(failed.value)
     assert (owner.connections, owner.tickets) == (1, 1)
 
 
