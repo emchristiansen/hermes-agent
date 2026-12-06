@@ -378,6 +378,15 @@ _SPECS = [
         _arg("--metadata", help="JSON object of structured facts stored on the bookkeeping run"),
     ], help="Orchestrator-only: record an already-accepted, unclaimed open card Done with no "
             "cleanup, durably retaining its workspace; writes a bookkeeping run that performed no work"),
+    _cmd("record-lost-admission", [
+        _TASK_ID,
+        _arg("--expected-terminal-run", type=int, required=True,
+             help="Exact latest ended run whose owner_admitted receipt names an admission its owner ledger lacks"),
+        _arg("--expected-session", required=True,
+             help="The owner session the run's owner_admitted receipt names"),
+        _arg("--reason", required=True, help="Why the admission is being recorded lost"),
+    ], help="Orchestrator-only: record an ended run's owner admission as lost when its receipt names "
+            "an admission the owner ledger never committed; nothing is replayed, then unblock decides afresh"),
     _cmd("schedule", [
         _TASK_ID,
         _arg("reason", nargs="*", help="Reason/timing note (also appended as a comment)"),

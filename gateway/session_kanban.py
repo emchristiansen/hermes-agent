@@ -150,6 +150,11 @@ async def run_task(connection, params):
                        and task.claim_lock == params['claim_lock'])
             if marker and json.loads(marker[0])['session_id'] != ref.session_id:
                 raise AuthorityRefusal('stale_kanban_claim')
+            from hermes_cli.kanban_db_retry_policy import OWNER_ADMISSION_LOST_EVENT
+            if conn.execute("SELECT 1 FROM task_events WHERE task_id=? AND run_id=? AND kind=?",
+                            (params['task_id'], params['run_id'], OWNER_ADMISSION_LOST_EVENT)).fetchone():
+                # Recorded lost (kanban_db_retry_policy.record_owner_admission_lost): never admitted later.
+                raise AuthorityRefusal('stale_kanban_claim')
             from hermes_cli.kanban_owner_recovery import OrphanReap
             target = store.bindings.receipt(ref.session_id).current_target
             session = store.sessions.get(target)

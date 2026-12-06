@@ -338,3 +338,60 @@ def test_admitted_turn_keeps_its_outcome_when_orphan_close_follows(kanban_owner,
             await owner.close()
 
     asyncio.run(scenario())
+
+
+def test_a_failed_first_ledger_write_leaves_a_receipt_the_ended_run_records_lost(kanban_owner, monkeypatch):
+    """Regression for t_9f1bdca5 (2026-12-06): the owner's state.db writer mutex outlived its write
+    patience, so the first admission of run 28656 failed after its ``owner_admitted`` receipt was on
+    the Board. The receipt is the Board's intent record and stays; once the run has ended,
+    ``record-lost-admission`` records the admission lost, the exact-run unblock passes, and the old
+    attempt can never be admitted afterwards."""
+    import json
+    import sqlite3
+    from gateway.session_kanban import run_task
+    from hermes_cli import kanban_db as kb
+    from hermes_cli import kanban_db_dispatch as dispatch
+    from hermes_cli.kanban_db_connect import connect
+    from hermes_cli.kanban_db_retry_policy import record_owner_admission_lost
+    from persistence.core.errors import AuthorityRefusal
+
+    owner = kanban_owner(_CONFIG)
+    store = owner.authority.persistence
+    tid, run = owner.params['task_id'], owner.params['run_id']
+
+    def locked(**kwargs):
+        raise sqlite3.OperationalError('database is locked (in-process state.db writer mutex exceeded write patience)')
+
+    async def scenario():
+        redial = _second_connection(owner.authority)
+        try:
+            with monkeypatch.context() as patched:
+                patched.setattr(store.admissions, 'admit', locked)
+                with pytest.raises(sqlite3.OperationalError):
+                    await run_task(owner.connection, owner.params)
+            with closing(connect(board='owned')) as conn:
+                receipt = json.loads(conn.execute(
+                    "SELECT payload FROM task_events WHERE task_id=? AND run_id=? AND kind='owner_admitted'",
+                    (tid, run)).fetchone()[0])
+                sid = receipt['session_id']
+                assert store.admissions.list(session_id=sid, pending_only=False) == []
+                assert not kb.unblock_task(conn, tid, expected_terminal_run=run)  # still running
+                dispatch._record_task_failure(conn, tid, 'kanban owner refused: storage_unavailable', outcome='crashed',
+                                              failure_limit=99, release_claim=True, end_run=True, force_trip=True)
+                assert kb.get_task(conn, tid).status == 'blocked'
+                assert not kb.unblock_task(conn, tid, expected_terminal_run=run)  # (missing)
+                ok, message = record_owner_admission_lost(
+                    conn, tid, expected_terminal_run=run, expected_session=sid, reason='ledger write failed',
+                    author='test', write_txn=kb.write_txn, append_event=kb._append_event)
+                assert ok, message
+            with pytest.raises(AuthorityRefusal, match='stale_kanban_claim'):
+                await run_task(redial, owner.params)  # the lost attempt is never admitted afterwards
+            assert store.admissions.list(session_id=sid, pending_only=False) == []
+            with closing(connect(board='owned')) as conn:
+                assert kb.unblock_task(conn, tid, expected_terminal_run=run)
+                assert kb.get_task(conn, tid).status == 'ready'
+        finally:
+            await redial.close()
+            await owner.close()
+
+    asyncio.run(scenario())
