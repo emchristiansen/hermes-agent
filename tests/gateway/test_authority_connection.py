@@ -193,11 +193,60 @@ async def test_a_sqlite_failure_keeps_the_wire_error_and_logs_its_cause(tmp_path
         with caplog.at_level('WARNING', logger='gateway.session_controls'):
             reply = await connection.dispatch({'id': 9, 'method': 'session.storage_probe', 'params': {
                 'session_id': 'session-9'}})
-        assert reply['error'] == {
-            'code': 5001, 'message': 'storage_unavailable', 'data': {'reason': 'storage_unavailable'}}
+        # A lock refusal is contention: the same wire error, with its cause named.
+        assert reply['error'] == {'code': 5001, 'message': 'storage_unavailable',
+                                  'data': {'reason': 'storage_unavailable', 'cause': 'locked'}}
         assert any('session.storage_probe storage failure for profile=test session_id=' in record.getMessage()
                    and 'database is locked' in record.getMessage() for record in caplog.records)
         assert 'sqlite3.OperationalError: database is locked' in caplog.text
+    finally:
+        db.close()
+
+
+def _writer_mutex_timeout():
+    from persistence.sqlite._state.write import WriterMutexTimeout
+    return WriterMutexTimeout('database is locked (in-process state.db writer mutex exceeded write patience)')
+
+
+def _store_contention():
+    from persistence.core.errors import StoreContention
+    return StoreContention('another write in this process held state.db')
+
+
+def _disk_io_error():
+    return sqlite3.OperationalError('disk I/O error')
+
+
+def _corrupt_store():
+    from persistence.core.errors import CorruptStoreError
+    return CorruptStoreError('database disk image is malformed')
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('make_error, contended', [
+    (_writer_mutex_timeout, True), (_store_contention, True), (_disk_io_error, False), (_corrupt_store, False),
+])
+async def test_writer_contention_is_reported_as_contention_and_a_real_failure_is_not(
+        tmp_path, make_error, contended):
+    """A write that waited out its writer patience (a storage stall, nothing written) names ``cause:
+    locked`` so a worker waits within its lease; a disk or corruption failure keeps the bare reason."""
+    db = storage_handle(tmp_path)
+    try:
+        epoch = db.runtime.begin_epoch(instance_id='test')
+        authority = SessionAuthority(SimpleNamespace(), profile_id='test', instance_id='test',
+                                     persistence=db, epoch=epoch)
+
+        class Connection(AuthorityConnection):
+            def handlers(self):
+                async def probe(ref, params):
+                    raise make_error()
+                return {'session.contention_probe': probe}
+
+        connection = Connection(authority, object(), {'user_id': 'human'})
+        reply = await connection.dispatch({'id': 9, 'method': 'session.contention_probe', 'params': {
+            'session_id': 'session-9'}})
+        data = {'reason': 'storage_unavailable', **({'cause': 'locked'} if contended else {})}
+        assert reply['error'] == {'code': 5001, 'message': 'storage_unavailable', 'data': data}
     finally:
         db.close()
 
