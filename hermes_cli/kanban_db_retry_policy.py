@@ -1,6 +1,7 @@
 """Guarded first-failure policy and atomic hold records for existing tasks."""
 from contextlib import closing, contextmanager
 from dataclasses import dataclass, field
+from enum import Enum
 from functools import wraps
 from inspect import signature
 import json
@@ -119,6 +120,32 @@ def terminal_run_matches(conn, task_id, expected_run):
 
 def terminal_run_refusal(conn, task_id, expected_run):
     """Why ``expected_run`` is not a releasable terminal attempt, or None when it is."""
+    refusal = _ended_run_refusal(conn, task_id, expected_run)
+    if refusal is not None:
+        return refusal
+    # Unlike current-run reclaim, a stopped card requires the exact historical run's owner event.
+    event = conn.execute(
+        "SELECT payload FROM task_events WHERE task_id=? AND run_id=? AND kind='owner_admitted' ORDER BY id DESC LIMIT 1",
+        (task_id, expected_run),
+    ).fetchone()
+    if event is None:
+        return None  # A genuinely unmanaged/legacy attempt has no native admission to reconcile.
+    try:
+        binding = json.loads(event['payload'])
+    except (ValueError, TypeError):
+        binding = None
+    state = _owner_admission_state(binding) if isinstance(binding, dict) else None
+    if state is None:
+        return f'run {expected_run} owner admission is unreadable'
+    if state == ('missing',) and owner_admission_lost(conn, task_id, expected_run, binding):
+        return None  # recorded lost (record_owner_admission_lost): it never ran and never will
+    if state[0] != 'terminal':
+        return f'run {expected_run} owner admission is not terminal yet ({state[0]})'
+    return None
+
+
+def _ended_run_refusal(conn, task_id, expected_run):
+    """Why ``expected_run`` is not the task's latest, ended, unclaimed and accounted attempt."""
     if type(expected_run) is not int:
         return 'no exact terminal run was named (--expected-terminal-run)'
     task = conn.execute(
@@ -144,23 +171,116 @@ def terminal_run_refusal(conn, task_id, expected_run):
     if pending_account and conn.execute("SELECT 1 FROM task_events WHERE task_id=? AND run_id=? AND kind='gave_up'",
                                         (task_id, expected_run)).fetchone() is None:
         return f'run {expected_run} failure accounting is not recorded yet'
-    # Unlike current-run reclaim, a stopped card requires the exact historical run's owner event.
-    event = conn.execute(
-        "SELECT payload FROM task_events WHERE task_id=? AND run_id=? AND kind='owner_admitted' ORDER BY id DESC LIMIT 1",
-        (task_id, expected_run),
-    ).fetchone()
-    if event is None:
-        return None  # A genuinely unmanaged/legacy attempt has no native admission to reconcile.
-    try:
-        binding = json.loads(event['payload'])
-    except (ValueError, TypeError):
-        binding = None
-    state = _owner_admission_state(binding) if isinstance(binding, dict) else None
-    if state is None:
-        return f'run {expected_run} owner admission is unreadable'
-    if state[0] != 'terminal':
-        return f'run {expected_run} owner admission is not terminal yet ({state[0]})'
     return None
+
+
+OWNER_ADMISSION_LOST_EVENT = 'owner_admission_lost'
+
+
+class OwnerAdmissionLoss(str, Enum):
+    """Why an ``owner_admitted`` receipt names an admission its owner ledger never committed.
+
+    The receipt is the Board's intent record, committed before the owner's ledger write
+    (``session_kanban.run_task``: work is recorded on the Board before it starts). A ledger
+    write that failed, or an owner that died between the two writes, leaves the receipt over
+    nothing; once the run has ended, the claim transaction refuses that admission for good."""
+    NEVER_COMMITTED = 'never_committed'
+
+
+def owner_admission_lost(conn, task_id, run_id, binding) -> bool:
+    """Whether ``run_id`` carries a lost record for exactly the admission ``binding`` names."""
+    for (payload,) in conn.execute(
+            "SELECT payload FROM task_events WHERE task_id=? AND run_id=? AND kind=? ORDER BY id DESC",
+            (task_id, run_id, OWNER_ADMISSION_LOST_EVENT)).fetchall():
+        try:
+            record = json.loads(payload)
+        except (ValueError, TypeError):
+            continue
+        if (isinstance(record, dict) and record.get('outcome') == OwnerAdmissionLoss.NEVER_COMMITTED.value
+                and all(record.get(key) == binding.get(key) for key in ('db', 'session_id', 'request_id'))):
+            return True
+    return False
+
+
+def _kanban_request_names(request_id, task_id, run_id) -> bool:
+    """Whether an owner request id is the dispatcher attempt ``(task_id, run_id)``'s own:
+    ``kanban:["<board>","<task>",<run>]`` (``session_kanban.run_task``)."""
+    prefix = 'kanban:'
+    if not isinstance(request_id, str) or not request_id.startswith(prefix):
+        return False
+    try:
+        parts = json.loads(request_id[len(prefix):])
+    except ValueError:
+        return False
+    return (isinstance(parts, list) and len(parts) == 3 and isinstance(parts[0], str)
+            and parts[1] == task_id and type(parts[2]) is int and parts[2] == run_id)
+
+
+def _owner_ledger_retired(binding):
+    """True when the owner ledger holds the admission as a retired terminal tombstone, False when
+    it provably does not, None when unreadable (fail closed)."""
+    from persistence.sqlite.conversation._store.terminal import ADMISSION_PREFIX
+    try:
+        with closing(sqlite3.connect(Path(binding['db']).as_uri() + '?mode=ro', uri=True)) as owner:
+            row = owner.execute(
+                "SELECT 1 FROM state_meta WHERE key GLOB ? AND json_valid(value) "
+                "AND json_extract(value, '$.target_session_id')=? AND json_extract(value, '$.request_id')=?",
+                (ADMISSION_PREFIX + '*', binding['session_id'], binding['request_id'])).fetchone()
+    except (OSError, ValueError, KeyError, TypeError, sqlite3.Error):
+        return None
+    return row is not None
+
+
+def record_owner_admission_lost(conn, task_id, *, expected_terminal_run, expected_session, reason, author,
+                                write_txn, append_event):
+    """Record that run ``expected_terminal_run``'s owner admission was lost: ``(ok, message)``.
+
+    For exactly one state: the run is the task's latest, ended, unclaimed and accounted attempt;
+    its ``owner_admitted`` receipt names ``expected_session`` and the run's own request; and the
+    owner ledger that receipt names holds no such admission, live or retired. In the Board's write
+    transaction, which every first admission of a Kanban attempt also holds while its ledger write
+    runs (``session_kanban.run_task``'s claim guard), and which refuses that admission once the run
+    is not current, so the missing row can never appear later. The record is an outcome, never a
+    success: nothing ran and nothing is replayed; the card's next step is decided afresh (an
+    ordinary fenced ``unblock``). A repeat for the same admission changes nothing."""
+    if type(expected_terminal_run) is not int:
+        return False, 'no exact terminal run was named (--expected-terminal-run)'
+    if not isinstance(expected_session, str) or not expected_session:
+        return False, 'no owner session was named (--expected-session)'
+    if not isinstance(reason, str) or not reason.strip():
+        return False, 'no reason was given (--reason)'
+    run = expected_terminal_run
+    with write_txn(conn):
+        refusal = _ended_run_refusal(conn, task_id, run)
+        if refusal is not None:
+            return False, refusal
+        binding = _last_event_payload(conn, task_id, run, 'owner_admitted')
+        if binding is None:
+            return False, f'run {run} has no owner_admitted receipt'
+        if not isinstance(binding, dict) or not all(
+                isinstance(binding.get(key), str) and binding.get(key) for key in ('db', 'session_id', 'request_id')):
+            return False, f'run {run} owner_admitted receipt is unreadable'
+        if binding['session_id'] != expected_session:
+            return False, f'run {run} owner_admitted receipt names session {binding["session_id"]}, not {expected_session}'
+        if not _kanban_request_names(binding['request_id'], task_id, run):
+            return False, f'run {run} owner_admitted receipt names request {binding["request_id"]}, not this attempt'
+        if owner_admission_lost(conn, task_id, run, binding):
+            return True, f'run {run} owner admission already recorded lost'
+        state = _owner_admission_state(binding)
+        if state is None:
+            return False, f'run {run} owner admission is unreadable'
+        if state != ('missing',):
+            return False, f'run {run} owner admission exists ({state[0]}); its owner settles it'
+        retired = _owner_ledger_retired(binding)
+        if retired is None:
+            return False, f'run {run} owner ledger is unreadable'
+        if retired:
+            return False, f'run {run} owner admission exists (retired terminal)'
+        append_event(conn, task_id, OWNER_ADMISSION_LOST_EVENT, {
+            'outcome': OwnerAdmissionLoss.NEVER_COMMITTED.value, 'db': binding['db'],
+            'session_id': binding['session_id'], 'request_id': binding['request_id'],
+            'reason': reason.strip(), 'author': author}, run_id=run)
+    return True, f'run {run} owner admission recorded lost ({OwnerAdmissionLoss.NEVER_COMMITTED.value})'
 
 
 def edit_retry_policy(conn, task_id, limit, expected_run, mixed_values, *,

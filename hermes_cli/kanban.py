@@ -214,7 +214,7 @@ def _audit_author(requested: str | None = None) -> str:
 _DELEGATED_CHILD_DENIED_ACTIONS: frozenset[str] = frozenset({
     "init", "create", "swarm", "assign", "set-skills", "reclaim", "reassign", "link", "unlink",
     "claim", "comment", "redirect", "steer", "attach", "attach-rm", "complete", "edit", "block",
-    "schedule", "unblock", "settle-triage", "settle-delivered", "settle-record-only", "promote", "archive", "dispatch", "daemon", "repair",
+    "schedule", "unblock", "settle-triage", "settle-delivered", "settle-record-only", "record-lost-admission", "promote", "archive", "dispatch", "daemon", "repair",
     "heartbeat", "notify-subscribe", "notify-unsubscribe", "specify", "decompose",
     "request-review", "request-changes", "reopen-review",
     "gc",
@@ -1164,6 +1164,22 @@ def _cmd_settle_record_only(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_record_lost_admission(args: argparse.Namespace) -> int:
+    from agent.swarm_capabilities import worker_board_management_enabled
+    if os.environ.get("HERMES_KANBAN_TASK") and not worker_board_management_enabled():
+        return _err("kanban record-lost-admission is orchestrator-only; workers must hand off their assigned task")
+    from hermes_cli.kanban_db_retry_policy import record_owner_admission_lost
+    with kbc.connect_closing() as conn:
+        ok, message = record_owner_admission_lost(
+            conn, args.task_id, expected_terminal_run=args.expected_terminal_run,
+            expected_session=args.expected_session, reason=args.reason, author=_audit_author(),
+            write_txn=kb.write_txn, append_event=kb._append_event)
+    if not ok:
+        return _err(f"cannot record {args.task_id}: {message} (nothing changed)")
+    print(f"Recorded {args.task_id}: {message}")
+    return 0
+
+
 def _cmd_unblock(args: argparse.Namespace) -> int:
     from agent.swarm_capabilities import worker_board_management_enabled
     from hermes_cli.kanban_db_retry_policy import unblock_refusal
@@ -1516,6 +1532,7 @@ _HANDLERS = {
     "schedule": _cmd_schedule, "unblock": _cmd_unblock, "settle-triage": _cmd_settle_triage,
     "settle-delivered": _cmd_settle_delivered,
     "settle-record-only": _cmd_settle_record_only,
+    "record-lost-admission": _cmd_record_lost_admission,
     "request-review": _cmd_request_review, "request-changes": _cmd_request_changes,
     "reopen-review": _cmd_reopen_review, "promote": _cmd_promote,
     "archive": _cmd_archive, "tail": _cmd_tail, "dispatch": _cmd_dispatch,
