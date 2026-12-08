@@ -63,27 +63,100 @@ def describe_site(site) -> str:
     return " -> ".join(parts) or "?"
 
 
+class WriterMutexReentered(RuntimeError):
+    """The thread that holds the writer mutex asked for it again: a programming error that would
+    otherwise wait forever on itself. Raised at once; it is not contention and never retried."""
+
+
+# A waiter with no deadline (``math.inf``: a write that must land) logs where it stands this often,
+# naming the holder, so a long stall is visible while it lasts instead of only when it fails.
+# Provenance: chosen 2026-12-07 by the inference engineer, equal to ``_OWNER_LOG_INTERVAL_S`` (the
+# refused-waiter holder line) so both kinds of line arrive at the same cadence. Measured then: the
+# writer mutex was held 25-94 s by ``apply_worker_receipt`` on a 38 GB state.db, so 30 s gives one
+# to three lines per waiter for such a hold, and none for the sub-second holds of a healthy store.
+# Reconsider if holds shrink below 30 s (lines would vanish) or many waiters queue at once (one line
+# each per slice): count the warning's rate in the gateway journal over a day before changing it.
+WRITE_PROGRESS_LOG_S = 30.0
+
+
 @contextmanager
 def writer_mutex_until(lock, deadline, *, db=None, site=None):
-    """Do not let an observation or lease renewal queue forever behind another writer.
+    """Take the writer mutex, waiting until ``deadline`` (``math.inf``: until it is free).
 
+    A finite deadline is an observation's or a lease renewal's budget: it refuses with
+    ``WriterMutexTimeout`` when it passes. An infinite one never refuses: it waits in
+    ``WRITE_PROGRESS_LOG_S`` slices and logs each slice it is still waiting, naming the holder.
     With ``db``, the holder (thread name, write callback, acquire time) is recorded on
-    ``db._writer_owner`` while held, so a refused waiter can name it. Only code locations are
+    ``db._writer_owner`` while held, so a waiter can name it. Only code locations are
     recorded: no SQL, parameters or frame locals."""
-    if not lock.acquire(timeout=max(0.0, deadline - time.monotonic())):
+    if db is not None:
+        refuse_reentry(db, site)
+    started = time.monotonic()
+    while True:
+        # A spent deadline still tries once without waiting, as a free mutex must never be refused.
+        remaining = max(0.0, deadline - time.monotonic())
+        if lock.acquire(timeout=min(remaining, WRITE_PROGRESS_LOG_S)):
+            break
+        if deadline - time.monotonic() <= 0:
+            if db is not None:
+                _log_writer_owner(db, site)
+            raise WriterMutexTimeout(
+                "database is locked (in-process state.db writer mutex exceeded write patience)"
+            )
         if db is not None:
-            _log_writer_owner(db, site)
-        raise WriterMutexTimeout(
-            "database is locked (in-process state.db writer mutex exceeded write patience)"
-        )
+            _log_writer_wait(db, site, time.monotonic() - started)
     if db is not None:
         db._writer_owner = (threading.current_thread().name, site, time.monotonic())
+        db._writer_owner_ident = threading.get_ident()
     try:
         yield
     finally:
         if db is not None:
             db._writer_owner = None
+            db._writer_owner_ident = None
         lock.release()
+
+
+def refuse_reentry(db, site) -> None:
+    """Raise ``WriterMutexReentered`` when this thread already holds *db*'s writer mutex (a write, or a
+    read served on the writer connection): ``threading.Lock`` is not re-entrant, so the request would
+    wait on itself for ever."""
+    if getattr(db, "_writer_owner_ident", None) == threading.get_ident():
+        raise WriterMutexReentered(
+            f"writer mutex re-entered on its holder thread {threading.current_thread().name!r} "
+            f"from {describe_site(site)}"
+        )
+
+
+@contextmanager
+def writer_connection_read(lock, db):
+    """Hold the writer mutex for a read served on the writer connection (no pooled reader), with no
+    deadline, as before. Records this thread as holder, so a write or read nested inside it raises
+    ``WriterMutexReentered`` at once instead of waiting on itself."""
+    refuse_reentry(db, None)
+    with lock:
+        db._writer_owner_ident = threading.get_ident()
+        try:
+            yield
+        finally:
+            db._writer_owner_ident = None
+
+
+def _log_writer_wait(db, waiter_site, waited_s) -> None:
+    """One WARNING per slice for a write that waits without a deadline: still waiting, for how long,
+    and who holds the mutex. Not rate-limited across waiters: each waiter's line is its own progress."""
+    owner = getattr(db, "_writer_owner", None)
+    if owner is None:
+        holder = "an untracked holder (a read served on the writer connection, a checkpoint or maintenance)"
+    else:
+        name, site, since = owner
+        holder = f"thread {name!r} in {describe_site(site)} (held for {time.monotonic() - since:.1f}s)"
+    logger.warning(
+        "%s: write %s on thread %r still waiting for the in-process writer mutex after %.0fs; held by %s. "
+        "It waits until the mutex is free; nothing is refused.",
+        getattr(getattr(db, "db_path", None), "name", "?"), describe_site(waiter_site),
+        threading.current_thread().name, waited_s, holder,
+    )
 
 
 def _log_writer_owner(db, waiter_site) -> None:
