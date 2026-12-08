@@ -330,11 +330,11 @@ def test_a_dial_that_times_out_on_a_stalled_owner_is_redialed_and_sends_once(own
     assert owner.tickets >= 2  # each redial was a fresh, ticketed dial
 
 
-def test_redialing_gives_up_at_the_receipt_budget_without_sending(owner, tmp_path, monkeypatch):
+def test_redialing_gives_up_at_the_dial_patience_without_sending(owner, tmp_path, monkeypatch):
     from agent import runtime_session_store
     from agent.runtime_session_store import WorkerRPC
     monkeypatch.setattr(runtime_session_store, '_OPEN_TIMEOUT_S', 0.2)
-    monkeypatch.setattr(runtime_session_store, 'receipt_budget_s', lambda: 1.0)
+    monkeypatch.setattr(runtime_session_store, 'OWNER_DIAL_PATIENCE_S', 1.0)
     owner.relay.stall(10)
     started = time.monotonic()
     with pytest.raises(TimeoutError):
