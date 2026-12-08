@@ -37,6 +37,7 @@ def moved_receipts(conn, target_ids=None):
 def release_receipts(conn, owners):
     """Retire *owners*' local receipts (creation policy and legacy binding): the row they guarded now
     belongs to a messaging lane, which restores it from its route like any other platform session."""
+    conn.executemany('DELETE FROM kanban_launch_contexts WHERE session_id=?', [(owner,) for owner in owners])
     conn.executemany('DELETE FROM local_binding_records WHERE key IN (?,?)',
                      [(POLICY_PREFIX + owner, LEGACY_PREFIX + owner) for owner in owners])
 

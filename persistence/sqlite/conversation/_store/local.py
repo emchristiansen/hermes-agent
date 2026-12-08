@@ -40,9 +40,13 @@ def retire_local_receipts(conn, session_ids):
     gone = [key for key, value in conn.execute('SELECT key,value FROM state_meta WHERE key GLOB ?',
                                                (POLICY_PREFIX + '*',))
             if _policy_target(value) in targets]
-    gone += [key for key, value in conn.execute('SELECT key,value FROM state_meta WHERE key GLOB ?',
+    gone.extend(row[0] for row in conn.execute(
+        'SELECT key FROM kanban_closed_bindings WHERE target IN (SELECT value FROM json_each(?))',
+        (json.dumps(list(targets)),)))
+    conn.executemany('DELETE FROM kanban_launch_contexts WHERE session_id=?', [(key[len(POLICY_PREFIX):],) for key in gone])
+    conn.executemany('DELETE FROM local_binding_records WHERE key=?', [(key,) for key in gone])
+    gone = [key for key, value in conn.execute('SELECT key,value FROM state_meta WHERE key GLOB ?',
                                                 (API_DECLARED_PREFIX + '*',)) if value in targets]
-    conn.executemany('DELETE FROM kanban_closed_bindings WHERE target=?', [(sid,) for sid in targets])
     gone += [API_BINDING_PREFIX + sid for sid in targets]
     conn.executemany('DELETE FROM state_meta WHERE key=?', [(key,) for key in gone])
 

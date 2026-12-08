@@ -96,3 +96,16 @@ def test_legacy_sweep_resumes_after_committed_batch(store, tmp_path, monkeypatch
     store.bindings.retire_kanban_receipts(epoch=1, session_id=None)
     assert store.bindings.local_session_ids() == []
     assert {sid: store.bindings.receipt(sid).policy['kanban_json'] for sid in originals} == originals
+
+
+def test_handoff_releases_the_frozen_launch_context(store, tmp_path):
+    board = tmp_path / 'board.db'
+    board_at(board)
+    seed(store)
+    sid, _ = launch(store, board, 'handoff')
+    holder = store.holder()
+    holder._execute_write(lambda conn: conn.execute(
+        "UPDATE sessions SET source='telegram', session_key='agent:main:telegram:dm:42' WHERE id=?", (sid,)))
+    assert sid in store.bindings.release_handed_off_receipts(epoch=1, lanes=frozenset({'telegram'}))
+    with holder._read_ctx() as conn:
+        assert conn.execute('SELECT 1 FROM kanban_launch_contexts WHERE session_id=?', (sid,)).fetchone() is None
