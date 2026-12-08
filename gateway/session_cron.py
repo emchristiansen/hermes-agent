@@ -219,7 +219,7 @@ async def operation(authority, name, params, actor=None):
     if set(params) != {'session_id', 'admission_id'} or name not in {'status', 'cancel'}:
         raise AuthorityRefusal('invalid_params')
     ref = SessionRef(authority.profile_id, params['session_id'])
-    authority.authorize(actor, ref, 'session:submit')
+    await authority.authorize_async(actor, ref, 'session:submit')
     # The firer polls this every <= 2 s per running job: one worker hop reads the row (and a terminal
     # row's saved result), so slow storage delays the poll, never the owner loop.
     row, saved = await asyncio.to_thread(_read_admission, authority_persistence(authority), params['admission_id'],

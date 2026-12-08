@@ -267,7 +267,7 @@ async def _tui_read(authority, actor, ref, name, arg, before):
     render = tui_read(policy, name, arg)
     if render is None:
         return None
-    authority.authorize(actor, ref, 'session:read')
+    await authority.authorize_async(actor, ref, 'session:read')
     await before()
     return await run_tui_read(authority, ref, live, policy, render, arg)
 
@@ -373,7 +373,7 @@ async def observe_command(connection, ref, params):
     from hermes_cli.commands import resolve_command
     from hermes_cli.profiles import profile_matches_home
     authority, actor = connection.authority, connection.actor
-    authority.authorize(actor, ref, 'session:read')
+    await authority.authorize_async(actor, ref, 'session:read')
     name, arg = _parse(params, True)
     if params.get('profile') and not profile_matches_home(params['profile'], Path(authority.profile_id)):
         raise AuthorityRefusal('profile_mismatch')
@@ -421,7 +421,7 @@ def _session_workspace(runner, source):
 
 async def execute_command(connection, ref, params, *, dispatch=False):
     authority, actor = connection.authority, connection.actor
-    authority.authorize(actor, ref, 'session:read')
+    await authority.authorize_async(actor, ref, 'session:read')
     name, arg = _parse(params, dispatch)
     from hermes_cli.commands import resolve_command
     from hermes_cli.profiles import profile_matches_home
@@ -455,7 +455,7 @@ async def execute_command(connection, ref, params, *, dispatch=False):
     capability = ('session:read' if verdict == 'read' else
                   'session:approve' if canonical in _APPROVAL_COMMANDS else
                   'session:control' if definition or runner_command else 'session:submit')
-    authority.authorize(actor, ref, capability)
+    await authority.authorize_async(actor, ref, capability)
     live = authority.sessions[ref.session_id]
     if verdict == 'refused' or (verdict == 'control' and canonical in _OWNER_COMMANDS
                                 and ref.session_id in connection.subscriptions):

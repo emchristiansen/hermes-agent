@@ -183,7 +183,7 @@ def _deliver(authority, session_id, generation, agent, row):
 
 async def steer_queued(connection, ref, params):
     authority, admission_id = connection.authority, params['admission_id']
-    authority.authorize(connection.actor, ref, 'session:control')
+    await authority.authorize_async(connection.actor, ref, 'session:control')
     receipt, row = await _queued(connection, ref, admission_id)
     if steer_replayed(row):
         if row['outcome'] == STEERING:

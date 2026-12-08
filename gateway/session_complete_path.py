@@ -22,7 +22,7 @@ async def complete_path(connection, ref, params):
     authority = connection.authority
     if ref.session_id not in authority.sessions:
         raise AuthorityRefusal('not_found')
-    authorize(connection, ref, params, 'session:read')
+    await authorize(connection, ref, params, 'session:read')
     from gateway.session_policy import policy_for_source, terminal_uses_host_cwd
     policy = policy_for_source(authority.runner, authority.sessions[ref.session_id].source)
     if policy is None or not terminal_uses_host_cwd(json.loads(policy.terminal_json)):

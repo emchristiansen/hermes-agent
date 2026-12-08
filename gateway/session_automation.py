@@ -722,7 +722,9 @@ async def admit_automation(authority, adapter, event, identity, replaces=None, f
     tick admission ids it may sit behind. ``replay``: an ``AdmissionReplay`` the write stamps with
     created-versus-existing."""
     authority._require_admission_open()
-    payload, entry = snapshot_automation(authority, adapter, event, identity)
+    from gateway.session_persistence import candidate_turn
+    async with candidate_turn(authority.runner.session_store):
+        payload, entry = snapshot_automation(authority, adapter, event, identity)
     from gateway.session_authority import LiveSession
     sid = (payload.get('local_automation_v1') or payload['native_text_v1']['automation'])['owner']
     ref = SessionRef(authority.profile_id, sid)

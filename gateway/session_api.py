@@ -6,7 +6,7 @@ import logging
 from gateway.config import Platform
 from gateway.session import SessionEntry, SessionSource, _is_path_unsafe
 from gateway.session_contract import SessionRef
-from gateway.session_persistence import authority_persistence
+from gateway.session_persistence import authority_persistence, candidate_turn
 from persistence.core.errors import AuthorityRefusal, StoreUnavailable
 
 
@@ -127,7 +127,8 @@ async def run_steps_off_loop(authority, steps, *, orphaned=None):
         result = error = None
         while True:
             try:
-                write = steps.throw(error) if error is not None else steps.send(result)
+                async with candidate_turn(authority.runner.session_store):
+                    write = steps.throw(error) if error is not None else steps.send(result)
             except StopIteration as done:
                 return done.value
             try:

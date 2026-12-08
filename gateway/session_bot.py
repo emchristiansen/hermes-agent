@@ -229,7 +229,7 @@ async def _target(authority, actor):
         ref = lane = handed_off_ref(authority, target.session_id)
         if ref is None:
             ref = await resolve_local_target(authority, actor, target.session_id)
-    authority.authorize(actor, ref, 'session:submit')
+    await authority.authorize_async(actor, ref, 'session:submit')
     live = authority.sessions[ref.session_id]
     entry = authority.runner.session_store.lookup_by_session_key(live.route)
     if (live.source.platform != Platform.LOCAL and lane is None) or entry is None:
@@ -879,7 +879,7 @@ async def _receipt_answer(authority, actor, home, record, identity, retry_path=N
     _require_same_delivery(record, actor, *identity)
     if not record.get('admission_id'):
         return _refused_answer(record)
-    authority.authorize(actor, SessionRef(authority.profile_id, record['session_id']), 'session:submit')
+    await authority.authorize_async(actor, SessionRef(authority.profile_id, record['session_id']), 'session:submit')
     if retry_path is not None:
         await _maybe_retry(authority, home, retry_path, record)
     return await _publish_result(authority, home, record)

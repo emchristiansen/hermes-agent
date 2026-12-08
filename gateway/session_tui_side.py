@@ -29,7 +29,7 @@ def handlers(connection):
             'preview.restart': partial(preview_restart, connection)}
 
 
-def _admit(connection, ref, params, prefix, required='text', optional=()):
+async def _admit(connection, ref, params, prefix, required='text', optional=()):
     """Shared admission: ``(live, policy, text, task_id)`` or a refusal before any work starts."""
     text = params.get(required)
     if (set(params) - {'session_id', 'profile', required, *optional} or not isinstance(ref.session_id, str)
@@ -39,7 +39,7 @@ def _admit(connection, ref, params, prefix, required='text', optional=()):
     authority = connection.authority
     if ref.session_id not in authority.sessions:
         raise AuthorityRefusal('not_found')
-    authorize(connection, ref, params, 'session:submit')
+    await authorize(connection, ref, params, 'session:submit')
     # The answer rides this connection's event subscription, like a submit's reply.
     if ref.session_id not in connection.subscriptions:
         raise AuthorityRefusal('permission_denied')
@@ -180,7 +180,7 @@ def _spawn(authority, ref, task_id, event_type, body, extra=None, holder=None):
 
 async def background(connection, ref, params):
     """``/bg <prompt>``: a fresh agent on the session's route runs the prompt to completion."""
-    live, policy, text, task_id = _admit(connection, ref, params, 'bg')
+    live, policy, text, task_id = await _admit(connection, ref, params, 'bg')
     authority = connection.authority
     holder = [None]
 
@@ -202,14 +202,14 @@ async def background(connection, ref, params):
 async def btw(connection, ref, params):
     """``/btw <question>``: a side question over a snapshot of the conversation
     (``agent/side_question.py``); the live history, FIFO and prompt cache stay untouched."""
-    _live, policy, text, task_id = _admit(connection, ref, params, 'btw')
+    _live, policy, text, task_id = await _admit(connection, ref, params, 'btw')
     authority = connection.authority
     # The resident agent's conversation (a cache-parity fork replays it); a session with no
     # resident agent (never ran a turn here, or evicted) answers from its stored transcript.
     agent = authority.agent(ref)
     snapshot = list(getattr(agent, '_session_messages', None) or [])
-    from gateway.session_local_recovery import transcript_target
-    target = None if snapshot else transcript_target(authority, ref)
+    from gateway.session_local_recovery import transcript_target_async
+    target = None if snapshot else await transcript_target_async(authority, ref)
 
     handle = _SideQuestionStop()
 
@@ -263,12 +263,12 @@ async def preview_restart(connection, ref, params):
     URL's server back up (rules: ``tui_gateway/methods_prompt.py`` ``_PREVIEW_RESTART_RULES``).
     Detached like ``/bg``; progress rides ``preview.restart.progress``, the answer
     ``preview.restart.complete`` ``{task_id, text}``. Context is the session's stored transcript."""
-    live, policy, url, task_id = _admit(connection, ref, params, 'preview', required='url',
+    live, policy, url, task_id = await _admit(connection, ref, params, 'preview', required='url',
                                         optional=('cwd', 'context'))
     authority = connection.authority
     cwd, context = (str(params.get(key) or '').strip() for key in ('cwd', 'context'))
-    from gateway.session_local_recovery import transcript_target
-    target = transcript_target(authority, ref)
+    from gateway.session_local_recovery import transcript_target_async
+    target = await transcript_target_async(authority, ref)
     holder = [None]
 
     def progress(text):

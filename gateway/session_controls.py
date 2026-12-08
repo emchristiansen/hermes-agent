@@ -728,18 +728,18 @@ class AuthorityConnection:
                 from gateway.session_route_recovery import messaging_owner_ref
                 ref = messaging_owner_ref(self.authority, ref)
         if params.get('editor') is not None:
-            self.authority.authorize(self.actor, ref, 'session:control')
+            await self.authority.authorize_async(self.actor, ref, 'session:control')
             from gateway.session_local_mcp import resume_editor_mcp
             resume_editor_mcp(self.authority, ref, params['editor'])
         if 'api_key' in params:
             # A launch-only key re-supplied after a restart (`--resume <id> --api-key`).
-            self.authority.authorize(self.actor, ref, 'session:control')
+            await self.authority.authorize_async(self.actor, ref, 'session:control')
             from gateway.session_policy import rebind_launch_key
             rebind_launch_key(self.authority, ref, params['api_key'])
         # Read-only mount (#85303): an ended row stays ended until the first admitted turn
         # reopens it (``reopen_local_session`` in the drain), so opening a finished chat
         # never re-lights DB-derived liveness with no new activity.
-        self.authority.authorize(self.actor, ref, 'session:read')
+        await self.authority.authorize_async(self.actor, ref, 'session:read')
         mounted = self.authority.sessions[ref.session_id].source
         # Only a local route has a stored creation policy to refresh; a platform lane's turns read the profile.
         if 'session:control' in self.actor.capabilities and getattr(mounted, 'platform', None) == Platform.LOCAL:
@@ -833,7 +833,7 @@ class AuthorityConnection:
         return result
 
     async def events_since(self, ref, params):
-        self.authority.authorize(self.actor, ref, 'session:read')
+        await self.authority.authorize_async(self.actor, ref, 'session:read')
         sequence = params.get('last_sequence', params.get('last_seen', 0))
         epoch = params.get('replay_epoch')
         if type(sequence) is not int or sequence < 0 or (epoch is not None and not isinstance(epoch, str)):
@@ -852,7 +852,7 @@ class AuthorityConnection:
         return {**replay, 'open_requests': open_requests(stream, ref.session_id)}
 
     async def submit(self, ref, params):
-        if self._voice_stop_replay(ref, params) or await self._typed_voice_stop(ref, params):
+        if await self._voice_stop_replay(ref, params) or await self._typed_voice_stop(ref, params):
             self._record_voice_stop(ref, params)
             return {'voice_stopped': True}
         # The interactive WS is the one surface a restart's after-turn wait admits (#139041).
@@ -866,7 +866,7 @@ class AuthorityConnection:
             return None
         return (self.actor.subject, ref.profile_id, ref.session_id, request_id)
 
-    def _voice_stop_replay(self, ref, params):
+    async def _voice_stop_replay(self, ref, params):
         """A retry of a stop this owner already consumed (its reply was lost; Ink offers Alt+K on the
         same submission id). Voice is off by then, so the phrase check alone would admit ``stop`` as a
         turn: the request identity answers it again, as an admission's replay would."""
@@ -875,7 +875,7 @@ class AuthorityConnection:
             return False
         if ref.session_id not in self.subscriptions:
             return False  # submission() refuses it as permission_denied
-        self.authority.authorize(self.actor, ref, 'session:submit')
+        await self.authority.authorize_async(self.actor, ref, 'session:submit')
         return True
 
     def _record_voice_stop(self, ref, params):
@@ -900,7 +900,7 @@ class AuthorityConnection:
             return False
         if ref.session_id not in self.subscriptions:
             return False  # submission() refuses it as permission_denied
-        self.authority.authorize(self.actor, ref, 'session:submit')
+        await self.authority.authorize_async(self.actor, ref, 'session:submit')
         live = self.authority.sessions.get(ref.session_id)
         source = getattr(live, 'source', None)
         if source is None or source.platform != Platform.LOCAL:
@@ -968,7 +968,7 @@ class AuthorityConnection:
             # dict the in-process one-shot wrote from `run_conversation`.
             from gateway.session_results import admission_result
             saved = await asyncio.to_thread(admission_result, authority_persistence(self.authority), receipt.admission_id)
-            self.authority.authorize(self.actor, ref, 'session:submit')
+            await self.authority.authorize_async(self.actor, ref, 'session:submit')
             if saved is not None:
                 out['result'] = saved['result']
                 out['usage'] = saved.get('usage') or {}

@@ -41,7 +41,7 @@ async def react(connection, ref, params):
     authority = connection.authority
     if not ref.session_id or ref.session_id not in authority.sessions:
         raise AuthorityRefusal('not_found')
-    authorize(connection, ref, params, 'session:submit')
+    await authorize(connection, ref, params, 'session:submit')
     from gateway.session_ancillary import physical_target
     from gateway.session_persistence import authority_persistence
     from gateway.session_runtime_workers import tracked_write

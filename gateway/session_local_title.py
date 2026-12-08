@@ -33,7 +33,7 @@ async def resolve_titled_session(authority, actor, name, *, missing_ok=False):
     moved = handed_off_ref(authority, tip.session_id)
     try:
         if moved is not None:
-            authority.authorize(actor, moved, 'session:read')
+            await authority.authorize_async(actor, moved, 'session:read')
             return moved
         from gateway.session_local_migration import resolve_local_target
         ref = await resolve_local_target(authority, actor, tip.session_id)

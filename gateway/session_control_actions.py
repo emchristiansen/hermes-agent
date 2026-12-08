@@ -43,7 +43,7 @@ async def _subgoal(connection, ref, params, action, args):
     from gateway.session_busy_controls import authorize
     from gateway.session_local import authorize_local_source
     authority = connection.authority
-    authorize(connection, ref, params, 'session:control')
+    await authorize(connection, ref, params, 'session:control')
     live = authority.sessions[ref.session_id]
     if authorize_local_source(authority.runner, live.source) is not True:
         raise AuthorityRefusal('permission_denied')

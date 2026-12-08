@@ -1,4 +1,5 @@
 """A multiplexed secondary profile's delete retires routing under one owner (#138826)."""
+import threading
 import asyncio
 from datetime import UTC, datetime
 from types import SimpleNamespace
@@ -149,7 +150,8 @@ def test_a_failed_shared_fence_fails_the_canonical_delete_not_the_prune(monkeypa
 
     def broken(ids, **_):
         raise OSError('disk gone')
-    store = SimpleNamespace(retire_runtime_sessions=lambda ids: None, fence_retired_routes=broken,
+    store = SimpleNamespace(_candidate_gate=threading.RLock(), retire_runtime_sessions=lambda ids: None,
+                            fence_retired_routes=broken,
                             _routing_persistence=SimpleNamespace(scope='/launch'))
     authority = SimpleNamespace(runner=SimpleNamespace(session_store=store), profile_id='p',
                                 persistence=SimpleNamespace(scope='/secondary'), sessions={})

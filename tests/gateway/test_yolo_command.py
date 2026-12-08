@@ -1,5 +1,6 @@
 """Tests for gateway /yolo session scoping."""
 
+from unittest.mock import AsyncMock
 import os
 
 import pytest
@@ -142,7 +143,7 @@ async def test_owner_yolo_off_is_not_revived_by_the_persisted_restore(tmp_path):
     event = _make_event("chat-a")
     key = runner._session_key_for_source(event.source)
     await runner._handle_yolo_command(event)
-    authority = SimpleNamespace(authorize=lambda *_a: None, profile_id=str(tmp_path), runner=runner,
+    authority = SimpleNamespace(authorize_async=AsyncMock(), profile_id=str(tmp_path), runner=runner,
                                 sessions={"sid": SimpleNamespace(route=key, source=event.source)})
     connection, ref = SimpleNamespace(actor="a", authority=authority), SimpleNamespace(session_id="sid")
 

@@ -141,6 +141,23 @@ def _apply_to_held_row(data: dict, mutate) -> Optional[dict]:
     return _with_platform({**data, **entry.to_dict()}, data["origin"]["platform"])
 
 
+@contextlib.asynccontextmanager
+async def candidate_turn(store):
+    """Wait in a worker, then claim the gate for one synchronous owner-loop publication."""
+    gate = store._candidate_gate
+
+    def wait():
+        with gate:
+            pass
+
+    while not gate.acquire(blocking=False):
+        await asyncio.to_thread(wait)
+    try:
+        yield
+    finally:
+        gate.release()
+
+
 class SessionPersistenceMixin:
     """SessionStore storage plumbing: storage interface handle resolution and routing-index load/save."""
 

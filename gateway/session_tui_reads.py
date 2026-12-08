@@ -142,7 +142,7 @@ async def context_breakdown(connection, ref, params) -> dict:
     from persistence.core.errors import AuthorityRefusal
     if set(params) - {'session_id', 'profile'} or not isinstance(ref.session_id, str) or not ref.session_id:
         raise AuthorityRefusal('invalid_params')
-    authorize(connection, ref, params, 'session:read')
+    await authorize(connection, ref, params, 'session:read')
     authority = connection.authority
     live = authority.sessions.get(ref.session_id)
     if live is None:

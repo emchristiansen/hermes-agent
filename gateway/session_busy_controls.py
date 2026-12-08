@@ -15,8 +15,8 @@ def handlers(connection):
     }
 
 
-def authorize(connection, ref, params, capability):
-    connection.authority.authorize(connection.actor, ref, capability)
+async def authorize(connection, ref, params, capability):
+    await connection.authority.authorize_async(connection.actor, ref, capability)
     # The contract's ``profile`` is nullable; null means this owner, as an omitted key does.
     if params.get('profile') is not None:
         from hermes_cli.profiles import profile_matches_home
@@ -35,17 +35,17 @@ async def busy_config(connection, ref, params, *, write=False):
         raise AuthorityRefusal('use_session_mutation_model')
     allowed = {'session_id', 'profile', 'key'} | ({'value'} if write else set())
     if params.get('key') == 'verbose' and not set(params) - allowed and ref.session_id:
-        return verbose_config(connection, ref, params, write)
+        return await verbose_config(connection, ref, params, write)
     if params.get('key') == 'show_reasoning' and not set(params) - allowed and ref.session_id:
-        return show_reasoning_config(connection, ref, params, write)
+        return await show_reasoning_config(connection, ref, params, write)
     if params.get('key') == 'service_tier' and write and not set(params) - allowed and ref.session_id:
-        return service_tier_config(connection, ref, params)
+        return await service_tier_config(connection, ref, params)
     if params.get('key') == 'yolo' and not set(params) - allowed and ref.session_id:
         return await yolo_config(connection, ref, params, write)
     if (set(params) - allowed or not ref.session_id or params.get('key') != 'busy'
             or (write and params.get('value') not in ('interrupt', 'steer', 'queue'))):
         raise AuthorityRefusal('invalid_params')
-    authorize(connection, ref, params, 'session:control' if write else 'session:read')
+    await authorize(connection, ref, params, 'session:control' if write else 'session:read')
     authority = connection.authority
     live = authority.sessions[ref.session_id]
     if write:
@@ -60,13 +60,13 @@ async def busy_config(connection, ref, params, *, write=False):
 _VERBOSE_CYCLE = ('off', 'new', 'all', 'verbose')
 
 
-def verbose_config(connection, ref, params, write):
+async def verbose_config(connection, ref, params, write):
     """Session-scoped /verbose: the tool-progress mode the next tool events of
     this session render with (read by TurnRunner), like busy never a settings write."""
     value = params.get('value')
     if write and value not in (*_VERBOSE_CYCLE, 'cycle'):
         raise AuthorityRefusal('invalid_params')
-    authorize(connection, ref, params, 'session:control' if write else 'session:read')
+    await authorize(connection, ref, params, 'session:control' if write else 'session:read')
     live = connection.authority.sessions[ref.session_id]
     current = getattr(live, 'tool_progress_mode', None) or 'all'
     if write:
@@ -75,7 +75,7 @@ def verbose_config(connection, ref, params, write):
     return {'key': 'verbose', 'value': current, 'scope': 'session'}
 
 
-def show_reasoning_config(connection, ref, params, write):
+async def show_reasoning_config(connection, ref, params, write):
     """Session-scoped reasoning display (the classic CLI's ``/reasoning show|hide`` and verbose
     reasoning): whether a local-viewer turn of this session streams ``reasoning.delta``. Unset, it
     reports the launch default the turn uses. Never a settings write."""
@@ -83,7 +83,7 @@ def show_reasoning_config(connection, ref, params, write):
     word = str(value).strip().lower()
     if write and word not in _YOLO_WORDS:
         raise AuthorityRefusal('invalid_params')
-    authorize(connection, ref, params, 'session:control' if write else 'session:read')
+    await authorize(connection, ref, params, 'session:control' if write else 'session:read')
     live = connection.authority.sessions[ref.session_id]
     if write:
         live.show_reasoning = _YOLO_WORDS[word]
@@ -96,7 +96,7 @@ def show_reasoning_config(connection, ref, params, write):
     return {'key': 'show_reasoning', 'value': '1' if shown is True else '0', 'scope': 'session'}
 
 
-def service_tier_config(connection, ref, params):
+async def service_tier_config(connection, ref, params):
     """Session-scoped ``/fast`` (the classic CLI's tier pick, ``normal`` clears to normal): the
     session's service-tier override the next turn's agent reads (``current_service_tier``), never a
     settings write. ``--global`` persistence stays the client's own config.yaml write."""
@@ -107,7 +107,7 @@ def service_tier_config(connection, ref, params):
         tier = None
     if tier is None:
         raise AuthorityRefusal('invalid_params')
-    authorize(connection, ref, params, 'session:control')
+    await authorize(connection, ref, params, 'session:control')
     live = connection.authority.sessions[ref.session_id]
     connection.authority.runner._set_session_service_tier_override(live.route, tier or None)
     from gateway.session_local import service_tier_fast
@@ -132,7 +132,7 @@ async def yolo_config(connection, ref, params, write):
     value = params.get('value')
     if write and value is not None and str(value).strip().lower() not in _YOLO_WORDS:
         raise AuthorityRefusal('invalid_params')
-    authorize(connection, ref, params, 'session:control' if write else 'session:read')
+    await authorize(connection, ref, params, 'session:control' if write else 'session:read')
     from gateway.session_policy import policy_for_source
     from tools.approval import is_session_yolo_enabled
     from tools.approval_yolo import restore_gateway_yolo, toggle_session_yolo
@@ -183,7 +183,7 @@ async def correct(connection, ref, params, *, verb):
             or not isinstance(params.get('text'), str) or not params['text'].strip()
             or type(params.get('execution_generation')) is not int):
         raise AuthorityRefusal('invalid_params')
-    authorize(connection, ref, params, 'session:control')
+    await authorize(connection, ref, params, 'session:control')
     # TUI-26: text typed during a running turn in Ink's interrupt/steer busy modes arrives here, not
     # at prompt.submit. A bare stop phrase in a LOCAL voice chat ends the chat and reaches no agent,
     # whatever generation is running.

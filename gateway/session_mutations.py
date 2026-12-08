@@ -38,7 +38,7 @@ def _authorize_import(authority, actor, ref, params):
     return tuple(item['session']['id'] for item in normalized)
 
 
-def _authorize_control(authority, actor, ref, params, owner=None):
+async def _authorize_control(authority, actor, ref, params, owner=None):
     """Control authorization; True when the session is cold history the write must claim. *owner* is
     ``_owner_ref``'s answer when the caller already resolved it (one read per mutation, not two)."""
     if actor.profile_id != authority.profile_id or ref.profile_id != authority.profile_id:
@@ -63,7 +63,7 @@ def _authorize_control(authority, actor, ref, params, owner=None):
             operation = params.get('operation')
             if operation in {'delete', 'archive', 'sidebar'}:
                 # The read gate mounts a cold row first, so the checks below see what it is.
-                authority.authorize(actor, ref, 'session:read')
+                await authority.authorize_async(actor, ref, 'session:read')
             from gateway.session_history_mount import is_history_mount
             if operation == 'delete':
                 from gateway.session_history_mount import require_history_leaf
@@ -71,7 +71,7 @@ def _authorize_control(authority, actor, ref, params, owner=None):
             if not (operation in {'delete', 'archive', 'sidebar'} and is_history_mount(authority.sessions[ref.session_id])):
                 # Stored history is read-only, but deleting it retires its own lineage only, and
                 # archiving or pinning it flags that lineage's rows only.
-                authority.authorize(actor, ref, 'session:control')
+                await authority.authorize_async(actor, ref, 'session:control')
     return cold_history
 
 
@@ -116,7 +116,7 @@ async def mutate_session(authority, actor, ref, params):
 async def _owned_mutation(authority, actor, ref, params):
     if (params.get('operation') in {*_POLICY, 'compress', 'reset', 'rewind'}
             and ref.session_id not in authority.sessions and 'request_id' in params):
-        _authorize_control(authority, actor, ref, params)
+        await _authorize_control(authority, actor, ref, params)
     owner = _owner_ref(authority, ref, params)
     live = authority.sessions.get(owner.session_id)
     if live is None:
@@ -162,7 +162,7 @@ async def _mutate_session(authority, actor, ref, params, *, commit_lock=None, ow
     if operation == 'import':
         imported_ids = _authorize_import(authority, actor, ref, params)
     else:
-        cold_history = _authorize_control(authority, actor, ref, params, owner)
+        cold_history = await _authorize_control(authority, actor, ref, params, owner)
     if operation == 'branch' and 'session:create' not in actor.capabilities:
         raise AuthorityRefusal('permission_denied')
     authority._require_admission_open()
@@ -393,10 +393,12 @@ async def _project_committed(authority, ref, operation, result):
         # per-session counters match cold recovery in this process too.
         from gateway.session import SessionEntry
         store = authority.runner.session_store
-        with store._candidate_gate, store._lock:
-            entry = SessionEntry.from_dict(authority_persistence(authority).bindings.receipt(ref.session_id).entry)
-            entry.origin = authority.sessions[ref.session_id].source
-            store._entries[entry.session_key] = entry
+        from gateway.session_persistence import candidate_turn
+        async with candidate_turn(store):
+            with store._lock:
+                entry = SessionEntry.from_dict(authority_persistence(authority).bindings.receipt(ref.session_id).entry)
+                entry.origin = authority.sessions[ref.session_id].source
+                store._entries[entry.session_key] = entry
 
 
 async def retire_live_sessions(authority, session_ids, *, require_fence=False):
@@ -407,7 +409,9 @@ async def retire_live_sessions(authority, session_ids, *, require_fence=False):
     store = getattr(authority.runner, 'session_store', None)
     fence_error = None
     if store is not None:
-        store.retire_runtime_sessions(session_ids)
+        from gateway.session_persistence import candidate_turn
+        async with candidate_turn(store):
+            store.retire_runtime_sessions(session_ids)
     from gateway.session_policy import release_launch_secrets, release_session_workspaces
     release_launch_secrets(authority, session_ids)
     release_session_workspaces(authority, session_ids)
