@@ -91,8 +91,8 @@ def schedule_adoption(authority, sid, receipt):
         try:
             await asyncio.to_thread(_adopt, authority, sid, receipt)
             if not getattr(authority, 'retiring', False):
-                from gateway.session_local_recovery import restore_local_session
-                restore_local_session(authority, sid)
+                from gateway.session_local_recovery import restore_local_session_async
+                await restore_local_session_async(authority, sid)
         except AuthorityRefusal as exc:
             logger.warning('Local session %s paused after its compression catch-up: %s', sid, exc.reason)
     pending[sid] = track_mutation(authority, adopt_then_publish())

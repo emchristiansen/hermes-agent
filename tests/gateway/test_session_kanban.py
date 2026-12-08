@@ -184,7 +184,7 @@ def test_claim_reclaimed_before_admission_marker_is_refused(tmp_path, monkeypatc
     config = {'model': {'default': 'loop-model', 'provider': 'custom'}, 'platform_toolsets': {'cli': ['terminal']}}
     monkeypatch.setattr('gateway.run._load_gateway_config', lambda: config)
     calls = []
-    def stage_local_session(authority, actor, params, **_trusted):
+    async def stage_local_session(authority, actor, params, **_trusted):
         # Another process reclaims the task while the owner session is being created.
         with closing(connect(board='owned')) as conn:
             kb.block_task(conn, task_id, reason='replace claim', expected_run_id=old.current_run_id)
@@ -192,7 +192,7 @@ def test_claim_reclaimed_before_admission_marker_is_refused(tmp_path, monkeypatc
             kb.claim_task(conn, task_id)
         # An exact retry's shape: the existing session's ref, so nothing is committed.
         return SimpleNamespace(session_id='owner-session', profile_id=str(tmp_path))
-    monkeypatch.setattr('gateway.session_local.stage_local_session', stage_local_session)
+    monkeypatch.setattr('gateway.session_local.stage_local_session_async', stage_local_session)
     async def submit(actor, submission, **kwargs):
         calls.append(('submit', submission))
     async def resume(ref, params):
@@ -239,7 +239,7 @@ def test_kanban_run_commits_the_new_session_off_the_owner_loop(tmp_path, monkeyp
     threads = {}
     commit_waiting, loop_served = threading.Event(), threading.Event()
 
-    def stage_local_session(authority, actor, params, **_trusted):
+    async def stage_local_session(authority, actor, params, **_trusted):
         threads['stage'] = threading.get_ident()
         return {'session_id': 'owner-session'}  # a new creation: committed, then published
 
@@ -256,7 +256,7 @@ def test_kanban_run_commits_the_new_session_off_the_owner_loop(tmp_path, monkeyp
         threads['publish'] = threading.get_ident()
         raise Published(sid)
 
-    monkeypatch.setattr('gateway.session_local.stage_local_session', stage_local_session)
+    monkeypatch.setattr('gateway.session_local.stage_local_session_async', stage_local_session)
     monkeypatch.setattr('gateway.session_local.commit_local_session', commit_local_session)
     monkeypatch.setattr('gateway.session_local_recovery.restore_local_session_async', restore_local_session_async)
 

@@ -97,8 +97,8 @@ def restore_retired(authority, session_id):
     if session_id in authority.sessions:
         return
     if session_id in authority.retired_local:
-        from gateway.session_local_recovery import restore_local_session
-        restore_local_session(authority, session_id)
+        from gateway.session_local_recovery import restore_loaded_local_session
+        restore_loaded_local_session(authority, session_id)
     else:
         from gateway.session_api import restore_api_session
         from persistence.core.errors import AuthorityRefusal

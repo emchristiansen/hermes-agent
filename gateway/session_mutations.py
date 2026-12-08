@@ -344,7 +344,7 @@ async def _project_result(authority, ref, live, params, result, editor_servers, 
             except Exception:  # health: allow BLE001 -- the move is committed: it must still publish
                 logger.warning('Session %s moved without dropping its terminal environment', ref.session_id,
                                exc_info=True)
-        _project_committed(authority, ref, operation, result)
+        await _project_committed(authority, ref, operation, result)
         if operation == 'delete':
             await retire_live_sessions(authority, result['deleted_ids'], require_fence=True)
     if live is not None:
@@ -356,7 +356,7 @@ async def _project_result(authority, ref, live, params, result, editor_servers, 
             announce_tools_changed(live, ref.session_id, result)
 
 
-def _project_committed(authority, ref, operation, result):
+async def _project_committed(authority, ref, operation, result):
     """Publish a committed receipt's runtime projections (safe to repeat on exact retry)."""
     if operation in _POLICY:
         from gateway.session_local import publish_local_policy
@@ -381,11 +381,11 @@ def _project_committed(authority, ref, operation, result):
         authority.sessions[ref.session_id].event_stream.publish(
             ref.session_id, local_session_info(authority, ref), event_type='session.info')
     if operation == 'branch':
-        from gateway.session_local_recovery import restore_local_session
-        restore_local_session(authority, result['branched_session_id'])
+        from gateway.session_local_recovery import restore_local_session_async
+        await restore_local_session_async(authority, result['branched_session_id'])
     if operation in {'reset', 'compress'}:
-        from gateway.session_local_recovery import restore_local_session
-        restore_local_session(authority, ref.session_id)
+        from gateway.session_local_recovery import restore_local_session_async
+        await restore_local_session_async(authority, ref.session_id)
         # A session boundary, not a resource evict: memory providers get on_session_end first.
         evict = getattr(authority.runner, '_evict_cached_agent_at_boundary', None) or authority.runner._evict_cached_agent
         evict(authority.sessions[ref.session_id].route)

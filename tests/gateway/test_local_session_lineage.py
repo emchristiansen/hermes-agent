@@ -113,7 +113,7 @@ async def test_local_lineage_transitions_preserve_owner_or_roll_back(tmp_path, m
         finally:
             looked_up.set()
             reset = await pending
-    second.session_store._persist_routing_data(*older_snapshot)
+    await asyncio.to_thread(second.session_store._persist_routing_data, *older_snapshot)
     routing = db.routing.load_routing_entries(routing_scope=second.session_store._routing_scope())
     assert json.loads(routing[live.route])['session_id'] == reset.session_id
     assert reset.session_id != 'compressed'

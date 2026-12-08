@@ -119,7 +119,7 @@ async def test_yolo_survives_gateway_restart_and_dies_at_session_boundary(tmp_pa
     restore_session_yolo(key, second.session_store.get_or_create_session(event.source).yolo)
     assert is_session_yolo_enabled(key) is True
 
-    second._clear_session_boundary_security_state(key)
+    await second._clear_session_boundary_security_state(key)
     assert is_session_yolo_enabled(key) is False
     third = _runner()
     restore_session_yolo(key, third.session_store.get_or_create_session(event.source).yolo)

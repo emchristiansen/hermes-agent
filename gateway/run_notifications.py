@@ -906,9 +906,9 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
         Not transactional: a crash after acceptance can replay (at-least-once).
         """
         from gateway.session_detached import follow_detached_pin
-        from gateway.session_local_recovery import restore_completion_route
+        from gateway.session_local_recovery import restore_completion_route_async
         from gateway.wake import WakeNotAccepted, adapter_supports_push, admit_internal_event
-        restore_completion_route(self, str(evt.get("session_key") or ""))  # watch notices and heartbeats too
+        await restore_completion_route_async(self, str(evt.get("session_key") or ""))  # watch notices and heartbeats too
         queued, evt = evt, await follow_detached_pin(self, evt)  # the drain reads its verdict off *queued*
         source = await owned_offload(self, self._build_process_event_source, evt)
         if not source:
@@ -1282,12 +1282,12 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
     async def _deliver_completion_notification_scoped(
         self, synth_text: str, evt: dict, *, sibling_claims=(),
     ) -> Optional[bool]:
-        from gateway.session_local_recovery import restore_completion_route
+        from gateway.session_local_recovery import restore_completion_route_async
         from gateway.wake import WakeNotAccepted
         from tools.process_registry_notifications import should_surface_notification
         if not should_surface_notification(evt):
             return None  # Suppressed noise is terminal, not a consumed process result.
-        restore_completion_route(self, str(evt.get("session_key") or ""))
+        await restore_completion_route_async(self, str(evt.get("session_key") or ""))
         from gateway.session_detached import follow_detached_pin
         evt = await follow_detached_pin(self, evt)
         identity = self._completion_delivery_identity(evt)
@@ -1555,9 +1555,9 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
 
     async def _deliver_async_delegation_group_scoped(self, group: list[dict]) -> Optional[bool]:
         from gateway.run import _format_gateway_process_notification
-        from gateway.session_local_recovery import restore_completion_route
+        from gateway.session_local_recovery import restore_completion_route_async
         from tools.process_registry import process_registry as _pr
-        restore_completion_route(self, str(group[0].get("session_key") or ""))
+        await restore_completion_route_async(self, str(group[0].get("session_key") or ""))
         # API delivery does not start a model turn, so there is nothing to coalesce.
         # Keep each unit's stable identity with its row across partial delivery/retry.
         if group and group[0].get("origin_session_id"):
