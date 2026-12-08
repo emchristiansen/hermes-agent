@@ -382,3 +382,31 @@ async def test_candidate_wait_leaves_owner_loop_responsive(tmp_path, monkeypatch
         assert result == ref.session_id
         assert set(reader_threads) == {'prepare_local_session', '_stray_route_target'}
         assert threading.get_ident() not in reader_threads.values()
+
+
+@pytest.mark.asyncio
+async def test_attach_rechecks_route_after_history_read(tmp_path, monkeypatch):
+    from gateway import session_local_recovery as recovery
+    from persistence.core.errors import AuthorityRefusal
+    from tests.gateway.test_local_session_orphan_end import _viewer
+
+    authority, _ = await _owner(tmp_path, monkeypatch)
+    ref = _create(authority)
+    store = authority.runner.session_store
+    live = authority.sessions[ref.session_id]
+    foreign = 'foreign-with-history'
+    seed_session(authority.persistence, foreign, source='cli')
+    seed_messages(authority.persistence, foreign, {'role': 'user', 'content': 'foreign'})
+    read = recovery.display_rows
+
+    def read_then_switch(*args):
+        rows = read(*args)
+        with store._candidate_gate, store._lock:
+            store._entries[live.route].session_id = foreign
+        return rows
+
+    monkeypatch.setattr(recovery, 'display_rows', read_then_switch)
+    with pytest.raises(AuthorityRefusal, match='admission_conflict'):
+        await authority.attach(_viewer(authority).actor, ref)
+    assert not live.subscribers
+    assert store._entries[live.route].session_id == foreign

@@ -409,11 +409,12 @@ class SessionAuthority:
         skipped; for a viewer that pages the transcript itself (Desktop over REST).
         *replay_from*: ``(epoch, sequence)`` this connection's reconnect replay answered (SessionEvents.catch_up)."""
         await self.authorize_async(actor, ref, 'session:read')
-        from gateway.session_local_recovery import current_transcript_target, local_history, prepare_history, transcript_target_async
+        from gateway.session_local_recovery import (
+            current_transcript_target, local_history, prepare_history, validate_transcript_route,
+        )
         # The lineage read stays off the loop and the lock; without history the target is resolved under it.
         prepared = await prepare_history(self, ref) if history else None
-        if not history:
-            await transcript_target_async(self, ref)
+        await validate_transcript_route(self, ref)
         # A delete or eviction can land during that await: re-check, so it answers not_found, never a KeyError.
         await self.authorize_async(actor, ref, 'session:read')
         live = self.sessions[ref.session_id]

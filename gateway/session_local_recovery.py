@@ -354,10 +354,23 @@ def transcript_target(authority, ref):
     return authority.physical_target(ref)
 
 
+async def validate_transcript_route(authority, ref):
+    live = authority.sessions.get(ref.session_id)
+    if live is not None and live.source is not None and live.source.platform == Platform.LOCAL:
+        try:
+            await restore_local_session_async(authority, ref.session_id)
+        except AuthorityRefusal:
+            if await asyncio.to_thread(authority_persistence(authority).sessions.get, ref.session_id) is None:
+                raise AuthorityRefusal('not_found') from None
+            raise
+
+
 async def transcript_target_async(authority, ref):
-    live = authority.sessions[ref.session_id]
+    live = authority.sessions.get(ref.session_id)
+    if live is None:
+        raise AuthorityRefusal('not_found')
     if live.source is not None and live.source.platform == Platform.LOCAL:
-        await restore_local_session_async(authority, ref.session_id)
+        await validate_transcript_route(authority, ref)
         receipt = await asyncio.to_thread(authority_persistence(authority).bindings.receipt, ref.session_id)
         return receipt.current_target
     return authority.physical_target(ref)

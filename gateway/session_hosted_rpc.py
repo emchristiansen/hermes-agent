@@ -199,11 +199,12 @@ class HostedRoomAuthorityRPC:
                 await self._terminal(row, task, generation)
 
     async def _history(self, params):
-        from gateway.session_local_recovery import local_history, prepare_history
+        from gateway.session_local_recovery import local_history, prepare_history, validate_transcript_route
         # Authorize (restoring a cold room session) before the read names its live entry, and again after
         # the await (``_rows``): a delete in between answers not_found, never a KeyError.
         await self.authority.authorize_async(self.principal, self.ref, 'session:read')
         prepared = await prepare_history(self.authority, self.ref)
+        await validate_transcript_route(self.authority, self.ref)
         rows = await self._rows()
         history = self.authority.unless_deleted(
             self.ref, lambda: list(local_history(self.authority, self.ref, prepared)))
