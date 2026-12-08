@@ -62,6 +62,7 @@ from persistence.sqlite._state.dbfile import (
 from persistence.sqlite._state.repair import _claim_repair_attempt, preflight_db_writability, repair_state_db_schema
 from persistence.conversation.messages import ReadCheck
 from persistence.core.errors import CompressionInProgress, DeclarativeDrift
+from persistence.sqlite._state import checkpoint
 from sqlite_support import _on_disk_journal_mode, apply_database_pragmas, apply_wal_with_fallback
 from storage_errors import is_malformed_db_error, is_sqlite_lock_error
 from storage_user_copy import set_last_init_error
@@ -374,6 +375,8 @@ class StoreHolder:
         finally:
             del caller
         self._lock = threading.Lock()
+        self._checkpoint_guard = threading.Lock()
+        self._checkpoint_worker = None
         # Read-path split (WAL only): reads borrow from a BOUNDED read-only pool so they
         # never queue behind writer flushes on self._lock (see _read_ctx); unbounded
         # per-thread connections pinned fds for the process lifetime and hit EMFILE.
@@ -437,6 +440,7 @@ class StoreHolder:
                     self._retire_connection = _prepare_connection_retirement()
                 self._open_writer()
             self._record_db_file_identity()
+            self._start_checkpointer()
             initialization_complete = True
         except Exception as exc:
             # Surface WHY via /resume and friends; callers keep their ``_session_db = None`` path. A browse open
@@ -594,7 +598,11 @@ class StoreHolder:
             # Existing WAL/SHM files may predate the main-file hardening;
             # normalize any sidecars that became visible during WAL setup.
             _secure_state_db_files(self.db_path)
+            if self._wal_active:
+                conn.execute(f"PRAGMA cache_size={-checkpoint.WRITER_CACHE_KIB}")
             apply_database_pragmas(conn, db_label="state.db")
+            if self._wal_active:
+                conn.execute("PRAGMA wal_autocheckpoint=0")
             conn.execute("PRAGMA foreign_keys=ON")
         except BaseException:
             self._close_connection_quietly(conn)
@@ -868,6 +876,7 @@ class StoreHolder:
             ) from exc
         if self._wal_active:  # a reopened writer is a live generation holder like the first open
             self._wal_lock_guard = _lockguard.hold(self.db_path)
+            self._start_checkpointer()
 
     def _execute_write(  # health: allow CC -- lock retry, rollback and repair share one deadline
         self, fn: Callable[[sqlite3.Connection], T], patience_s: Optional[float] = None,
@@ -923,7 +932,7 @@ class StoreHolder:
                 # Success — periodic best-effort checkpoint + FTS merge.
                 self._write_count += 1
                 if self._write_count % self._CHECKPOINT_EVERY_N_WRITES == 0:
-                    self._try_wal_checkpoint()
+                    self._request_checkpoint()
                 if self._write_count % self._FTS_MERGE_EVERY_N_WRITES == 0:
                     _try_incremental_merge_fts(self)
                 return result
@@ -1046,7 +1055,7 @@ class StoreHolder:
 
     def _ensure_db_file_generation(self) -> None:
         """Mint a once-per-file generation stamp (state_meta + application_id). First opener wins (INSERT
-        OR IGNORE); application_id is written only while 0 so racers converge. PASSIVE checkpoint only.
+        OR IGNORE); application_id is written only while 0 so racers converge.
 
         See #45383.
         """
@@ -1079,10 +1088,6 @@ class StoreHolder:
                     current = (int(token[:8], 16) & 0x7FFFFFFF) or 1
                     self._conn.execute(f"PRAGMA application_id={current}")
                 self._db_file_application_id = current
-                try:
-                    self._conn.execute("PRAGMA wal_checkpoint(PASSIVE)")
-                except sqlite3.Error:
-                    pass
         except sqlite3.Error as exc:
             logger.debug("state.db generation stamp skipped: %s", exc)
 
@@ -1367,26 +1372,28 @@ class StoreHolder:
             return "a deleted WAL generation (split-brain)"
         return None
 
-    def _try_wal_checkpoint(self) -> None:
-        """Best-effort PASSIVE WAL checkpoint; never raises. PASSIVE never blocks writers;
-        TRUNCATE corrupted B-trees on 65K+ page databases under exclusive-lock I/O pressure.
+    def _start_checkpointer(self):
+        if self._wal_active and not self.read_only:
+            self._checkpoint_worker = checkpoint.WalCheckpointer(self)
+            self._checkpoint_worker.thread.start()
 
-        Previous TRUNCATE strategy caused B-tree corruption on large databases (65K+ pages) due to the
-        exclusive-lock I/O pressure from checkpointing thousands of frames at once (issue #45383).
-        """
-        if self._quarantine_reason() is not None:
-            return
-        try:
-            with self._lock:
-                if self._conn is None:
-                    return  # closed underneath the timer: nothing to checkpoint, nothing to re-guard
-                if self._wal_lock_guard:
-                    _lockguard.hold(self.db_path, self._wal_lock_guard)  # a -shm minted after open
-                result = self._conn.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone()
-                if result and result[1] > 0:
-                    logger.debug("WAL checkpoint: %d/%d pages checkpointed", result[2], result[1])
-        except Exception as exc:  # health: allow BLE001 -- a failed checkpoint is logged; the write has committed
-            logger.warning("WAL checkpoint (PASSIVE) failed: %s", exc)
+    def _request_checkpoint(self):
+        worker = self._checkpoint_worker
+        if worker is not None:
+            worker.wake.set()
+
+    def _checkpoint_allowed(self):
+        if (self._conn is None or self.read_only or not self._wal_active or self._quarantine_reason()
+                or storage_corrupt_reason(self.db_path) or self._db_file_was_replaced()
+                or self._wal_generation_was_lost()):
+            return False
+        if self._wal_lock_guard:
+            _lockguard.hold(self.db_path, self._wal_lock_guard)
+        return True
+
+    def _try_wal_checkpoint(self):
+        with self._checkpoint_guard:
+            checkpoint.run_pass(self, None)
 
     def __enter__(self) -> "StoreHolder":
         """``with StoreHolder(path) as holder:`` closes on exit; owners must release deterministically.
@@ -1406,12 +1413,8 @@ class StoreHolder:
         return False  # never suppress the caller's exception
 
     def close(self):
-        """Drain queued token deltas, then a PASSIVE checkpoint on writable handles
-        (NOT TRUNCATE: a full WAL reset races the gateway's live writer, tearing
-        B-tree pages). A registry-shared instance RELEASES one refcount instead.
+        """Drain queued token deltas, retire background maintenance and close the holder.
 
-        Drains queued token deltas first (the background writer needs the connection). Read-only connections
-        never request a checkpoint. See #45383.
         When this instance is shared (opened via ``persistence.sqlite._registry.acquire``), ``close()`` RELEASES one
         refcount instead of tearing down the connection: the registry owns the lifecycle and only closes on
         the final release (#90837). This prevents one caller's close from tearing down the writer connection
@@ -1436,43 +1439,38 @@ class StoreHolder:
             self._read_conns_closed = True
         while self._evict_one_idle_read_conn():
             pass
-        with self._lock:
-            if self._conn:
-                generation_lost = not self.read_only and (
-                    self._db_wal_generation_lost
-                    or (bool(self._db_sidecar_identity) and self._wal_generation_was_lost())
-                )
-                # Loss is settled here, not at exit: the unlinked WAL inode dies with this process's
-                # last descriptor (the capture raises and the handle stays open when it fails).
-                retire_without_close = generation_lost and self._settle_lost_generation_locked()
-                quarantine_reason = None if generation_lost else self._quarantine_reason()
-                if quarantine_reason is not None:
-                    logger.warning(
-                        "Skipping the close-time WAL checkpoint for %s: this "
-                        "handle observed %s. Take a snapshot of state.db, -wal and -shm "
-                        "before restarting, then run `hermes sessions recover --source %s --inspect-only`.",
-                        self.db_path, quarantine_reason, self.db_path,
+        with self._checkpoint_guard:
+            conn = None
+            with self._lock:
+                if self._checkpoint_worker is not None:
+                    self._checkpoint_worker.stop()
+                    self._checkpoint_worker = None
+                if self._conn:
+                    generation_lost = not self.read_only and (
+                        self._db_wal_generation_lost
+                        or (bool(self._db_sidecar_identity) and self._wal_generation_was_lost())
                     )
-                elif not self.read_only and not generation_lost:  # PASSIVE, not TRUNCATE (see docstring)
-                    try:
-                        # Every cron run_agent opens+closes a transient store, so a TRUNCATE here fires
-                        # a full WAL reset many times/hour, racing the gateway's long-lived writer on large
-                        # WAL databases and tearing hot B-tree pages -- the #45383 corruption this class's
-                        # own periodic checkpoint was already made PASSIVE to avoid. TRUNCATE belongs only
-                        # on a sole-opener/quiescent connection.
-                        self._conn.execute("PRAGMA wal_checkpoint(PASSIVE)")
-                    except Exception as exc:  # health: allow BLE001 -- a failed checkpoint at close is logged and the close goes on
-                        logger.debug("WAL checkpoint (PASSIVE) at close failed: %s", exc)
-                _lockguard.release(self._wal_lock_guard)  # before the close: see release()
-                if retire_without_close:
-                    self._pin_connection(self._conn)
-                    self._conn = None
-                else:
-                    conn, self._conn = self._conn, None
-                    self._close_connection_quietly(conn)
-                    # Only a clean close ends the generation; retain the recorded
-                    # identity when retiring an unsafe handle.
-                    self._db_sidecar_identity = {}
+                    # Loss is settled here, not at exit: the unlinked WAL inode dies with this process's
+                    # last descriptor (the capture raises and the handle stays open when it fails).
+                    retire_without_close = generation_lost and self._settle_lost_generation_locked()
+                    quarantine_reason = None if generation_lost else self._quarantine_reason()
+                    if quarantine_reason is not None:
+                        logger.warning(
+                            "Skipping the close-time WAL checkpoint for %s: this "
+                            "handle observed %s. Take a snapshot of state.db, -wal and -shm "
+                            "before restarting, then run `hermes sessions recover --source %s --inspect-only`.",
+                            self.db_path, quarantine_reason, self.db_path,
+                        )
+                    _lockguard.release(self._wal_lock_guard)  # before the close: see release()
+                    if retire_without_close:
+                        self._pin_connection(self._conn)
+                        self._conn = None
+                    else:
+                        conn, self._conn = self._conn, None
+                        # Only a clean close ends the generation; retain the recorded
+                        # identity when retiring an unsafe handle.
+                        self._db_sidecar_identity = {}
+            self._close_connection_quietly(conn)
         self._read_budget.unregister(self)  # idempotent: a never-registered (failed-init) handle is a no-op
         _mark_close_settled(self)
 
