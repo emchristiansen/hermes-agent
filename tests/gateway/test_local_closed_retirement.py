@@ -138,7 +138,7 @@ async def test_retired_session_is_forgotten_by_delete_and_prune(tmp_path, monkey
                                what="the closed session to leave memory")
         local = runner._delivery_adapter_for(type("S", (), {"platform": Platform.LOCAL})())
         assert ref.session_id in local.sources and ref.session_id in local.policies
-        retire_live_sessions(authority, [ref.session_id])  # the bulk prune's path: no restore first
+        await retire_live_sessions(authority, [ref.session_id])  # the bulk prune's path: no restore first
         assert ref.session_id not in local.sources
         assert ref.session_id not in local.policies
         assert ref.session_id not in authority.launch_sources

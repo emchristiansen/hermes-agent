@@ -1,6 +1,8 @@
 """Authority-side title selection: main's classic rule, without leaking foreign titles."""
 from types import SimpleNamespace
 
+import asyncio
+
 import pytest
 
 from gateway.config import Platform
@@ -43,7 +45,7 @@ def test_title_resolves_like_classic_cli_and_never_confirms_foreign_titles(tmp_p
         human = SessionActor('human', 'owned', frozenset({'session:read'}), 'viewer')
 
         def resolve(title):
-            return resolve_titled_session(authority, human, title).session_id
+            return asyncio.run(resolve_titled_session(authority, human, title)).session_id
         # Latest "<title> #N" continuation wins over the bare title (classic lineage rule).
         assert resolve('thread') == 'local-a2'
         assert resolve('thread #2') == 'local-a2'
@@ -52,7 +54,7 @@ def test_title_resolves_like_classic_cli_and_never_confirms_foreign_titles(tmp_p
         for foreign in ('private', 'telegram thread', 'nope'):
             with pytest.raises(AuthorityRefusal, match='not_found'):
                 resolve(foreign)
-        assert resolve_titled_session(authority, human, 'nope', missing_ok=True) is None
+        assert asyncio.run(resolve_titled_session(authority, human, 'nope', missing_ok=True)) is None
         with pytest.raises(AuthorityRefusal, match='invalid_params'):
             resolve('')
 
@@ -64,7 +66,7 @@ def test_resolve_titled_session_skips_deliberately_archived_bot_chat(tmp_path):
         assert db.sessions.set_hidden('local-retired', True)
         _write_sql(db, 'UPDATE sessions SET archived = 1, auto_archived = 0 WHERE id = ?', ('local-retired',))
         human = SessionActor('human', 'owned', frozenset({'session:read'}), 'viewer')
-        assert resolve_titled_session(authority, human, 'Bot Chat', missing_ok=True) is None
+        assert asyncio.run(resolve_titled_session(authority, human, 'Bot Chat', missing_ok=True)) is None
 
 
 def test_resolve_titled_session_finds_recoverable_auto_archived_bot_chat(tmp_path):
@@ -75,6 +77,6 @@ def test_resolve_titled_session_finds_recoverable_auto_archived_bot_chat(tmp_pat
         db.sessions.end('local-reaped', 'ws_orphan_reap')
         _write_sql(db, 'UPDATE sessions SET archived = 1 WHERE id = ?', ('local-reaped',))  # pre-#139779 reaper state
         human = SessionActor('human', 'owned', frozenset({'session:read'}), 'viewer')
-        ref = resolve_titled_session(authority, human, 'Bot Chat', missing_ok=True)
+        ref = asyncio.run(resolve_titled_session(authority, human, 'Bot Chat', missing_ok=True))
         assert ref is not None
         assert ref.session_id == 'local-reaped'

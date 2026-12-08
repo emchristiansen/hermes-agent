@@ -320,11 +320,12 @@ async def test_closing_or_deleting_a_superseded_row_leaves_the_successor_route_a
     cold, _successor = await _superseded(tmp_path)
     cold.authority.authorize(cold.actor, _ref('old'), 'session:read')
     touched = []
-    monkeypatch.setattr(delegation, 'interrupt_for_session', lambda **kw: touched.append(('interrupt', kw)))
+    from unittest.mock import AsyncMock
+    monkeypatch.setattr(delegation, 'interrupt_gateway_session', AsyncMock(side_effect=lambda **kw: touched.append(('interrupt', kw))))
     monkeypatch.setattr(delegation, 'refuse_for_session', lambda *a, **kw: touched.append(('refuse', kw)))
     cold.authority.runner._evict_cached_agent = lambda key, **kw: touched.append(('evict', key))
     await close_viewer_session(cold.authority, 'old', 'tui_close')
-    retire_live_sessions(cold.authority, ['old'])
+    await retire_live_sessions(cold.authority, ['old'])
     # Teknium's ruling: the row acts on its own detached key, never the successor's route.
     keys = {kw.get('session_key') if kind != 'evict' else kw for kind, kw in touched}
     assert keys == {'agent:main:detached:old'}, touched

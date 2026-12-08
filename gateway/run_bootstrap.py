@@ -958,6 +958,9 @@ async def _start_gateway_runtime(config: Optional[GatewayConfig] = None, replace
             runner = GatewayRunner(resolved_config)
         finally:
             unpin_launch_store(_launch_store_pin)
+        from persistence.sqlite._state.write import register_gateway_loop
+        loop = asyncio.get_running_loop()
+        register_gateway_loop(loop)
         await initialize_gateway_runtime(runner)
         # Multiplex: swap the launch-home file handlers for per-profile routers so each profile's records
         # land in its own logs/. Must run after the runner resolved (possibly None) config and setup_logging.
@@ -974,8 +977,6 @@ async def _start_gateway_runtime(config: Optional[GatewayConfig] = None, replace
             runner, _signal_initiated_shutdown)
 
         restart_signal_handler = _start_gateway_make_restart_signal_handler(runner)
-
-        loop = asyncio.get_running_loop()
 
         # Swallow transient network errors from background tasks; one unhandled httpx error would kill us.
         # Issues #31066 / #31110: an unhandled ``telegram.error.TimedOut`` (or peer NetworkError / httpx

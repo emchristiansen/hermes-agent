@@ -12,7 +12,7 @@ import threading
 
 import pytest
 
-from agent.runtime_session_store import receipt_budget_s
+from agent.runtime_session_store import OWNER_DIAL_PATIENCE_S
 from tests.gateway.fixtures.local_recovery_probe import daemon, rpc, websocket
 from tests.gateway.test_worker_agent_execution import Model
 
@@ -69,8 +69,8 @@ def test_rotated_agent_survives_owner_kill_and_explicit_adoption(tmp_path):
                 owner.wait(timeout=10)
                 send('outage')
                 # Fork 9a365ad716 (runs 440-446): the worker redials the unreachable owner, before sending,
-                # for receipt_budget_s(); only then does the outage mutation fail and stay journalled.
-                wait_file(outage, patience=receipt_budget_s() + 40)
+                # for OWNER_DIAL_PATIENCE_S; only then does the outage mutation fail and stay journalled.
+                wait_file(outage, patience=OWNER_DIAL_PATIENCE_S + 40)
             with daemon(root, home, env, barrier=False):
                 send('adopt')
                 worker.wait(timeout=60)

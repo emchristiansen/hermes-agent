@@ -44,7 +44,7 @@ async def _admit_local_delivery(authority, chat_id, text, metadata):
     from gateway.config import Platform
     from gateway.session_authorities import owner_scope
     from gateway.session_automation import admit_route_wake
-    from gateway.session_local_recovery import local_adapter_map, restore_local_session
+    from gateway.session_local_recovery import local_adapter_map, restore_local_session_async
     from gateway.session_route_recovery import mountable, restore_routed_session
     with owner_scope(authority):
         live = authority.sessions.get(chat_id)
@@ -53,7 +53,7 @@ async def _admit_local_delivery(authority, chat_id, text, metadata):
             # not mounted (a restart): it mounts off the chat, or on it when the chat names it again.
             restore_routed_session(authority, chat_id)
         elif live is None or live.source is None or live.source.platform == Platform.LOCAL:
-            restore_local_session(authority, chat_id)  # a chat closed before this fire, as for completions
+            await restore_local_session_async(authority, chat_id)  # a chat closed before this fire, as for completions
         source = authority.sessions[chat_id].source
         # Off the chat its app viewers take it (as a note); back on the chat (its /resume) it is that
         # conversation's own turn there.
@@ -103,10 +103,10 @@ def _actor(authority, actor):
     return SessionActor(CRON_PRINCIPAL_ID, authority.profile_id, actor.capabilities, actor.transport_id)
 
 
-def _create(authority, actor, params):
+async def _create(authority, actor, params):
     from cron.jobs import get_job
     from persistence.authority.bindings import local_session_id
-    from gateway.session_local_recovery import restore_local_session
+    from gateway.session_local_recovery import restore_local_session_async
     from gateway.session_policy import build_policy, bind_launch_key
     from gateway.run import _load_gateway_config
     from cron.scheduler import _load_cron_job_config
@@ -123,7 +123,7 @@ def _create(authority, actor, params):
     execution_id, request_id = request_id, cron_request_id(jid, request_id)
     sid = local_session_id(authority.profile_id, actor.subject, request_id)
     if authority_persistence(authority).sessions.get(sid) is not None:
-        return restore_local_session(authority, sid), request_id
+        return await restore_local_session_async(authority, sid), request_id
     if ':' in execution_id:
         # Fresh admissions only: ``cron:<job>:<execution>`` then splits at its one ``:`` after the
         # job. Ledger ids are hex, so only a hand-made id has one; an identity admitted before this
@@ -182,8 +182,8 @@ async def operation(authority, name, params, actor=None):
         if row is None:
             return {'status': 'missing', 'result': None}
         state = await operation(authority, 'status', {'session_id': sid, 'admission_id': row.admission_id}, actor)
-        from gateway.session_local_recovery import restore_local_session
-        restore_local_session(authority, sid)
+        from gateway.session_local_recovery import restore_local_session_async
+        await restore_local_session_async(authority, sid)
         from gateway.config import Platform
         from gateway.session_local_recovery import local_adapter_map
         policy = local_adapter_map(authority)[Platform.LOCAL].policies[sid]
@@ -199,16 +199,16 @@ async def operation(authority, name, params, actor=None):
         from gateway.session_authorities import owner_scope
         # The job id, jobs file and gateway config belong to the OWNING profile.
         with owner_scope(authority):
-            ref, request_id = _create(authority, actor, params)
+            ref, request_id = await _create(authority, actor, params)
         from functools import partial
         from gateway.session_runtime_workers import tracked_write
         if isinstance(ref, dict):
             # The creation commit waits on the writer off the owner loop, like session.create (N50).
             from gateway.session_local import commit_local_session
-            from gateway.session_local_recovery import restore_local_session
+            from gateway.session_local_recovery import restore_local_session_async
             await tracked_write(authority, partial(
                 commit_local_session, authority_persistence(authority), epoch=authority.epoch, receipt=ref))
-            ref = restore_local_session(authority, ref['session_id'])
+            ref = await restore_local_session_async(authority, ref['session_id'])
         from gateway.session_authority import admission_row
         store = authority_persistence(authority)
         receipt = await tracked_write(authority, lambda: admission_row(store.admissions.admit(

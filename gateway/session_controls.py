@@ -546,8 +546,8 @@ class AuthorityConnection:
             return await self._create(params, title)
 
     async def _create(self, params, title):
-        from gateway.session_local import commit_local_session, stage_local_session, staged_creation_follows
-        from gateway.session_local_recovery import restore_local_session
+        from gateway.session_local import commit_local_session, stage_local_session_async, staged_creation_follows
+        from gateway.session_local_recovery import restore_local_session_async
         from gateway.session_local_title import resolve_titled_session, title_new_session
         from gateway.session_policy import BYPASS_FIELDS
         from gateway.session_runtime_workers import tracked_write
@@ -557,7 +557,7 @@ class AuthorityConnection:
         hidden = params.pop('hidden', False)
         if type(hidden) is not bool:
             raise AuthorityRefusal('invalid_params', field='hidden', detail='must be a boolean')
-        ref = title and resolve_titled_session(self.authority, self.actor, title, missing_ok=True)
+        ref = title and await resolve_titled_session(self.authority, self.actor, title, missing_ok=True)
         if (not ref and title == 'Bot Chat'
                 and not any(params.get(name) is True for name in BYPASS_FIELDS)
                 and staged_creation_follows(self.authority, self.actor, params.get('request_id'))):
@@ -577,7 +577,7 @@ class AuthorityConnection:
                 if store.sessions.get(sid) is None:
                     skills_prompt = await asyncio.to_thread(render_launch_skills, params, sid)
             # Host-bound client values apply only over the gateway's own ticketed attach (run_api).
-            ref = stage_local_session(self.authority, self.actor, params, skills_prompt=skills_prompt,
+            ref = await stage_local_session_async(self.authority, self.actor, params, skills_prompt=skills_prompt,
                                       client_local=self.native_owner,
                                       desktop_local=getattr(self.transport, 'desktop_local', False))
             if isinstance(ref, dict):
@@ -586,7 +586,7 @@ class AuthorityConnection:
                 receipt = ref
                 await tracked_write(self.authority, partial(
                     commit_local_session, store, epoch=self.authority.epoch, receipt=receipt))
-                ref = restore_local_session(self.authority, receipt['session_id'])
+                ref = await restore_local_session_async(self.authority, receipt['session_id'])
             # `--accept-hooks`: record this launch's consent; ``resume`` below registers the hooks.
             if params.get('accept_hooks') is True:
                 from gateway.session_policy import accept_launch_hooks, restore_policy
@@ -651,7 +651,7 @@ class AuthorityConnection:
             # A deliberately archived Bot Chat is skipped inside sessions.get_by_title /
             # resolve_by_title (#139779); recoverable auto-archives still resolve.
             from gateway.session_local_title import resolve_titled_session
-            found = resolve_titled_session(self.authority, self.actor, params['title'], missing_ok=True)
+            found = await resolve_titled_session(self.authority, self.actor, params['title'], missing_ok=True)
             if found is None:
                 return {'sessions': [], 'scope': 'stored'}
             store = authority_persistence(self.authority)
@@ -696,10 +696,10 @@ class AuthorityConnection:
             # Bare `-c` / `--resume latest`: the most recent session of that surface family the
             # actor may read (workspace first), resolved by the owner like a title.
             from gateway.session_local_title import resolve_latest_session
-            ref = resolve_latest_session(self.authority, self.actor, params['latest'], params.get('workspace'))
+            ref = await resolve_latest_session(self.authority, self.actor, params['latest'], params.get('workspace'))
         elif 'title' in params:
             from gateway.session_local_title import resolve_titled_session
-            ref = resolve_titled_session(self.authority, self.actor, params['title'])
+            ref = await resolve_titled_session(self.authority, self.actor, params['title'])
         else:
             # The TUI exit hint abbreviates canonical local IDs to ``local-`` plus 16 hex
             # characters. Resolve only that family before authorization so a unique hint reaches
@@ -721,7 +721,7 @@ class AuthorityConnection:
             # after list_sessions projects the tip (#139306).
             if row and (row.source in LEGACY_LOCAL_SOURCES | {Platform.LOCAL.value}
                         or adopts_client_history(self.authority, self.actor, row)):
-                ref = resolve_local_target(self.authority, self.actor, store.lineage.tip(ref.session_id))
+                ref = await resolve_local_target(self.authority, self.actor, store.lineage.tip(ref.session_id))
             elif row:
                 # A messaging compression continuation attaches to its lineage root, the session
                 # its lane's turns stream to; the reply names that root.

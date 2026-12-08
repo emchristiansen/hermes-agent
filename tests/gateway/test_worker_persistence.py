@@ -9,7 +9,7 @@ import sys
 
 import pytest
 
-from agent.runtime_session_store import receipt_budget_s
+from agent.runtime_session_store import OWNER_DIAL_PATIENCE_S
 from tests.gateway.fixtures.local_recovery_probe import daemon, rpc, websocket
 
 
@@ -61,8 +61,8 @@ def test_worker_survives_owner_restart_without_repeating_tool(tmp_path):
                     assert db.execute('SELECT input_tokens FROM sessions WHERE id=?', (sid,)).fetchone()[0] == 11
                 owner.kill(); owner.wait(timeout=10)
                 # Fork 9a365ad716 (runs 440-446): a worker redials an owner it cannot reach, before sending,
-                # for receipt_budget_s(); only then does the outage write fail and stay journalled.
-                outage = command('outage', _patience=receipt_budget_s() + 30)
+                # for OWNER_DIAL_PATIENCE_S; only then does the outage write fail and stay journalled.
+                outage = command('outage', _patience=OWNER_DIAL_PATIENCE_S + 30)
                 assert outage['pending'] == 1 and outage['canonical_opens'] == []
             with daemon(root, home, env, barrier=False):
                 second = command('adopt')

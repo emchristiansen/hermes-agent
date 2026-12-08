@@ -1458,6 +1458,12 @@ def interrupt_for_session(
     """Signal running async delegations owned by ONE ending session to stop (any
     selector matches, see ``_session_records``). Returns how many."""
     targets = _session_records(_ACTIVE_STATES, session_key, origin_ui_session_id, parent_session_id)
+    _supersede_session_resumes(session_key, origin_ui_session_id, parent_session_id, reason)
+    return _interrupt_records(
+        targets, "interrupt_for_session", reason, "Interrupted %d async delegation(s) for ending session (%s)")
+
+
+def _supersede_session_resumes(session_key, origin_ui_session_id, parent_session_id, reason):
     # Its children already waiting to resume must not wake up after the person stopped or closed it.
     from tools.delegate_tool_auto_resume import supersede_for_session
     try:
@@ -1465,6 +1471,21 @@ def interrupt_for_session(
                               parent_session_id=parent_session_id, reason=reason)
     except Exception:  # health: allow BLE001 -- the interrupt itself must still run
         logger.warning("could not cancel automatic resumes for an ending session", exc_info=True)
+
+
+async def interrupt_gateway_session(*, session_key, parent_session_id, reason):
+    """Snapshot the children before yielding and signal them even if the caller disconnects."""
+    import asyncio
+    targets = _session_records(_ACTIVE_STATES, session_key, "", parent_session_id)
+    write = asyncio.create_task(asyncio.to_thread(
+        _supersede_session_resumes, session_key, "", parent_session_id, reason))
+    try:
+        await asyncio.shield(write)
+    except asyncio.CancelledError:
+        await write
+        _interrupt_records(targets, "interrupt_for_session", reason,
+                           "Interrupted %d async delegation(s) for ending session (%s)")
+        raise
     return _interrupt_records(
         targets, "interrupt_for_session", reason, "Interrupted %d async delegation(s) for ending session (%s)")
 

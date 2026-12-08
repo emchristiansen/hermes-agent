@@ -178,7 +178,7 @@ async def _send_chunk(adapter: Any, chat_id: str, media: list, opened: list, met
             raise
     stale = adapter._metadata_thread_id(metadata)
     logger.warning("[%s] Thread %s not found for media group, retrying without message_thread_id", adapter.name, stale)
-    adapter._prune_stale_dm_topic_binding(chat_id, stale, metadata=metadata)
+    await asyncio.to_thread(adapter._prune_stale_dm_topic_binding, chat_id, stale, metadata=metadata)
     metadata = _without_thread(metadata)
     reset()
     await send(metadata)

@@ -57,13 +57,13 @@ async def _subgoal(connection, ref, params, action, args):
             raise AuthorityRefusal('goal_not_active', detail=t('gateway.subgoal.no_goal'))
         try:
             if action == 'subgoal.add':
-                added = mgr.add_subgoal(args['text'].strip())
+                added = await asyncio.to_thread(mgr.add_subgoal, args['text'].strip())
                 output = t('gateway.subgoal.added', index=len(mgr.state.subgoals), text=added)
             elif action == 'subgoal.remove':
-                removed = mgr.remove_subgoal(args['index'])
+                removed = await asyncio.to_thread(mgr.remove_subgoal, args['index'])
                 output = t('gateway.subgoal.removed', index=args['index'], text=removed)
             else:
-                count = mgr.clear_subgoals()
+                count = await asyncio.to_thread(mgr.clear_subgoals)
                 output = (t('gateway.subgoal.cleared_one' if count == 1 else 'gateway.subgoal.cleared_other', count=count)
                           if count else t('gateway.subgoal.none_to_clear'))
         except IndexError as exc:

@@ -869,7 +869,7 @@ class WebhookAdapter(BasePlatformAdapter):
         binding = getattr(event, '_webhook_receipt', None)
         if binding is not None:
             authority, receipt = binding
-            finalize_webhook(authority, receipt)
+            await asyncio.to_thread(finalize_webhook, authority, receipt)
 
     # --- Signature validation ---
 
@@ -1068,7 +1068,7 @@ class WebhookAdapter(BasePlatformAdapter):
                 return SendResult(success=False, error=f"{platform_name}:{chat_id} is not routed to profile {profile}")
             result = await adapter.send(chat_id, content, metadata={"thread_id": thread_id} if thread_id else None)
             if result.success:
-                self._mirror_delivery(platform_name, str(chat_id), content, delivery, thread_id)
+                await asyncio.to_thread(self._mirror_delivery, platform_name, str(chat_id), content, delivery, thread_id)
             return result
 
     def _delivery_config(self, profile: Optional[str]):

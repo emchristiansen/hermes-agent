@@ -344,7 +344,9 @@ async def _project_result(authority, ref, live, params, result, editor_servers, 
             except Exception:  # health: allow BLE001 -- the move is committed: it must still publish
                 logger.warning('Session %s moved without dropping its terminal environment', ref.session_id,
                                exc_info=True)
-        _project_committed(authority, ref, operation, result)
+        await _project_committed(authority, ref, operation, result)
+        if operation == 'delete':
+            await retire_live_sessions(authority, result['deleted_ids'], require_fence=True)
     if live is not None:
         if operation == 'rewind' and owns_projection:
             authority.runner._evict_cached_agent(live.route)
@@ -354,7 +356,7 @@ async def _project_result(authority, ref, live, params, result, editor_servers, 
             announce_tools_changed(live, ref.session_id, result)
 
 
-def _project_committed(authority, ref, operation, result):
+async def _project_committed(authority, ref, operation, result):
     """Publish a committed receipt's runtime projections (safe to repeat on exact retry)."""
     if operation in _POLICY:
         from gateway.session_local import publish_local_policy
@@ -379,11 +381,11 @@ def _project_committed(authority, ref, operation, result):
         authority.sessions[ref.session_id].event_stream.publish(
             ref.session_id, local_session_info(authority, ref), event_type='session.info')
     if operation == 'branch':
-        from gateway.session_local_recovery import restore_local_session
-        restore_local_session(authority, result['branched_session_id'])
+        from gateway.session_local_recovery import restore_local_session_async
+        await restore_local_session_async(authority, result['branched_session_id'])
     if operation in {'reset', 'compress'}:
-        from gateway.session_local_recovery import restore_local_session
-        restore_local_session(authority, ref.session_id)
+        from gateway.session_local_recovery import restore_local_session_async
+        await restore_local_session_async(authority, ref.session_id)
         # A session boundary, not a resource evict: memory providers get on_session_end first.
         evict = getattr(authority.runner, '_evict_cached_agent_at_boundary', None) or authority.runner._evict_cached_agent
         evict(authority.sessions[ref.session_id].route)
@@ -395,13 +397,9 @@ def _project_committed(authority, ref, operation, result):
             entry = SessionEntry.from_dict(authority_persistence(authority).bindings.receipt(ref.session_id).entry)
             entry.origin = authority.sessions[ref.session_id].source
             store._entries[entry.session_key] = entry
-    if operation == 'delete':
-        # Repeat local retirement on an exact retry too: publication may have
-        # failed after the transaction committed. Never repeat the event.
-        retire_live_sessions(authority, result['deleted_ids'], require_fence=True)
 
 
-def retire_live_sessions(authority, session_ids, *, require_fence=False):
+async def retire_live_sessions(authority, session_ids, *, require_fence=False):
     """Drop committed deletions from this owner's memory: routes, launch secrets, live sessions
     and their cached agents. Shared by canonical delete and the owner-run bulk prune.
     ``require_fence``: refuse ``storage_unavailable`` when the shared routing fence could not be
@@ -410,35 +408,6 @@ def retire_live_sessions(authority, session_ids, *, require_fence=False):
     fence_error = None
     if store is not None:
         store.retire_runtime_sessions(session_ids)
-        # The delete transaction fenced and dropped routes in the owning store; a multiplexed
-        # secondary's routes live in the launch home's shared index, so the store fences them
-        # there too (fences + drop in one transaction). Without the fence in THAT database a
-        # whole-index snapshot taken before this delete and saved after it restored the route
-        # (#138826). The fence is keyed by this profile's routing namespace, so the launch
-        # profile never takes it for its own deletion, and it ages out with a sweep's marker.
-        # A failure surfaces after the rest of the cleanup: an exact retry replays the
-        # committed receipt and repeats this fence.
-        routing = getattr(store, '_routing_persistence', None)
-        if session_ids and routing is not None and routing.scope != authority_persistence(authority).scope:
-            try:
-                from gateway.session import _session_key_namespace
-                registry = getattr(authority.runner, 'session_authorities', None)
-                profile = registry.profile_name(authority) if registry is not None else None
-                store.fence_retired_routes(
-                    session_ids, namespace=_session_key_namespace(profile).split(':', 1)[1],
-                    expiring=authority_persistence(authority).runtime.expiring_retirements(session_ids))
-            except Exception as exc:
-                logger.warning('could not fence shared routing rows for deleted sessions', exc_info=True)
-                fence_error = exc
-        # The dropped routes stay in sessions.json until the next full save, which an idle gateway
-        # may not make before a prune's fence ages out; the next start would then import them back.
-        # Strip them now, after the fences, whatever write_sessions_json says.
-        strip = getattr(store, 'strip_retired_mirror_routes', None)
-        if session_ids and callable(strip):
-            try:
-                strip(session_ids)
-            except Exception:
-                logger.warning('could not strip retired routes from sessions.json', exc_info=True)
     from gateway.session_policy import release_launch_secrets, release_session_workspaces
     release_launch_secrets(authority, session_ids)
     release_session_workspaces(authority, session_ids)
@@ -469,5 +438,41 @@ def retire_live_sessions(authority, session_ids, *, require_fence=False):
     release_editor_mcp(authority, session_ids)
     from gateway.session_worker_construct import release_session_prefill
     release_session_prefill(authority, session_ids)
+    if store is not None:
+        registry = getattr(authority.runner, 'session_authorities', None)
+        profile = registry.profile_name(authority) if registry is not None else None
+
+        def fence_and_strip():
+            fence_error = None
+            # The delete transaction fenced and dropped routes in the owning store; a multiplexed
+            # secondary's routes live in the launch home's shared index, so the store fences them
+            # there too (fences + drop in one transaction). Without the fence in THAT database a
+            # whole-index snapshot taken before this delete and saved after it restored the route
+            # (#138826). The fence is keyed by this profile's routing namespace, so the launch
+            # profile never takes it for its own deletion, and it ages out with a sweep's marker.
+            # A failure surfaces after the rest of the cleanup: an exact retry replays the
+            # committed receipt and repeats this fence.
+            routing = getattr(store, '_routing_persistence', None)
+            if session_ids and routing is not None and routing.scope != authority_persistence(authority).scope:
+                try:
+                    from gateway.session import _session_key_namespace
+                    store.fence_retired_routes(
+                        session_ids, namespace=_session_key_namespace(profile).split(':', 1)[1],
+                        expiring=authority_persistence(authority).runtime.expiring_retirements(session_ids))
+                except Exception as exc:
+                    logger.warning('could not fence shared routing rows for deleted sessions', exc_info=True)
+                    fence_error = exc
+            # The dropped routes stay in sessions.json until the next full save, which an idle gateway
+            # may not make before a prune's fence ages out; the next start would then import them back.
+            # Strip them now, after the fences, whatever write_sessions_json says.
+            strip = getattr(store, 'strip_retired_mirror_routes', None)
+            if session_ids and callable(strip):
+                try:
+                    strip(session_ids)
+                except Exception:
+                    logger.warning('could not strip retired routes from sessions.json', exc_info=True)
+            return fence_error
+
+        fence_error = await asyncio.to_thread(fence_and_strip)
     if fence_error is not None and require_fence:
         raise AuthorityRefusal('storage_unavailable') from fence_error

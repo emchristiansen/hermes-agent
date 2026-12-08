@@ -441,6 +441,8 @@ async def handle_ws(ws: Any, *, auth_identity: dict | None = None, subprotocol: 
     """Run one WebSocket session. Wire-compatible with ``tui_gateway.entry``. *auth_identity* is the server-minted
     ``{user_id, provider}`` recorded at WS-upgrade auth, stored as ``WSTransport.auth_identity`` (the only identity
     authority for session ownership and relay authorship); callers that omit it (harnesses, embedded TUI child) get None."""
+    from persistence.sqlite._state.write import register_gateway_loop
+    register_gateway_loop(asyncio.get_running_loop())
     peer, transport = _ws_peer_label(ws), None
     authority_connection = None
     messages = parse_errors = dispatch_crashes = send_failures = 0
@@ -680,7 +682,7 @@ async def handle_ws(ws: Any, *, auth_identity: dict | None = None, subprotocol: 
         # Cross-backend liveness: a heartbeat row lets the startup orphan sweep tell "live but idle
         # backend" from "truly orphaned". Idempotent and once-per-process, like the orphan sweep (the
         # desktop app and web dashboard reach the agent via this sidecar, not entry.main()).
-        _start_backend_liveness()
+        await asyncio.to_thread(_start_backend_liveness)
         if not ready_ok:
             disconnect_reason = "ready_send_failed"
             send_failures += 1

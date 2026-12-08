@@ -324,15 +324,16 @@ class GatewayTurnHygieneMixin:
         except Exception as _werr:
             logger.warning("Failed to deliver %s to user: %s", what, _werr)
 
-    async def _hmwa_hygiene_record_failure_cooldown(self, hs, session_key, session_id, reason):
-        """Escalate the failure streak (off-loop) and persist the cooldown, when enabled."""
-        from gateway.run import _hygiene_cooldown_for_failure, _record_hygiene_cooldown
-        if hs.failure_cooldown_seconds < 0:
-            return
-        _hyg_cooldown = await asyncio.to_thread(
-            _hygiene_cooldown_for_failure, self, session_key, hs.failure_cooldown_seconds,
-        )
-        _record_hygiene_cooldown(self, session_id, _hyg_cooldown, reason)
+    def _hmwa_hygiene_record_failure_cooldown(self, hs, session_key, session_id, reason):
+        """Queue the durable failure and cooldown together, independent of the waiting turn."""
+        from gateway.run import _hygiene_cooldown_for_failure, _queue_hygiene_update, _record_hygiene_cooldown
+
+        async def record():
+            if hs.failure_cooldown_seconds >= 0:
+                cooldown = await _hygiene_cooldown_for_failure(self, session_key, hs.failure_cooldown_seconds)
+                await asyncio.to_thread(_record_hygiene_cooldown, self, session_id, cooldown, reason)
+
+        return _queue_hygiene_update(self, session_key, record())
 
     async def _hmwa_hygiene_on_turn_hold(self, attempt, hs, session_entry, session_key, source):
         """``except HygieneTurnHoldExceeded`` body: keep or cancel the worker's commit admission,
@@ -357,13 +358,13 @@ class GatewayTurnHygieneMixin:
             # ONLY if the worker ends without committing anything.
             _sid, _skey, _agent = session_entry.session_id, session_key, attempt.agent
 
-            def _hyg_adopt_or_space_retry(_fut, _gw=self, _sid=_sid, _skey=_skey, _agent=_agent):
+            async def _hyg_adopt_or_space_retry():
                 try:
-                    _exc = _fut.exception()
+                    await asyncio.shield(attempt.future)
                 except (asyncio.CancelledError, Exception):
                     _committed = False
                 else:
-                    _committed = _exc is None and (
+                    _committed = (
                         bool(getattr(_agent, "_last_compaction_in_place", False))
                         or getattr(_agent, "session_id", _sid) != _sid
                     )
@@ -374,19 +375,19 @@ class GatewayTurnHygieneMixin:
                         "commit boundary (#97963)", _sid,
                     )
                     try:
-                        _reset_hygiene_failure_streak(_gw, _skey)
+                        await _reset_hygiene_failure_streak(self, _skey)
                     except Exception as _rs_err:
                         logger.debug("hygiene streak reset after deferred adoption failed: %s", _rs_err)
                 else:
                     # Nothing to adopt (summary failed / fence refused / superseded): flat spacing so
                     # sustained traffic doesn't spawn and abandon a compressor every turn.
-                    _record_hygiene_cooldown(
-                        _gw, _sid, _HYGIENE_TURNHOLD_RETRY_SECONDS,
+                    await asyncio.to_thread(_record_hygiene_cooldown,
+                        self, _sid, _HYGIENE_TURNHOLD_RETRY_SECONDS,
                         "hygiene compression deferred: turn-hold budget expired and the "
                         "detached attempt did not commit",
                     )
 
-            attempt.future.add_done_callback(_hyg_adopt_or_space_retry)
+            self._track_task_in(self._deferred_agent_cleanup_tasks, asyncio.create_task(_hyg_adopt_or_space_retry()))
             _log_suffix = (
                 " — the watermark-fenced worker keeps its commit admission and the summary "
                 "will be adopted when it finishes"
@@ -396,7 +397,7 @@ class GatewayTurnHygieneMixin:
             if _adopted is not None:
                 return _adopted
             # Short flat retry-after, else every turn re-spawns, holds and cancels a compressor.
-            _record_hygiene_cooldown(
+            await asyncio.to_thread(_record_hygiene_cooldown,
                 self, session_entry.session_id, _HYGIENE_TURNHOLD_RETRY_SECONDS,
                 "hygiene compression deferred: turn-hold budget expired while the "
                 "summary was still streaming",
@@ -432,14 +433,14 @@ class GatewayTurnHygieneMixin:
         _adopted = await self._hmwa_hygiene_cancel_or_adopt(attempt, "session hygiene timeout")
         if _adopted is not None:
             return _adopted
-        await self._hmwa_hygiene_record_failure_cooldown(
+        await asyncio.shield(self._hmwa_hygiene_record_failure_cooldown(
             hs, session_key, session_entry.session_id,
             "session hygiene compression " + (
                 "cancelled at commit fence" if _hyg_fence_cancelled
                 else "total ceiling exhausted" if _hyg_total_exhausted
                 else "timed out with no output from the summary model"
             ),
-        )
+        ))
         self._hmwa_hygiene_stamp(
             attempt.agent,
             "session hygiene compression cancelled at commit fence" if _hyg_fence_cancelled
@@ -479,19 +480,13 @@ class GatewayTurnHygieneMixin:
         """``except BaseException`` body (caller re-raises): revoke commit admission BEFORE the host
         unwinds so the detached worker can never commit later, and record a cooldown — otherwise
         the next turn re-arms hygiene and waits up to 600s behind a fence that refuses again."""
-        from gateway.run import _hygiene_cooldown_for_failure, _record_hygiene_cooldown
         attempt.commit_fence.revoke_commit_admission()
         if not attempt.cleanup_deferred:
             self._hmwa_hygiene_defer_cleanup(attempt, "session hygiene unwind")
         if hs.failure_cooldown_seconds >= 0:
-            try:
-                _record_hygiene_cooldown(
-                    self, session_entry.session_id,
-                    _hygiene_cooldown_for_failure(self, session_key, hs.failure_cooldown_seconds),
-                    "session hygiene compression cancelled at commit fence",
-                )
-            except Exception as _cd_err:
-                logger.debug("hygiene unwind cooldown record failed: %s", _cd_err)
+            self._hmwa_hygiene_record_failure_cooldown(
+                hs, session_key, session_entry.session_id, "session hygiene compression cancelled at commit fence",
+            )
 
     async def _hmwa_hygiene_adopt_transcript(
         self, attempt, _compressed, history, plan, *, session_entry, source, _quick_key, run_generation,
@@ -608,13 +603,13 @@ class GatewayTurnHygieneMixin:
             msg_count=plan.msg_count, new_count=_new_count, approx_tokens=plan.approx_tokens,
             new_tokens=_new_tokens,
         ):
-            await asyncio.to_thread(_reset_hygiene_failure_streak, self, session_key)
+            await _reset_hygiene_failure_streak(self, session_key)
         if _hyg_aborted:
-            await self._hmwa_hygiene_record_failure_cooldown(
+            await asyncio.shield(self._hmwa_hygiene_record_failure_cooldown(
                 hs, session_key, session_entry.session_id,
                 "session hygiene compression cancelled at commit fence" if _hyg_fence_cancelled
                 else getattr(_comp, "_last_summary_error", None),
-            )
+            ))
             self._hmwa_hygiene_stamp(
                 attempt.agent, "session hygiene compression aborted",
                 "AGENT_COMPRESSION_COOLDOWN", "hygiene compression abort activity stamp failed",

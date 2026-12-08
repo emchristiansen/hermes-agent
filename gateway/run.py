@@ -116,7 +116,28 @@ _HYGIENE_COOLDOWN_MAX_SECONDS = 3600.0
 _HYGIENE_TURNHOLD_RETRY_SECONDS = 60.0
 
 
-def _hygiene_cooldown_for_failure(gateway, session_key: str, base_cooldown_seconds: float) -> float:
+def _queue_hygiene_update(gateway, session_key, operation):
+    """Keep a session's durable updates and loop-side publication in submission order."""
+    pending = getattr(gateway, "_hygiene_updates", None)
+    if pending is None:
+        pending = gateway._hygiene_updates = {}
+    previous = pending.get(session_key)
+
+    async def run():
+        try:
+            if previous is not None:
+                await asyncio.wait((previous,))
+            return await operation
+        finally:
+            if pending.get(session_key) is asyncio.current_task():
+                del pending[session_key]
+
+    task = pending[session_key] = asyncio.create_task(run())
+    GatewayRunner._track_deferred_agent_worker(gateway, task, None)
+    return task
+
+
+async def _hygiene_cooldown_for_failure(gateway, session_key: str, base_cooldown_seconds: float) -> float:
     """Bump the hygiene failure streak and return the escalated cooldown (x1/x3/x9 over base, clamped).
 
     Hygiene's per-run ``AIAgent`` is fresh, so the streak lives in SQLite keyed by rotation-stable session_key.
@@ -130,46 +151,47 @@ def _hygiene_cooldown_for_failure(gateway, session_key: str, base_cooldown_secon
     (#79624). The streak is mirrored to SQLite by rotation-stable ``session_key`` so it outlives both the
     per-run agent and gateway restarts; ``PersistentState`` keeps the hot in-process view.
     """
-    streak, state = 1, None
-    try:
-        state = gateway._session_state(session_key).persistent
-    except Exception as exc:
-        logger.debug("hygiene failure streak update failed: %s", exc)
+    streak = None
     store = getattr(gateway, "persistence", None)
     if store is not None:
         try:
-            streak = max(1, int(store.coordination.increment_hygiene_failure_streak(session_key=session_key)))
-            if state is not None:
-                state.hygiene_failure_streak = streak
+            recorded = await asyncio.to_thread(store.coordination.increment_hygiene_failure_streak, session_key=session_key)
+            streak = max(1, int(recorded))
         except Exception as exc:
             logger.debug("hygiene failure streak persist failed: %s", exc)
-            if state is not None:
-                state.hygiene_failure_streak += 1
-                streak = state.hygiene_failure_streak
-    elif state is not None:
-        state.hygiene_failure_streak += 1
-        streak = state.hygiene_failure_streak
+    try:
+        state = gateway._session_state(session_key).persistent
+        if streak is None:
+            streak = state.hygiene_failure_streak + 1
+        state.hygiene_failure_streak = streak
+    except Exception as exc:
+        logger.debug("hygiene failure streak update failed: %s", exc)
+    if streak is None:
+        streak = 1
     multiplier = _HYGIENE_COOLDOWN_LADDER_MULTIPLIERS[
         min(streak, len(_HYGIENE_COOLDOWN_LADDER_MULTIPLIERS)) - 1]
     return min(base_cooldown_seconds * multiplier, _HYGIENE_COOLDOWN_MAX_SECONDS)
 
 
-def _reset_hygiene_failure_streak(gateway, session_key: str) -> None:
+async def _reset_hygiene_failure_streak(gateway, session_key: str) -> None:
     """Clear the hygiene failure streak after a compression that reduced context.
 
     Peeks, never get-or-creates: a no-op 0 write must not create a never-evicted ``_sessions`` row."""
-    try:
-        state = gateway._peek_session_state(session_key)
-        if state is not None:
-            state.persistent.hygiene_failure_streak = 0
-    except Exception as exc:
-        logger.debug("hygiene failure streak reset failed: %s", exc)
-    store = getattr(gateway, "persistence", None)
-    if store is not None:
+    async def reset():
+        store = getattr(gateway, "persistence", None)
+        if store is not None:
+            try:
+                await asyncio.to_thread(store.coordination.reset_hygiene_failure_streak, session_key=session_key)
+            except Exception as exc:
+                logger.debug("hygiene failure streak persistent reset failed: %s", exc)
         try:
-            store.coordination.reset_hygiene_failure_streak(session_key=session_key)
+            state = gateway._peek_session_state(session_key)
+            if state is not None:
+                state.persistent.hygiene_failure_streak = 0
         except Exception as exc:
-            logger.debug("hygiene failure streak persistent reset failed: %s", exc)
+            logger.debug("hygiene failure streak reset failed: %s", exc)
+
+    await asyncio.shield(_queue_hygiene_update(gateway, session_key, reset()))
 
 
 def hygiene_compaction_recovered(
@@ -261,7 +283,7 @@ async def run_codex_hygiene_compaction(
     except TimeoutError:
         # Executor thread keeps running (own RPC timeouts); brake retries so a wedged app-server isn't re-hit.
         if failure_cooldown_seconds >= 0:
-            _record_hygiene_cooldown(
+            await asyncio.to_thread(_record_hygiene_cooldown,
                 gateway, session_id, failure_cooldown_seconds, "codex app-server thread compaction timed out")
         logger.warning(
             "Session hygiene: codex app-server thread compaction for "
@@ -276,7 +298,7 @@ async def run_codex_hygiene_compaction(
     count_after = getattr(compressor, "compression_count", 0)
     if count_after > count_before:
         # Native boundary recorded: compacted server-side; mirror NOT rewritten, agent stays cached.
-        _reset_hygiene_failure_streak(gateway, session_key)
+        await _reset_hygiene_failure_streak(gateway, session_key)
         return "compacted"
     # No boundary: internal skip or compaction error; the codex route already persisted its own cooldown.
     return "failed:no-boundary"

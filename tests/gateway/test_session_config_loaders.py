@@ -173,7 +173,7 @@ async def test_prefill_is_read_when_the_session_is_created_and_dropped_with_it(t
         _prefill(home, 'prefill.json', 'BEFORE_FIRST_TURN')
         assert construct_inputs(owner, policy, ref.session_id)['prefill_messages'][0]['content'] == 'AT_CREATE'
         assert _in_process_prefill(owner, policy, monkeypatch, ref.session_id)[0]['content'] == 'AT_CREATE'
-        retire_live_sessions(owner, [ref.session_id])
+        await retire_live_sessions(owner, [ref.session_id])
         assert ref.session_id not in owner._local_prefill
     finally:
         await connection.close()

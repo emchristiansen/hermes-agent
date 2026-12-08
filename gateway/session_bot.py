@@ -228,7 +228,7 @@ async def _target(authority, actor):
         # A Bot Chat handed off to a messaging lane stays the bot's chat there: delivery follows it.
         ref = lane = handed_off_ref(authority, target.session_id)
         if ref is None:
-            ref = resolve_local_target(authority, actor, target.session_id)
+            ref = await resolve_local_target(authority, actor, target.session_id)
     authority.authorize(actor, ref, 'session:submit')
     live = authority.sessions[ref.session_id]
     entry = authority.runner.session_store.lookup_by_session_key(live.route)
@@ -373,8 +373,8 @@ async def _create_bot_chat(authority, actor, *, displace=None):
     principal (owner recovery) still gets ``not_found``."""
     if 'session:create' not in actor.capabilities:
         raise AuthorityRefusal('not_found')
-    from gateway.session_local import commit_local_session, stage_local_session, staged_creation_follows
-    from gateway.session_local_recovery import restore_local_session
+    from gateway.session_local import commit_local_session, stage_local_session_async, staged_creation_follows
+    from gateway.session_local_recovery import restore_local_session_async
     from gateway.session_local_title import title_new_session
     from gateway.session_runtime_workers import tracked_write
     store = authority_persistence(authority)
@@ -402,10 +402,10 @@ async def _create_bot_chat(authority, actor, *, displace=None):
         # A creation staged by an older build, before this flag, resumes as it was staged.
         if not staged_creation_follows(authority, actor, request_id):
             params.pop('follow_profile_config')
-        ref = stage_local_session(authority, actor, params)
+        ref = await stage_local_session_async(authority, actor, params)
         if isinstance(ref, dict):
             await tracked_write(authority, partial(commit_local_session, store, epoch=authority.epoch, receipt=ref))
-            ref = restore_local_session(authority, ref['session_id'])
+            ref = await restore_local_session_async(authority, ref['session_id'])
         await tracked_write(authority, partial(title_new_session, authority, ref, 'Bot Chat'))
         return ref
 

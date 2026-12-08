@@ -161,11 +161,11 @@ class GatewayGoalsMixin:
             from gateway.run_heartbeat_acceptance import admit_heartbeat
             await admit_heartbeat(self, adapter, source, session_id, quick_key)
             return
-        if (
-            self._is_session_running(quick_key)
-            or quick_key in adapter._active_sessions
-            or self._queue_depth(quick_key, adapter=adapter) > 0
-        ):
+        def busy():
+            return (self._is_session_running(quick_key) or quick_key in adapter._active_sessions
+                    or self._queue_depth(quick_key, adapter=adapter) > 0)
+
+        if busy():
             return  # keep missed intervals due until user work has drained
         from agent.estop import check_paused
 
@@ -177,8 +177,12 @@ class GatewayGoalsMixin:
         if not mgr.has_heartbeat():
             watch.pop(quick_key, None)
             return
-        prompt = mgr.due_prompt()
+        from gateway.run_heartbeat_acceptance import claim_heartbeat
+        prompt = await claim_heartbeat(mgr)
         if not prompt:
+            return
+        if busy() or (store is not None and store.peek_session_id(quick_key) != session_id):
+            await asyncio.to_thread(mgr.abandon_fire)
             return
         event = self._synthetic_prompt_event(source, prompt)
         event.metadata["gateway_session_key"] = quick_key
@@ -194,9 +198,14 @@ class GatewayGoalsMixin:
             task = getattr(adapter, "_session_tasks", {}).get(quick_key)
             if task is not None:
                 from gateway.run_heartbeat_acceptance import settle_heartbeat_attempt
-                task.add_done_callback(lambda done: settle_heartbeat_attempt(event, mgr))
+                def settled(done):
+                    if not getattr(event, "_heartbeat_execution_started", False):
+                        from gateway.run_notifications_offload import owned_offload
+                        refund = asyncio.create_task(owned_offload(self, settle_heartbeat_attempt, event, mgr))
+                        self._track_deferred_agent_worker(refund, None)
+                task.add_done_callback(settled)
             elif quick_key not in adapter._active_sessions:
-                mgr.abandon_fire()
+                await asyncio.to_thread(mgr.abandon_fire)
 
     def _start_heartbeat_poller(self) -> None:
         """Start the single gateway-wide heartbeat poll task (idempotent)."""

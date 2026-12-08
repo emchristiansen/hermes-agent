@@ -1,4 +1,5 @@
 """A multiplexed secondary profile's delete retires routing under one owner (#138826)."""
+import asyncio
 from datetime import UTC, datetime
 from types import SimpleNamespace
 
@@ -154,6 +155,6 @@ def test_a_failed_shared_fence_fails_the_canonical_delete_not_the_prune(monkeypa
     authority = SimpleNamespace(runner=SimpleNamespace(session_store=store), profile_id='p',
                                 persistence=SimpleNamespace(scope='/secondary'), sessions={})
     with pytest.raises(AuthorityRefusal) as raised:
-        retire_live_sessions(authority, ['gone'], require_fence=True)
+        asyncio.run(retire_live_sessions(authority, ['gone'], require_fence=True))
     assert raised.value.reason == 'storage_unavailable'
-    retire_live_sessions(authority, ['gone'])
+    asyncio.run(retire_live_sessions(authority, ['gone']))
