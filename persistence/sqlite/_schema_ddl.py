@@ -308,6 +308,51 @@ CREATE TABLE IF NOT EXISTS state_meta (
     value TEXT
 );
 
+-- A frozen policy must still round-trip for an exact retry and credential binding.
+CREATE TABLE IF NOT EXISTS kanban_launch_contexts (
+    session_id TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
+    snapshot BLOB NOT NULL
+);
+-- The historical binding is point-addressable for retries and review continuity.
+-- Recovery enumerates only the active state_meta namespace.
+CREATE TABLE IF NOT EXISTS kanban_closed_bindings (
+    key TEXT PRIMARY KEY,
+    session_id TEXT UNIQUE NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    target TEXT NOT NULL,
+    value TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS kanban_closed_target ON kanban_closed_bindings(target);
+CREATE INDEX IF NOT EXISTS kanban_closed_multisegment ON kanban_closed_bindings(key)
+    WHERE json_array_length(value,'$.lineage') > 1;
+CREATE VIEW IF NOT EXISTS local_binding_records AS
+    SELECT key,value FROM state_meta UNION ALL SELECT key,value FROM kanban_closed_bindings;
+CREATE TRIGGER IF NOT EXISTS local_binding_update INSTEAD OF UPDATE OF value ON local_binding_records
+BEGIN
+    UPDATE state_meta SET value=NEW.value WHERE key=OLD.key;
+    UPDATE kanban_closed_bindings SET value=NEW.value,target=json_extract(NEW.value,'$.entry.session_id')
+        WHERE key=OLD.key;
+END;
+CREATE TRIGGER IF NOT EXISTS local_binding_delete INSTEAD OF DELETE ON local_binding_records
+BEGIN
+    DELETE FROM state_meta WHERE key=OLD.key;
+    DELETE FROM kanban_closed_bindings WHERE key=OLD.key;
+END;
+CREATE TRIGGER IF NOT EXISTS kanban_admission_reopens_binding BEFORE INSERT ON session_admissions
+WHEN EXISTS (SELECT 1 FROM kanban_closed_bindings WHERE session_id=NEW.target_session_id)
+BEGIN
+    INSERT INTO state_meta(key,value) SELECT key,value FROM kanban_closed_bindings
+        WHERE session_id=NEW.target_session_id;
+    DELETE FROM kanban_closed_bindings WHERE session_id=NEW.target_session_id;
+END;
+
+CREATE TRIGGER IF NOT EXISTS kanban_worker_reopens_binding BEFORE INSERT ON worker_executions
+WHEN EXISTS (SELECT 1 FROM kanban_closed_bindings WHERE session_id=NEW.session_id OR target=NEW.session_id)
+BEGIN
+    INSERT INTO state_meta(key,value) SELECT key,value FROM kanban_closed_bindings
+        WHERE session_id=NEW.session_id OR target=NEW.session_id;
+    DELETE FROM kanban_closed_bindings WHERE session_id=NEW.session_id OR target=NEW.session_id;
+END;
+
 CREATE TABLE IF NOT EXISTS gateway_routing (
     scope TEXT NOT NULL DEFAULT '',
     session_key TEXT NOT NULL,

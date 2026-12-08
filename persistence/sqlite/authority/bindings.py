@@ -83,6 +83,11 @@ class SQLiteSessionBindingRepository:
                 caller_key=binding.caller_key, source=dict(binding.origin), entry=dict(binding.entry),
                 receipt=dict(binding.receipt), now=binding.started_at, gate=gate, walked_from=walked_from)
 
+    def retire_kanban_receipts(self, *, epoch: int, session_id: str | None) -> None:
+        from .kanban_receipts import sweep
+        with refused():
+            sweep(self._store.holder(), epoch, session_id)
+
     def release_handed_off_receipts(self, *, epoch: int, lanes: frozenset[str]) -> dict[str, tuple[str, str]]:
         with refused():
             return _local.release_handed_off_receipts(self._store.holder(), epoch=epoch, lanes=lanes)

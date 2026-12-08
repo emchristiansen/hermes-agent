@@ -48,7 +48,7 @@ def _commit_local_target(conn, receipt, routed):
     """Store *receipt* and its route's entry *routed* and bump the logical revision, in one transaction."""
     conn.execute("UPDATE gateway_routing SET entry_json=? WHERE scope='' AND session_key=?",
                  (_json(routed), receipt['route']))
-    conn.execute('UPDATE state_meta SET value=? WHERE key=?', (_json(receipt), POLICY_PREFIX + receipt['session_id']))
+    conn.execute('UPDATE local_binding_records SET value=? WHERE key=?', (_json(receipt), POLICY_PREFIX + receipt['session_id']))
     conn.execute('UPDATE sessions SET runtime_revision=runtime_revision+1 WHERE id=?', (receipt['session_id'],))
 
 
@@ -58,7 +58,7 @@ def advance_local_target(conn, parent_session_id, child_session_id, *, entry=Non
     if not logical_id:
         return
     key = POLICY_PREFIX + logical_id
-    raw = conn.execute('SELECT value FROM state_meta WHERE key=?', (key,)).fetchone()
+    raw = conn.execute('SELECT value FROM local_binding_records WHERE key=?', (key,)).fetchone()
     if raw is None:
         from persistence.sqlite.conversation._store.local_migration import LEGACY_PREFIX
         legacy = conn.execute('SELECT 1 FROM state_meta WHERE key=?', (LEGACY_PREFIX + logical_id,)).fetchone()

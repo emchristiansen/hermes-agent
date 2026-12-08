@@ -12,7 +12,7 @@ from typing import Any
 from persistence.authority.bindings import NewSessionBinding, local_session_id
 from persistence.core.identity import SessionId
 from tests.persistence_sqlite.authority._admission_support import begin_epoch
-from tests.persistence_sqlite.authority.test_runtime_picks import assert_one_write, build_seed
+from tests.persistence_sqlite.authority.test_runtime_picks import assert_one_write, assert_transactions, build_seed
 
 PROFILE = "default"
 PRINCIPAL = "user-1"
@@ -141,4 +141,5 @@ def _handed_off(db: Any) -> None:
 def test_release_handed_off_receipts_is_one_write(store):
     _lineage_seed(store)
     build_seed(store, _handed_off)
-    assert_one_write(store, lambda: store.bindings.release_handed_off_receipts(epoch=1, lanes=frozenset({"telegram"})))
+    assert_transactions(store, lambda: store.bindings.release_handed_off_receipts(epoch=1, lanes=frozenset({"telegram"})),
+                        {"read": 1, "write": 1})

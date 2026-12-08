@@ -357,6 +357,12 @@ async def settle_and_deliver(authority, live, ref, row, response, outcome):
         await deliver_settled(authority, admission_id)
         await fire_post_delivery(authority, admission_id)
         await authority._resolve_settled_waiter(admission_id, response)
+        if (row.get('request_id') or '').startswith('kanban:'):
+            try:
+                await asyncio.to_thread(authority_persistence(authority).bindings.retire_kanban_receipts,
+                                        epoch=authority.epoch, session_id=ref.session_id)
+            except STORE_FAILURES:
+                logger.warning('Receipt retirement deferred for %s', ref.session_id, exc_info=True)
         return True
     finally:
         # A resolution that raced this drain handed its collection here (``_resolved_unknown``):
