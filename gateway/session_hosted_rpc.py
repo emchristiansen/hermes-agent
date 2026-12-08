@@ -84,7 +84,7 @@ class HostedRoomAuthorityRPC:
         from gateway.run import _load_gateway_config, _resolve_gateway_model
         from gateway.session_policy import build_policy
         from gateway.session_local import commit_local_session, stage_local_session
-        from gateway.session_local_recovery import restore_local_session
+        from gateway.session_local_recovery import restore_local_session_async
         from gateway.session_runtime_workers import tracked_write
         from agent.skill_utils import parse_config_string_list
         private = {}
@@ -105,7 +105,7 @@ class HostedRoomAuthorityRPC:
         if isinstance(staged, dict):
             await tracked_write(self.authority, partial(
                 commit_local_session, store, epoch=self.authority.epoch, receipt=staged))
-            restore_local_session(self.authority, staged['session_id'])
+            await restore_local_session_async(self.authority, staged['session_id'])
         await tracked_write(self.authority, partial(
             store.hosted_rooms.label_room_session, epoch=self.authority.epoch, session_id=self.ref.session_id,
             title=f'Group: {self.room_id}'))

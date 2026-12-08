@@ -66,19 +66,22 @@ KEY = "agent:main:telegram:private:123"
 # ---------------------------------------------------------------------------
 
 class TestCooldownLadder:
-    def test_first_failure_uses_the_configured_base(self):
+    @pytest.mark.asyncio
+    async def test_first_failure_uses_the_configured_base(self):
         """Operators who tuned hygiene_failure_cooldown_seconds keep rung 1."""
         runner = _Runner()
-        assert _hygiene_cooldown_for_failure(runner, KEY, BASE) == BASE
+        assert await _hygiene_cooldown_for_failure(runner, KEY, BASE) == BASE
 
-    def test_consecutive_failures_escalate(self):
+    @pytest.mark.asyncio
+    async def test_consecutive_failures_escalate(self):
         runner = _Runner()
         seen = [
-            _hygiene_cooldown_for_failure(runner, KEY, BASE) for _ in range(3)
+            await _hygiene_cooldown_for_failure(runner, KEY, BASE) for _ in range(3)
         ]
         assert seen == [BASE * m for m in _HYGIENE_COOLDOWN_LADDER_MULTIPLIERS]
 
-    def test_consecutive_failures_escalate_across_gateway_restart(self, tmp_path, monkeypatch):
+    @pytest.mark.asyncio
+    async def test_consecutive_failures_escalate_across_gateway_restart(self, tmp_path, monkeypatch):
         from persistence_assembly import open_persistence, profile_scope
         from tests.fixtures.storage_seed import seed_session
 
@@ -87,7 +90,7 @@ class TestCooldownLadder:
         try:
             seed_session(store, "before-rotation", "telegram", session_key=KEY)
             first_runner = _Runner()
-            assert _hygiene_cooldown_for_failure(first_runner, KEY, BASE) == BASE
+            assert await _hygiene_cooldown_for_failure(first_runner, KEY, BASE) == BASE
 
             seed_session(
                 store,
@@ -97,90 +100,97 @@ class TestCooldownLadder:
                 parent_session_id="before-rotation",
             )
             restarted_runner = _Runner()
-            assert _hygiene_cooldown_for_failure(
+            assert await _hygiene_cooldown_for_failure(
                 restarted_runner, KEY, BASE
             ) == BASE * 3
 
             other_chat_runner = _Runner()
-            assert _hygiene_cooldown_for_failure(
+            assert await _hygiene_cooldown_for_failure(
                 other_chat_runner, "agent:main:telegram:private:999", BASE
             ) == BASE
         finally:
             store.close()
 
-    def test_ladder_saturates_at_the_top_rung(self):
+    @pytest.mark.asyncio
+    async def test_ladder_saturates_at_the_top_rung(self):
         """A permanently un-compactable session must not grow without bound."""
         runner = _Runner()
         for _ in range(3):
-            _hygiene_cooldown_for_failure(runner, KEY, BASE)
+            await _hygiene_cooldown_for_failure(runner, KEY, BASE)
         top = BASE * _HYGIENE_COOLDOWN_LADDER_MULTIPLIERS[-1]
         for _ in range(10):
-            assert _hygiene_cooldown_for_failure(runner, KEY, BASE) == top
+            assert await _hygiene_cooldown_for_failure(runner, KEY, BASE) == top
 
 
-    def test_reset_returns_to_the_first_rung(self):
+    @pytest.mark.asyncio
+    async def test_reset_returns_to_the_first_rung(self):
         """A session that recovers must start over, not stay pinned at the top."""
         runner = _Runner()
         for _ in range(3):
-            _hygiene_cooldown_for_failure(runner, KEY, BASE)
-        asyncio.run(_reset_hygiene_failure_streak(runner, KEY))
+            await _hygiene_cooldown_for_failure(runner, KEY, BASE)
+        await _reset_hygiene_failure_streak(runner, KEY)
         assert runner._session_state(KEY).persistent.hygiene_failure_streak == 0
-        assert _hygiene_cooldown_for_failure(runner, KEY, BASE) == BASE
+        assert await _hygiene_cooldown_for_failure(runner, KEY, BASE) == BASE
 
-    def test_reset_returns_restarted_gateway_to_first_rung(self, tmp_path, monkeypatch):
+    @pytest.mark.asyncio
+    async def test_reset_returns_restarted_gateway_to_first_rung(self, tmp_path, monkeypatch):
         from persistence_assembly import open_persistence, profile_scope
 
         store = open_persistence(profile_scope(home=tmp_path))
         monkeypatch.setattr(GatewayRunner, "persistence", store)
         try:
             runner = _Runner()
-            assert _hygiene_cooldown_for_failure(runner, KEY, BASE) == BASE
-            asyncio.run(_reset_hygiene_failure_streak(runner, KEY))
+            assert await _hygiene_cooldown_for_failure(runner, KEY, BASE) == BASE
+            await _reset_hygiene_failure_streak(runner, KEY)
 
             restarted_runner = _Runner()
-            assert _hygiene_cooldown_for_failure(
+            assert await _hygiene_cooldown_for_failure(
                 restarted_runner, KEY, BASE
             ) == BASE
         finally:
             store.close()
 
-    def test_streaks_are_per_session(self):
+    @pytest.mark.asyncio
+    async def test_streaks_are_per_session(self):
         """One wedged session must not penalize every other chat."""
         runner = _Runner()
         other = "agent:main:telegram:private:999"
         for _ in range(3):
-            _hygiene_cooldown_for_failure(runner, KEY, BASE)
-        assert _hygiene_cooldown_for_failure(runner, other, BASE) == BASE
+            await _hygiene_cooldown_for_failure(runner, KEY, BASE)
+        assert await _hygiene_cooldown_for_failure(runner, other, BASE) == BASE
 
 
-    def test_absolute_cap_bounds_a_large_operator_base(self):
+    @pytest.mark.asyncio
+    async def test_absolute_cap_bounds_a_large_operator_base(self):
         """The multiplier ladder alone would reach 9h at base=3600, which is
         indistinguishable from 'compaction silently switched off'."""
         from gateway.run import _HYGIENE_COOLDOWN_MAX_SECONDS
 
         runner = _Runner()
         seen = [
-            _hygiene_cooldown_for_failure(runner, KEY, 3600.0) for _ in range(4)
+            await _hygiene_cooldown_for_failure(runner, KEY, 3600.0) for _ in range(4)
         ]
         assert max(seen) == _HYGIENE_COOLDOWN_MAX_SECONDS
         assert all(v <= _HYGIENE_COOLDOWN_MAX_SECONDS for v in seen)
 
-    def test_cap_does_not_shrink_the_configured_base(self):
+    @pytest.mark.asyncio
+    async def test_cap_does_not_shrink_the_configured_base(self):
         """A base already above the cap must still be honoured on rung 1 —
         clamping must never hand back a SHORTER cooldown than configured."""
         from gateway.run import _HYGIENE_COOLDOWN_MAX_SECONDS
 
         runner = _Runner()
         big = _HYGIENE_COOLDOWN_MAX_SECONDS * 2
-        assert _hygiene_cooldown_for_failure(runner, KEY, big) == pytest.approx(
+        assert await _hygiene_cooldown_for_failure(runner, KEY, big) == pytest.approx(
             _HYGIENE_COOLDOWN_MAX_SECONDS
         )
 
-    def test_zero_base_stays_zero(self):
+    @pytest.mark.asyncio
+    async def test_zero_base_stays_zero(self):
         """A 0 base is 'cool down for no time'; escalation must not invent one."""
         runner = _Runner()
-        assert _hygiene_cooldown_for_failure(runner, KEY, 0.0) == 0.0
-        assert _hygiene_cooldown_for_failure(runner, KEY, 0.0) == 0.0
+        assert await _hygiene_cooldown_for_failure(runner, KEY, 0.0) == 0.0
+        assert await _hygiene_cooldown_for_failure(runner, KEY, 0.0) == 0.0
 
 
 # ---------------------------------------------------------------------------
@@ -190,7 +200,8 @@ class TestCooldownLadder:
 class TestDegradedRunners:
 
 
-    def test_runner_whose_session_state_raises_still_cools_down(self):
+    @pytest.mark.asyncio
+    async def test_runner_whose_session_state_raises_still_cools_down(self):
         """The real degraded case: a stand-in whose _session_state blows up.
 
         A missing streak must degrade to 'no escalation'. It must NEVER let the
@@ -202,8 +213,8 @@ class TestDegradedRunners:
                 raise RuntimeError("no sessions map")
 
         gw = _Exploding()
-        assert _hygiene_cooldown_for_failure(gw, KEY, BASE) == BASE
-        asyncio.run(_reset_hygiene_failure_streak(gw, KEY))  # must not raise
+        assert await _hygiene_cooldown_for_failure(gw, KEY, BASE) == BASE
+        await _reset_hygiene_failure_streak(gw, KEY)  # must not raise
 
 
 
@@ -361,7 +372,8 @@ class TestRecordedCooldownEscalates:
                 self._sessions[session_key] = state
             return state
 
-    def test_persisted_deadlines_grow(self, monkeypatch):
+    @pytest.mark.asyncio
+    async def test_persisted_deadlines_grow(self, monkeypatch):
         import time as real_time
 
         db = self._DB()
@@ -373,7 +385,7 @@ class TestRecordedCooldownEscalates:
         now = real_time.time()
         for _ in range(3):
             _record_hygiene_cooldown(
-                gw, "sess-1", _hygiene_cooldown_for_failure(gw, KEY, BASE)
+                gw, "sess-1", await _hygiene_cooldown_for_failure(gw, KEY, BASE)
             )
 
         assert len(db.calls) == 3
