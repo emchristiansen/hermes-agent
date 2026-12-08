@@ -1,4 +1,6 @@
 """The owner advertises service tiers for the selected route and account, never another session."""
+import asyncio
+
 import pytest
 
 from tests.gateway.test_session_create_tier_cwd import _owner
@@ -121,7 +123,8 @@ async def test_service_tier_config_publishes_route_gated_fast_for_cold_messaging
     source_no = SessionSource(platform=Platform.TELEGRAM, chat_id='cold-no', user_id='u-2', chat_type='dm')
     sid_ok = (await authority.register_async(source_ok)).session_id
     sid_no = (await authority.register_async(source_no)).session_id
-    runner.session_store.set_model_override(
+    await asyncio.to_thread(
+        runner.session_store.set_model_override,
         authority.sessions[sid_no].route,
         {
             'model': 'gemini-4-neon',

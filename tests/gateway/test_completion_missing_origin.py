@@ -97,7 +97,7 @@ async def test_local_null_origin_never_acknowledges_the_wrong_owner(tmp_path, mo
     # A reset keeps the local admission owner but starts a new transcript lineage.
     target = (await asyncio.to_thread(store.reset_session, key)).session_id
     if compressed:
-        _compress(runner, authority, ref, target, target + '-child')
+        await asyncio.to_thread(_compress, runner, authority, ref, target, target + '-child')
         target += '-child'
     wrong_owner = authority.logical_owner(target)
     assert wrong_owner != ref.session_id

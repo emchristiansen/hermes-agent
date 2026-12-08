@@ -141,7 +141,7 @@ async def test_a_cold_model_pick_resolves_against_the_chats_saved_provider(tmp_p
     monkeypatch.setattr(model_selection_guards, 'selection_warnings', lambda *a, **k: [])
     runner, _source, route, viewer, root, fences = await _compressed_chat(tmp_path)
     saved = {'model': 'saved-model', 'provider': 'custom', 'base_url': 'http://127.0.0.1:9/v1'}
-    runner.session_store.set_model_override(route, saved)
+    await asyncio.to_thread(runner.session_store.set_model_override, route, saved)
     assert runner._session_model_override(route) is None  # on disk only, as after a restart
     try:
         picked = await viewer.dispatch(_mutate(root, fences, 'model', {'model': 'picked'}, 'cold-pick'))

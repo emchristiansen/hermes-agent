@@ -231,7 +231,8 @@ async def test_permanently_refused_completion_converges_to_dropped_across_restar
     from tools.process_registry import process_registry
     runner, authority, entry = await _gateway(monkeypatch)
     try:
-        _persist_delegation(entry, _route_gone(runner, entry), 'refused-1')
+        pinned = await asyncio.to_thread(_route_gone, runner, entry)
+        _persist_delegation(entry, pinned, 'refused-1')
         clock = install_module_clock(monkeypatch, run_notifications)
         for _process in range(3):
             # Each process starts from the durable ledger alone: a fresh queue, replayed rows.
