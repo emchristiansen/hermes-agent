@@ -1,4 +1,5 @@
 """Routing entries nobody toggled follow the ``--yolo`` launch policy; only an explicit OFF revokes it."""
+import asyncio
 import subprocess
 import sys
 from types import SimpleNamespace
@@ -61,7 +62,7 @@ def test_launch_yolo_reseeds_after_a_session_boundary(tmp_path):
         store.set_session_yolo(entry.session_key, False)  # owner /yolo off, then /new
         clear_session(entry.session_key)
         assert _session_yolo(authority, entry.session_key, launch) is False
-        runner._clear_session_boundary_security_state(entry.session_key)
+        asyncio.run(runner._clear_session_boundary_security_state(entry.session_key))
         assert _session_yolo(authority, entry.session_key, launch) is True, 'launch --yolo not re-seeded after /new'
     finally:
         clear_session(entry.session_key)

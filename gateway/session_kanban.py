@@ -98,7 +98,7 @@ async def run_task(connection, params):
         raise AuthorityRefusal('permission_denied')
     from gateway.run import _load_gateway_config
     from functools import partial
-    from gateway.session_local import commit_local_session, stage_local_session
+    from gateway.session_local import commit_local_session, stage_local_session_async
     from gateway.session_local_recovery import restore_local_session_async
     from gateway.session_runtime_workers import tracked_write
     from gateway.session_contract import Submission
@@ -135,7 +135,7 @@ async def run_task(connection, params):
         # on the loop. A concurrent retry of this attempt that stages during the commit meets the
         # committed row in ``reserve`` (same session; its own staged snapshot is withdrawn), and the
         # claim guard below still refuses a stale claim.
-        ref = stage_local_session(authority, connection.actor, {'request_id': request_id},
+        ref = await stage_local_session_async(authority, connection.actor, {'request_id': request_id},
                                   trusted_policy=policy, trusted_secrets=private)
         if isinstance(ref, dict):
             await tracked_write(authority, partial(commit_local_session, store, epoch=authority.epoch, receipt=ref))

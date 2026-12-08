@@ -55,11 +55,7 @@ async def resolve_local_target(authority, actor, sid):
         raise AuthorityRefusal('storage_unavailable')
     if bound or str(row.chat_id or '').startswith('local-'):
         ref = SessionRef(authority.profile_id, row.chat_id)
-        if bound:
-            # Loading the routing index can persist recovered rows.
-            import asyncio
-            await asyncio.to_thread(authority.runner.session_store._ensure_loaded)
-        authority.authorize(actor, ref, 'session:read')
+        await authority.authorize_async(actor, ref, 'session:read')
         if bound:
             from gateway.session_local_recovery import restore_local_session_async
             return await restore_local_session_async(authority, ref.session_id)

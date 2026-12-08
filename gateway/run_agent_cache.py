@@ -4,6 +4,7 @@ for GatewayRunner (MRO mixin). ``gateway.run`` internals are imported lazily ins
 
 from __future__ import annotations
 
+import asyncio
 import importlib
 import logging
 import threading
@@ -401,7 +402,7 @@ class GatewayAgentCacheMixin:
             logger.debug("Failed to rebind turn lease", exc_info=True)
             return False
 
-    def _clear_conversation_scope(self, session_key: str, *, reason: str) -> None:
+    async def _clear_conversation_scope(self, session_key: str, *, reason: str) -> None:
         """THE single conversation-boundary funnel (/new, /resume, suspension replacement,
         compression-exhausted reset). New conversation-scoped dicts go in _CONVERSATION_SCOPED_STATE
         so every boundary picks them up. Turn-scoped state (_running_agents/turn.started_ts, slot leases,
@@ -427,13 +428,16 @@ class GatewayAgentCacheMixin:
             store = getattr(self, attr, None)
             if isinstance(store, dict):
                 store.pop(session_key, None)
-        self._clear_session_boundary_security_state(session_key)
+        await self._clear_session_boundary_security_state(session_key)
         logger.debug("Cleared conversation scope for %s (%s)", session_key, reason)
 
-    def _clear_session_boundary_security_state(self, session_key: str) -> None:
+    async def _clear_session_boundary_security_state(self, session_key: str) -> None:
         """Clear per-session control state that must not survive a boundary switch."""
         if not session_key:
             return
+        from gateway.session_persistence import clear_routing_yolo
+        store = getattr(self, "session_store", None)
+        changed = store is not None and await clear_routing_yolo(store, session_key)
         pending_skills_reload_notes = getattr(self, "_pending_skills_reload_notes", None)
         if isinstance(pending_skills_reload_notes, dict):
             pending_skills_reload_notes.pop(session_key, None)
@@ -452,15 +456,11 @@ class GatewayAgentCacheMixin:
                 clear(session_key)
             except Exception as e:
                 logger.debug("Failed to clear %s state for session boundary %s: %s", what, session_key, e)
-        # The persisted /yolo copy dies with the in-memory one, or the next turn's restore revives it. None, not
-        # False: the next conversation follows its launch policy again (seeded once per boundary), and a
-        # toggle-less chat stays off.
-        store = getattr(self, "session_store", None)
-        if store is not None:
+        if changed:
+            # Capture the latest generation under the store lock, including any later toggle.
             try:
-                store.set_session_yolo(session_key, None)
+                await asyncio.shield(asyncio.to_thread(store._save_entries))
             except Exception:
-                # Never fails the boundary itself, but a surviving ON would come back after a restart.
                 logger.warning("Failed to clear persisted yolo for session boundary %s", session_key, exc_info=True)
 
     def _begin_session_run_generation(self, session_key: str) -> int:

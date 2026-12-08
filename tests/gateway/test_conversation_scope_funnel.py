@@ -9,6 +9,7 @@ The funnel clears every dict registered in _CONVERSATION_SCOPED_STATE plus
 the boundary security state, in one call.
 """
 
+import asyncio
 from gateway.run import _CONVERSATION_SCOPED_STATE, GatewayRunner
 
 KEY = "agent:main:telegram:dm:777"
@@ -28,7 +29,7 @@ def _bare_runner() -> GatewayRunner:
 
 def test_funnel_leaves_turn_scoped_and_generation_state_alone():
     runner = _bare_runner()
-    runner._clear_conversation_scope(KEY, reason="test")
+    asyncio.run(runner._clear_conversation_scope(KEY, reason="test"))
     # Turn-scoped: owned by _release_running_agent_state / dispatch finally.
     assert KEY in runner._running_agents
     assert runner._session_state(KEY).turn.started_ts
@@ -44,7 +45,7 @@ def test_funnel_also_clears_boundary_security_state():
     runner._session_state(OTHER).persistent.approvals = {}
     runner._session_state(KEY).persistent.update_prompt_pending = True
     runner._pending_skills_reload_notes = {KEY: "note"}
-    runner._clear_conversation_scope(KEY, reason="test")
+    asyncio.run(runner._clear_conversation_scope(KEY, reason="test"))
     assert runner._session_state(KEY).persistent.approvals is None
     assert runner._session_state(OTHER).persistent.approvals is not None
     assert not runner._session_state(KEY).persistent.update_prompt_pending

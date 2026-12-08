@@ -4,6 +4,7 @@ load/save paths (state.db gateway_routing primary, sessions.json legacy mirror).
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import functools
 import logging
@@ -31,6 +32,41 @@ _SESSIONS_JSON_README = (
     "in ~/.hermes/state.db and are shown by `hermes sessions list` and `/sessions`. Disable this "
     "file with `gateway.write_sessions_json: false` in config.yaml."
 )
+
+
+class GatewayLoopRoutingWrite(RuntimeError):
+    """Synchronous routing persistence was requested on the gateway owner loop."""
+
+
+def require_routing_worker(owner):
+    if owner is None:
+        return
+    try:
+        running = asyncio.get_running_loop()
+    except RuntimeError:
+        return
+    if running is owner:
+        raise GatewayLoopRoutingWrite("synchronous routing persistence on the gateway loop")
+
+
+async def initialize_routing(store):
+    """Complete the one cold index load before the owner exposes synchronous routing readers."""
+    store._routing_owner_loop = asyncio.get_running_loop()
+    await asyncio.to_thread(store._ensure_loaded)
+
+
+async def clear_routing_yolo(store, session_key):
+    """Release the store lock with the toggle cleared so live revocation can follow without yielding."""
+    while not (store._loaded and store._lock.acquire(blocking=False)):
+        await asyncio.to_thread(store._ensure_loaded)
+    try:
+        entry = store._entry_locked(session_key)
+        if entry is None or entry.yolo is None:
+            return False
+        entry.yolo = None
+        return True
+    finally:
+        store._lock.release()
 
 
 def authority_persistence(authority):
@@ -467,6 +503,11 @@ class SessionPersistenceMixin:
             logger.warning("Skipping invalid routing entry %r: %s", key, e)
         return None
 
+    def _refresh_loaded_routing_locked(self):
+        """Refresh the in-memory index from recovered rows and newly registered platforms."""
+        self._reconcile_recovered_routing_locked()
+        self._promote_held_routes_locked()
+
     def _ensure_loaded_locked(self) -> None:
         """Load the routing index (lock held). state.db ``gateway_routing`` is primary;
         sessions.json is the legacy import for keys the DB lacks (persisted on the next _save).
@@ -476,9 +517,12 @@ class SessionPersistenceMixin:
         keys the DB doesn't have, then persisted to the DB on the next _save).
         """
         if self._loaded:
-            self._reconcile_recovered_routing_locked()
-            self._promote_held_routes_locked()
+            self._refresh_loaded_routing_locked()
             return
+        self._load_cold_routing_locked()
+
+    def _load_cold_routing_locked(self):
+        require_routing_worker(getattr(self, "_routing_owner_loop", None))
         self.sessions_dir.mkdir(parents=True, exist_ok=True)
         db_load_succeeded = self._load_routing_rows_locked()
         db_had_entries = db_load_succeeded and bool(self._entries)
@@ -665,6 +709,7 @@ class SessionPersistenceMixin:
 
     def _save(self) -> None:
         """Persist the routing index while the caller holds ``_lock``."""
+        require_routing_worker(getattr(self, "_routing_owner_loop", None))
         self._persist_routing_data(*self._snapshot_routing_locked())
 
     def _next_routing_generation_locked(self) -> int:

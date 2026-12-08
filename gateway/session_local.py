@@ -304,14 +304,36 @@ def staged_creation_follows(authority, actor, request_id):
     return isinstance(request, dict) and request.get('follow_profile_config') is True
 
 
-def stage_local_session(authority, actor, params, *, trusted_policy=None, trusted_secrets=None, skills_prompt=None,
-                        client_local=False, desktop_local=False):
+def stage_local_session(authority, actor, params, **options):
+    staged = _prepare_local_creation(authority, actor, params, options)
+    if isinstance(staged, dict):
+        return staged
+    from gateway.session_local_recovery import restore_local_session
+    return restore_local_session(authority, staged.session_id)
+
+
+async def stage_local_session_async(authority, actor, params, **options):
+    staged = _prepare_local_creation(authority, actor, params, options)
+    if isinstance(staged, dict):
+        return staged
+    from gateway.session_local_recovery import restore_local_session_async
+    return await restore_local_session_async(authority, staged.session_id)
+
+
+def _prepare_local_creation(authority, actor, params, options):
     """Everything before the creation commit: the existing session's ref on an exact retry, else the
     receipt ``commit_local_session`` writes (the async RPC commits it off the owner loop).
     ``client_local``: the gateway's own proof that the client is on this host (its connection redeemed a
     ticket minted over the private control socket), never a value the client sends. ``desktop_local``:
     that client is also the Desktop app (``process_identity.local_desktop_client``); a Desktop chat
     records it so its turns run as work for the local Desktop (``session_policy.local_desktop_turn``)."""
+    trusted_policy = options.pop('trusted_policy', None)
+    trusted_secrets = options.pop('trusted_secrets', None)
+    skills_prompt = options.pop('skills_prompt', None)
+    client_local = options.pop('client_local', False)
+    desktop_local = options.pop('desktop_local', False)
+    if options:
+        raise TypeError(f"Unexpected local creation option: {next(iter(options))}")
     if actor.profile_id != authority.profile_id:
         raise AuthorityRefusal('profile_mismatch')
     if 'session:create' not in actor.capabilities:
@@ -361,7 +383,7 @@ def stage_local_session(authority, actor, params, *, trusted_policy=None, truste
     from gateway.session import SessionEntry
     from gateway.session_lifecycle import _now
     from persistence.authority.bindings import local_session_id
-    from gateway.session_local_recovery import restore_local_session
+    from gateway.session_contract import SessionRef
     authority._require_admission_open()
     sid = local_session_id(authority.profile_id, actor.subject, request_id)
     from gateway.session_policy import bind_launch_key, restore_policy, launch_key
@@ -384,7 +406,7 @@ def stage_local_session(authority, actor, params, *, trusted_policy=None, truste
             key = launch_key(authority, original)
             if key is None or not hmac.compare_digest(key, params.get('api_key') or ''):
                 raise AuthorityRefusal('admission_conflict')
-        return restore_local_session(authority, sid)
+        return SessionRef(authority.profile_id, sid)
     from gateway.session_policy import launch_skills
     if launch_skills(params) and skills_prompt is None:
         # `-s` is rendered off-loop by the RPC handler (render_launch_skills); a caller that
