@@ -186,6 +186,7 @@ def _record_parked_profiles(parked):
 
 
 async def initialize_gateway_runtime(runner):
+    from gateway.run_notifications_offload import owned_offload
     from gateway.runtime_bootstrap import TicketStore
     from gateway.runtime_ownership import process_ownership
     from gateway.session_authorities import SessionAuthorities
@@ -216,7 +217,7 @@ async def initialize_gateway_runtime(runner):
     # Publish this boot's verdict (an empty map clears a previous run's parked set).
     _record_parked_profiles(parked_profile_map(runner))
     runner.session_ticket_store = TicketStore(instance_id, registry.profile_ids())
-    release_unknown_turn_markers(runner)
+    await owned_offload(runner, release_unknown_turn_markers, runner)
 
 
 def release_unknown_turn_markers(runner):
