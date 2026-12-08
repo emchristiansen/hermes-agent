@@ -2,6 +2,7 @@
 
 import sqlite3
 import threading
+from contextlib import closing
 
 import pytest
 
@@ -9,6 +10,9 @@ from sqlite_support import is_sqlite_wal_reset_vulnerable
 from persistence.sqlite._holder import StoreHolder
 from tests.waiting import wait_until
 
+
+# Match the existing checkpoint tests’ ten-second worker wait on busy CI hosts.
+CHECKPOINT_WAIT_S = 10
 
 pytestmark = pytest.mark.skipif(is_sqlite_wal_reset_vulnerable(), reason="requires a fixed SQLite WAL runtime")
 
@@ -89,3 +93,34 @@ def test_reader_and_writer_finish_during_checkpoint(tmp_path, monkeypatch):
             assert not timed_out.is_set()
         finally:
             resume.set()
+
+
+def test_passive_checkpoint_returns_inside_write_transaction(tmp_path, monkeypatch):
+    from persistence.sqlite._state import checkpoint
+
+    completed = threading.Event()
+    run_pass = checkpoint.run_pass
+
+    def observe(holder, previous):
+        signature = run_pass(holder, previous)
+        if signature is not None:
+            completed.set()
+        return signature
+
+    path = tmp_path / "state.db"
+    with StoreHolder(path) as db:
+        db._execute_write(lambda conn: conn.execute("CREATE TABLE sample (value)"))
+
+        def insert_while_checkpointing(conn):
+            conn.execute("INSERT INTO sample VALUES (1)")
+            monkeypatch.setattr(checkpoint, "run_pass", observe)
+            db._request_checkpoint()
+            assert completed.wait(CHECKPOINT_WAIT_S)
+            assert conn.in_transaction
+
+        db._execute_write(insert_while_checkpointing)
+        with db._checkpoint_guard:
+            assert run_pass(db, None) is not None
+        # Read the checkpointed main file independently of the WAL.
+        with closing(sqlite3.connect(path.as_uri() + "?immutable=1", uri=True)) as reader:
+            assert reader.execute("SELECT value FROM sample").fetchall() == [(1,)]

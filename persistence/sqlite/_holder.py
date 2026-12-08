@@ -63,7 +63,7 @@ from persistence.sqlite._state.repair import _claim_repair_attempt, preflight_db
 from persistence.conversation.messages import ReadCheck
 from persistence.core.errors import CompressionInProgress, DeclarativeDrift
 from persistence.sqlite._state import checkpoint
-from sqlite_support import _on_disk_journal_mode, apply_database_pragmas, apply_wal_with_fallback
+from sqlite_support import apply_database_pragmas, apply_wal_with_fallback
 from storage_errors import is_malformed_db_error, is_sqlite_lock_error
 from storage_user_copy import set_last_init_error
 
@@ -580,6 +580,21 @@ class StoreHolder:
         if qpath is None and self.db_path.exists() and has_invalid_sqlite_header_preopen(self.db_path):
             raise sqlite3.DatabaseError(msg)
 
+    def _writer_uses_wal(self, conn: sqlite3.Connection) -> bool:
+        """Confirm the effective mode before configuring checkpoints or admitting writes."""
+        started = time.monotonic()
+        while True:
+            try:
+                row = conn.execute("PRAGMA main.journal_mode").fetchone()
+            except sqlite3.OperationalError as exc:
+                if not is_sqlite_lock_error(exc):
+                    raise
+                self._sleep_before_write_retry(started, math.inf)
+                continue
+            if not row or not row[0]:
+                raise sqlite3.DatabaseError("SQLite returned no journal mode for the writer")
+            return row[0] == "wal"
+
     def _open_writer_conn(self) -> sqlite3.Connection:
         """Connect + WAL/pragma setup for a writer connection (no schema init). Short timeout:
         jittered application-level retry handles contention, not SQLite's busy handler;
@@ -590,11 +605,7 @@ class StoreHolder:
         try:
             conn.row_factory = sqlite3.Row
             mode = apply_wal_with_fallback(conn, db_label="state.db")
-            # "wal" is also the *assumed* mode when the on-disk probe was blocked by a concurrent opener
-            # (#86515): the lock-free mode=ro read pool needs a confirmed WAL header, so confirm it here.
-            # Unknown -> reads queue on the writer lock (slow but correct) instead of racing SQLITE_BUSY
-            # on a file that may really be in rollback-journal mode.
-            self._wal_active = mode == "wal" and _on_disk_journal_mode(conn) == "wal"
+            self._wal_active = mode == "wal" and self._writer_uses_wal(conn)
             # Existing WAL/SHM files may predate the main-file hardening;
             # normalize any sidecars that became visible during WAL setup.
             _secure_state_db_files(self.db_path)

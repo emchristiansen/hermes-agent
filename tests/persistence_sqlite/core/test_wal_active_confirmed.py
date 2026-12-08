@@ -1,33 +1,48 @@
 """#86515: the lock-free mode=ro read pool needs a CONFIRMED WAL header. When the on-disk probe at open
 is blocked by a concurrent opener, apply_wal_with_fallback reports "wal" as the assumed mode with nothing
 touched; the store holder must not turn that assumption into pooled readers on a file that is really DELETE."""
+import math
 import sqlite3
+from contextlib import closing
+
+import pytest
 
 from persistence.sqlite._holder import StoreHolder
-from persistence.sqlite.conversation._store.sessions import create_session
 
 
-def test_blocked_probe_on_delete_file_does_not_enable_read_pool(tmp_path):
+@pytest.mark.parametrize("journal_mode", ["delete", "wal"])
+def test_blocked_probe_resolves_writer_mode_before_first_write(tmp_path, monkeypatch, journal_mode):
     path = tmp_path / "state.db"
-    db = StoreHolder(path)
-    create_session(db, "s", "cli")
-    db.close()
-    offline = sqlite3.connect(str(path))  # sole opener: a DELETE switch here is safe
-    assert offline.execute("PRAGMA journal_mode=DELETE").fetchone()[0].lower() == "delete"
-    offline.close()
+    with closing(sqlite3.connect(path)) as seed:
+        seed.execute("CREATE TABLE sample(value)")
+    with closing(sqlite3.connect(path, isolation_level=None)) as sibling:
+        assert sibling.execute("PRAGMA locking_mode=EXCLUSIVE").fetchone()[0] == "exclusive"
+        assert sibling.execute(f"PRAGMA journal_mode={journal_mode}").fetchone()[0] == journal_mode
+        sibling.execute("BEGIN EXCLUSIVE")
 
-    sibling = sqlite3.connect(str(path), isolation_level=None)
-    sibling.execute("BEGIN EXCLUSIVE")  # blocks the header read: the probe comes back None
-    try:
-        conn = db._open_writer_conn()
-    finally:
-        sibling.execute("ROLLBACK")
-        sibling.close()
-    try:
-        assert db._wal_active is False
-        assert db._checkout_read_conn() is None  # reads queue on the writer lock, never SQLITE_BUSY
-    finally:
-        conn.close()
+        retried = False
+
+        def release_blocker(holder, started, deadline):
+            nonlocal retried
+            assert deadline == math.inf
+            retried = True
+            assert holder._conn is None
+            sibling.close()
+            return True
+
+        # An unresolved probe must retry before schema initialization consumes its own budget.
+        monkeypatch.setattr(StoreHolder, "_WRITE_PATIENCE_S", 0)
+        monkeypatch.setattr(StoreHolder, "_sleep_before_write_retry", release_blocker)
+        with StoreHolder(path) as db:
+            assert retried
+            db._execute_write(lambda conn: conn.execute("INSERT INTO sample VALUES (1)"))
+            if journal_mode == "wal":
+                assert db._wal_active
+                assert db._conn.execute("PRAGMA wal_autocheckpoint").fetchone()[0] == 0
+                assert db._checkpoint_worker.thread.is_alive()
+            else:
+                assert not db._wal_active
+                assert db._checkout_read_conn() is None
 
 
 def test_confirmed_wal_file_keeps_read_pool(tmp_path):
