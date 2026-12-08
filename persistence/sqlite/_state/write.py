@@ -1,5 +1,6 @@
 """SessionDB write phases: local mutex patience and post-commit maintenance."""
 from contextlib import contextmanager
+from dataclasses import dataclass
 import asyncio
 import logging
 import sqlite3
@@ -141,6 +142,41 @@ def writer_mutex_until(lock, deadline, *, db=None, site=None):
             db._writer_owner = None
             db._writer_owner_ident = None
         lock.release()
+
+
+@dataclass(slots=True)
+class _WriteTiming:
+    began: float | None = None
+    called: float | None = None
+    committed: float | None = None
+    rollback: float | None = None
+
+
+@contextmanager
+def measured_writer_mutex(db, deadline, site):
+    """Attribute a slow transaction even when BEGIN, its callback or COMMIT fails."""
+    timing = _WriteTiming()
+    started = None
+    try:
+        with writer_mutex_until(db._lock, deadline, db=db, site=site):
+            started = time.monotonic()
+            try:
+                yield timing
+            finally:
+                ended = time.monotonic()
+    finally:
+        if started is not None and ended - started >= db._SLOW_WRITE_LOG_S:
+            # Close an interrupted phase at the start of rollback (or at release for a failed BEGIN).
+            transaction_end = timing.committed or timing.rollback or ended
+            called = timing.called or transaction_end
+            began = timing.began or called
+            logger.warning(
+                "%s: slow write held the writer mutex %.1fs in %s: begin %.1fs, callback %.1fs, "
+                "commit %.1fs, rollback %.1fs (%s)", db.db_path, ended - started, describe_site(site),
+                began - started, called - began, transaction_end - called,
+                ended - timing.rollback if timing.rollback is not None else 0.0,
+                "committed" if timing.committed is not None else "failed",
+            )
 
 
 def refuse_reentry(db, site) -> None:

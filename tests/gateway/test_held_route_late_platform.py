@@ -21,8 +21,7 @@ def test_a_route_for_an_unregistered_platform_is_written_back_on_save(tmp_path):
 
         restarted = SessionStore(store.sessions_dir, GatewayConfig())
         restarted.get_or_create_session(SessionSource(platform=Platform.TELEGRAM, chat_id="t2"))  # full save
-        with restarted._lock:
-            restarted._save()
+        restarted._save()
         rows = db.routing.load_routing_entries(routing_scope=scope)
         assert "agent:main:yuanbao:dm:U1" in rows
         assert json.loads(rows["agent:main:yuanbao:dm:U1"])["session_id"] == "sid-yb"
@@ -45,8 +44,7 @@ def test_an_older_sessions_json_copy_does_not_replace_the_held_db_route(tmp_path
 
         restarted = SessionStore(store.sessions_dir, GatewayConfig())
         restarted.get_or_create_session(SessionSource(platform=Platform.TELEGRAM, chat_id="t2"))
-        with restarted._lock:
-            restarted._save()
+        restarted._save()
         assert json.loads(db.routing.load_routing_entries(routing_scope=scope)[key])["session_id"] == "sid-new"
 
 
@@ -156,7 +154,7 @@ def test_a_route_broken_another_way_is_not_held_and_the_mirror_copy_recovers_it(
         with restarted._lock:
             restarted._ensure_loaded_locked()
             assert restarted._entries[key].session_id == "sid-ok"
-            restarted._save()
+        restarted._save()
         assert json.loads(db.routing.load_routing_entries(routing_scope=scope)[key])["updated_at"] != "not-a-date"
 
 
@@ -282,7 +280,7 @@ def test_a_plugin_registering_before_the_db_recovers_keeps_the_newer_db_route(tm
             with restarted._lock:
                 restarted._ensure_loaded_locked()
                 assert restarted._entries[key].resume_pending is True
-                restarted._save()
+            restarted._save()
         finally:
             _unregister("yuanbao")
         monkeypatch.setattr(type(db.routing), "load_routing_entries", real_load)

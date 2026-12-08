@@ -50,7 +50,7 @@ from persistence.sqlite._state import holders as _state_holders
 from persistence.sqlite._state import lockguard as _lockguard
 from persistence.sqlite._state.lockowners import log_write_lock_holders
 from persistence.sqlite._state.write import (
-    WRITE_PROGRESS_LOG_S, WriterMutexTimeout, write_site, writer_connection_read, writer_mutex_until,
+    WRITE_PROGRESS_LOG_S, WriterMutexTimeout, measured_writer_mutex, write_site, writer_connection_read,
 )
 from persistence.sqlite._state.dbfile import (
     _chmod_pinned_inode, _connect_tracked_db, _fd_is_truly_unlinked, _is_operator_store_link, _prepare_connection_retirement,
@@ -313,6 +313,9 @@ class StoreHolder:
     _WRITE_RETRY_SLOW_MIN_S, _WRITE_RETRY_SLOW_MAX_S = 0.250, 1.000
     # PASSIVE WAL checkpoint every N successful writes.
     _CHECKPOINT_EVERY_N_WRITES = 50
+    # A 30-second routing commit stalled the gateway on 2026-12-07.
+    # Attribute each hold of at least five seconds, before it reaches watchdog scale.
+    _SLOW_WRITE_LOG_S = 5.0
     # Bounded FTS ``'merge'`` (ms of lock each) instead of ``'optimize'`` (9-18s per index on a 10GB
     # DB, longer than a writer's patience); up to _COMMANDS_PER_PASS per index, stopping on no-progress.
     _FTS_MERGE_EVERY_N_WRITES, _FTS_MERGE_MAX_PAGES_PER_INDEX, _FTS_MERGE_COMMANDS_PER_PASS = 1000, 500, 4
@@ -905,16 +908,20 @@ class StoreHolder:
             # stable post-close state (identity cleared → adopt / reopen path).
             fn_started = False
             try:
-                with writer_mutex_until(self._lock, deadline, db=self, site=write_site(fn)):
+                with measured_writer_mutex(self, deadline, write_site(fn)) as timing:
                     self._raise_if_db_replaced()
                     if self._conn is None:  # close() raced this writer
                         self._reopen_after_close_locked(context="write")
                     self._conn.execute("BEGIN IMMEDIATE")
                     try:
                         fn_started = True
+                        timing.began = time.monotonic()
                         result = fn(self._conn)
+                        timing.called = time.monotonic()
                         self._conn.commit()
+                        timing.committed = time.monotonic()
                     except BaseException:
+                        timing.rollback = time.monotonic()
                         try:
                             self._conn.rollback()
                         except Exception:  # health: allow BLE001 S110 -- a failed rollback must not hide the error re-raised

@@ -150,8 +150,8 @@ class SessionTranscriptMixin:
                 return entry
             if not self._heal_compression_tip_locked(entry, expected_session_id, target_session_id):
                 return None  # route moved (session_id != expected) or nothing to heal
-            self._save()  # bookkeeping, not user activity: leave ``updated_at`` alone
-            return entry
+        self._save()  # bookkeeping, not user activity: leave ``updated_at`` alone
+        return entry
 
     def _get_transcript_drain_lock(self):
         """Return the lock that serializes pending-queue drain boundaries."""
@@ -265,9 +265,12 @@ class SessionTranscriptMixin:
     def _publish_transcript_reroute(self, session_id: str, child_id: str) -> None:
         """Repoint every route at the compression child and save (index authoritative again)."""
         with self._lock:
+            changed = False
             for entry in self._entries.values():
                 if entry.session_id == session_id:
                     entry.session_id = child_id
+                    changed = True
+        if changed:
             self._save()
         (getattr(self, "_session_owner_hints", None) or {}).pop(child_id, None)
 

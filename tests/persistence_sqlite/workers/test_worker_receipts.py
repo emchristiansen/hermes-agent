@@ -135,3 +135,22 @@ def _dummy(name: str, param: inspect.Parameter) -> Any:
         "child": WorkerDelegationChild(delegation_id="d", entry={}), "claim": WorkerDelegationClaim(delegation_id="d", claim_id="c"),
     }
     return values[name]
+
+
+def test_slow_receipt_attributes_the_transaction_and_payload(backend, scope_a, frozen, monkeypatch, caplog):
+    from persistence.sqlite._holder import StoreHolder
+
+    store = backend.open(scope_a)
+    epoch = seed_store(store)
+    monkeypatch.setattr(StoreHolder, "_SLOW_WRITE_LOG_S", 0, raising=False)
+    assert store.worker_executions.compression_watermark(**ident(epoch, 1)) == 0
+    messages = [record.getMessage() for record in caplog.records]
+    assert any("slow write held the writer mutex" in line and "begin " in line
+               and "callback " in line and "commit " in line for line in messages)
+    assert any("worker receipt compression.watermark (2 payload bytes" in line
+               and "sequence 1" in line for line in messages)
+    caplog.clear()
+    with pytest.raises(AuthorityRefusal):
+        store.worker_executions.compression_watermark(**ident(epoch, 4))
+    assert any("slow write held the writer mutex" in record.getMessage()
+               and "(failed)" in record.getMessage() for record in caplog.records)

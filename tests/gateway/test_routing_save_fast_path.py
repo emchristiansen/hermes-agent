@@ -447,3 +447,134 @@ class TestDelayedWriteOrdering:
         assert upserts == []  # the delayed UPSERT was skipped
         assert _routing_row(store, entry.session_key)["last_prompt_tokens"] == 2
         store.close_all_db_handles()
+
+
+def test_session_field_writes_leave_the_index_available_and_the_mirror_alone(tmp_path, monkeypatch):
+    store = _make_store(tmp_path, monkeypatch)
+    entry = store.get_or_create_session(_source())
+    key = entry.session_key
+    mirror = (store.sessions_dir / "sessions.json").read_bytes()
+    routing = store._routing_persistence.routing
+    original = routing.upsert_routing_entry
+    writes = []
+
+    def upsert(key, data, **kwargs):
+        assert store._lock.acquire(blocking=False)
+        store._lock.release()
+        writes.append(key)
+        return original(key, data, **kwargs)
+
+    monkeypatch.setattr(routing, "upsert_routing_entry", upsert)
+    assert store.set_session_metadata(key, "cwd", "/work")
+    store.set_model_override(key, {"model": "test-model"})
+    assert store.set_prompt_pin(key, {"version": 1, "context_key": "key", "context_prompt": "text",
+                                      "redact_pii": False})
+    first = store.mark_turn_active(key)
+    assert first and store.clear_turn_active(key, first)
+    assert store.mark_turn_active(key) and store.discard_active_turn_markers() == 1
+    assert store.mark_turn_active(key) and store.recover_interrupted_turns() == 1
+    assert writes == [key] * 9
+    assert (store.sessions_dir / "sessions.json").read_bytes() == mirror
+    row = _routing_row(store, key)
+    assert row["metadata"]["cwd"] == "/work"
+    assert row["model_override"]["model"] == "test-model"
+    assert row["prompt_pin"]["context_key"] == "key"
+    assert row["active_turn_token"] is None and row["resume_pending"]
+    store.close_all_db_handles()
+
+
+def test_structural_commits_release_the_session_lock(tmp_path, monkeypatch):
+    from datetime import datetime, timedelta
+    from gateway.session import SessionEntry
+
+    store = _make_store(tmp_path, monkeypatch)
+    origin = SessionSource(platform=Platform.TELEGRAM, chat_id="123")
+    entry = store.get_or_create_session(origin)
+    key = entry.session_key
+    original = store._save_sessions_json
+    snapshots = []
+
+    def mirror(data):
+        assert store._lock.acquire(blocking=False)
+        store._lock.release()
+        snapshots.append({k: v["session_id"] for k, v in data.items()})
+        original(data)
+
+    monkeypatch.setattr(store, "_save_sessions_json", mirror)
+    child = store.advance_compression_session(key, entry.session_id, "child")
+    assert child and snapshots[-1][key] == "child"
+    store._publish_transcript_reroute("child", "next")
+    assert snapshots[-1][key] == "next"
+    replacement = store.reset_session(key)
+    assert snapshots[-1][key] == replacement.session_id
+    assert store.restore_route(child, expected_session_id=replacement.session_id)
+    assert snapshots[-1][key] == "next"
+    assert store.release_route(key, "next") and key not in snapshots[-1]
+    aged = datetime.now() - timedelta(days=20)
+    for name in ("old", "drop", "idle"):
+        k = f"agent:{name}:telegram:dm:1"
+        store._entries[k] = SessionEntry(k, name, aged, aged)
+    assert store.rekey_profile_routing("old", "new") == 1
+    assert snapshots[-1]["agent:new:telegram:dm:1"] == "old"
+    assert store.purge_profile_routing("new") == 1
+    assert "agent:new:telegram:dm:1" not in snapshots[-1]
+    assert store.remove_by_session_id("drop") == 1
+    assert store.prune_old_entries(5) == 1 and snapshots[-1] == {}
+    assert len(snapshots) == 9
+    store.close_all_db_handles()
+
+
+def test_reader_sees_only_durable_marker_while_a_second_field_changes(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    store = _make_store(tmp_path, monkeypatch)
+    entry = store.get_or_create_session(_source())
+    key = entry.session_key
+    writing, proceed = threading.Event(), threading.Event()
+    routing = store._routing_persistence.routing
+    original = routing.upsert_routing_entry
+
+    def park(key, data, **kwargs):
+        writing.set()
+        assert proceed.wait(10)
+        return original(key, data, **kwargs)
+
+    monkeypatch.setattr(routing, "upsert_routing_entry", park)
+    with ThreadPoolExecutor(3) as pool:
+        marker = pool.submit(store.mark_turn_active, key)
+        try:
+            assert writing.wait(10)
+            update = pool.submit(store.set_session_metadata, key, "cwd", "/new")
+            read = pool.submit(store.lookup_by_session_key, key)
+            assert read.result(timeout=10).active_turn_token is None
+        finally:
+            proceed.set()
+        assert update.result()
+        token = marker.result()
+    assert token and _routing_row(store, key)["active_turn_token"] == token
+    assert _routing_row(store, key)["metadata"]["cwd"] == "/new"
+    store.close_all_db_handles()
+
+
+def test_discard_commits_only_changed_routes_as_one_batch(tmp_path, monkeypatch):
+    store = _make_store(tmp_path, monkeypatch)
+    entries = [store.get_or_create_session(SessionSource(platform=Platform.TELEGRAM, chat_id=str(n)))
+               for n in range(3)]
+    keys = {entry.session_key for entry in entries[:2]}
+    for key in keys:
+        assert store.mark_turn_active(key)
+    routing = store._routing_persistence.routing
+    original = routing.upsert_routing_entries
+    batches = []
+
+    def batch(rows, *, routing_scope):
+        assert store._lock.acquire(blocking=False)
+        store._lock.release()
+        batches.append(set(rows))
+        return original(rows, routing_scope=routing_scope)
+
+    monkeypatch.setattr(routing, "upsert_routing_entries", batch)
+    assert store.discard_active_turn_markers() == 2
+    assert batches == [keys]
+    assert all(_routing_row(store, key)["active_turn_token"] is None for key in keys)
+    store.close_all_db_handles()
