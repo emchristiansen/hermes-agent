@@ -2,6 +2,7 @@
 manager's master password) through the Desktop/Ink cards, as main's sidecar did
 (``tui_gateway/agent_callbacks.py``). The canonical owner registered no vault callback, so ``browser_vault``
 reported ``prompt_unavailable`` in every Desktop chat and an emailed sign-in code could not be entered."""
+import asyncio
 import json
 import threading
 import time
@@ -277,7 +278,7 @@ def test_deleting_a_chat_locks_the_managers_it_unlocked(monkeypatch):
             assert unlock.store_session_token('test-backend-d', 'token-d')
         with vault_prompt_scope(_turn(events, session_id='s-keep'), SimpleNamespace()):
             assert unlock.store_session_token('test-backend-k', 'token-k')
-        retire_live_sessions(authority, ['s-del'])
+        asyncio.run(retire_live_sessions(authority, ['s-del']))
         assert not unlock.is_unlocked('test-backend-d')
         assert unlock.is_unlocked('test-backend-k')
     finally:

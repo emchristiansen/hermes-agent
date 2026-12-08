@@ -39,7 +39,7 @@ async def test_adopted_acp_thread_keeps_its_saved_route_and_workspace(tmp_path, 
         'cwd': str(workspace), 'provider': 'custom', 'base_url': 'http://127.0.0.1:8080/v1',
         'api_mode': 'anthropic_messages'})
     try:
-        resolve_local_target(authority, actor, 'old-editor-thread')
+        await resolve_local_target(authority, actor, 'old-editor-thread')
         policy = authority.persistence.bindings.receipt('old-editor-thread').policy
         route = json.loads(policy['config_json'])['model']
         assert policy['source'] == 'acp' and policy['model'] == 'saved-model'
@@ -76,7 +76,7 @@ async def test_adopted_legacy_tui_session_keeps_saved_route_and_runtime_settings
         'api_mode': 'codex_responses', 'reasoning_config': {'enabled': True, 'effort': 'xhigh'},
         'service_tier': 'priority'})
     try:
-        resolve_local_target(authority, actor, 'old-tui-session')
+        await resolve_local_target(authority, actor, 'old-tui-session')
         policy = authority.persistence.bindings.receipt('old-tui-session').policy
         config = json.loads(policy['config_json'])
         assert policy['source'] == 'tui' and policy['model'] == 'gpt-6.1-sol-900k'

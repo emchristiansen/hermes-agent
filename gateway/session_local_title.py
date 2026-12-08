@@ -9,7 +9,7 @@ from __future__ import annotations
 from persistence.core.errors import AuthorityRefusal
 
 
-def resolve_titled_session(authority, actor, name, *, missing_ok=False):
+async def resolve_titled_session(authority, actor, name, *, missing_ok=False):
     """Exact session id first, then title (latest ``"<title> #N"`` continuation wins over
     the bare title), projected forward to the compression tip. Only a local session the
     actor may read is returned, or one a messaging lane took over from a local surface
@@ -36,7 +36,7 @@ def resolve_titled_session(authority, actor, name, *, missing_ok=False):
             authority.authorize(actor, moved, 'session:read')
             return moved
         from gateway.session_local_migration import resolve_local_target
-        ref = resolve_local_target(authority, actor, tip.session_id)
+        ref = await resolve_local_target(authority, actor, tip.session_id)
     except AuthorityRefusal as exc:
         if exc.reason == 'permission_denied':
             raise AuthorityRefusal('not_found') from None
@@ -44,7 +44,7 @@ def resolve_titled_session(authority, actor, name, *, missing_ok=False):
     return ref
 
 
-def resolve_latest_session(authority, actor, family, workspace=None):
+async def resolve_latest_session(authority, actor, family, workspace=None):
     """The most recently active session of a surface family (``cli`` = classic CLI incl. its finite
     one-shot runs, ``tui``), scoped to ``workspace`` (git root / cwd) first and then global: the
     classic ``hermes -c`` / ``--resume latest`` rule (``hermes_cli.main._resolve_last_session``),
@@ -68,7 +68,7 @@ def resolve_latest_session(authority, actor, family, workspace=None):
                                                   workspace_key=scope, skip_launch_stubs=True):
             tip = store.lineage.tip(row.session.session_id)
             try:
-                return resolve_local_target(authority, actor, tip)
+                return await resolve_local_target(authority, actor, tip)
             except AuthorityRefusal as exc:
                 if exc.reason not in {'permission_denied', 'not_found', 'profile_mismatch'}:
                     raise

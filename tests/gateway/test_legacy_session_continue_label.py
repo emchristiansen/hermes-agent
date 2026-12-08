@@ -33,7 +33,7 @@ async def test_a_turn_on_an_adopted_legacy_row_keeps_its_source(tmp_path, monkey
     native = SessionActor('native', str(tmp_path), frozenset({'session:read', 'session:create'}), 'socket')
     authority._native_legacy_transports = {native.transport_id: native}
     try:
-        ref = resolve_titled_session(authority, native, title)
+        ref = await resolve_titled_session(authority, native, title)
         assert session_row(db, 'old')['source'] == label, 'adoption itself keeps the label'
         live = authority.sessions[ref.session_id]
         store._record_gateway_session_peer('old', live.route, live.source)  # what every turn does

@@ -916,6 +916,8 @@ class GatewayStartupMixin:
         except RuntimeError:
             self._gateway_loop = None
         if self._gateway_loop is not None:
+            from persistence.sqlite._state.write import register_gateway_loop
+            register_gateway_loop(self._gateway_loop)
             self._start_loop_liveness_guards(self._gateway_loop)
             # Loop live: the loop-liveness watchdog takes over from the startup watchdog. Disarm even
             # when loop guards are config-disabled; only inside this branch (no live loop = stay armed).
@@ -1334,7 +1336,7 @@ class GatewayStartupMixin:
                 )
                 continue
             if outcome == "ok":
-                self._publish_primary_adapter(platform, adapter)
+                await self._publish_primary_adapter(platform, adapter)
                 connected_count += 1
                 # connect() may return True on a degraded (unconfirmed) receive path; don't stamp "connected".
                 _degraded = adapter.send_path_degraded

@@ -472,8 +472,9 @@ EXPECTED_SITES = {  # module -> enclosing function -> owner expression per owned
         "_classify_completion_owner": ["self"],  # session_store._ensure_loaded (SessionDB-backed store)
         "_completion_delivery_ready": ["self", "self"],  # session store + the API adapter's SessionDB open
         "_served_api_server_event_scope": ["self"],  # served profiles' state.db ownership read
-        "_deliver_completion_notification_scoped": ["self"], "_flush_process_completion_batch": ["self"],
-        "_deliver_async_delegation_group_scoped": ["self"], "_watch_process": ["self"],  # admission reads
+        "_preflight_completion_delivery": ["self", "self"],
+        "_deliver_completion_notification_scoped": ["self", "self"], "_flush_process_completion_batch": ["self"],
+        "_deliver_async_delegation_group_scoped": ["self", "self", "self"], "_watch_process": ["self"],  # admission reads
         "_async_delegation_watcher": ["self"],  # orphaned-completion ledger sweep (durable writes)
     },
     "gateway/session_automation.py": {  # authority admission-ledger reads/writes

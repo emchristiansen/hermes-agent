@@ -134,7 +134,7 @@ class HostedRoomAuthorityRPC:
             result.append((row, identity, generation))
         return result
 
-    def _terminal(self, row, task, generation, *, notify=True):
+    async def _terminal(self, row, task, generation, *, notify=True):
         from gateway.session_results import admission_result
         saved = admission_result(authority_persistence(self.authority), row['admission_id'])
         # Unknown discard and queued cancellation never ran: no result exists to recover.
@@ -147,7 +147,8 @@ class HostedRoomAuthorityRPC:
                    'task_id': task.task_id, 'execution_generation': generation}
         callback = self.callbacks.pop(row['admission_id'], None)
         if callback is not None and notify:
-            callback(receipt)
+            from gateway.session_runtime_workers import tracked_write
+            await tracked_write(self.authority, partial(callback, receipt))
         return receipt
 
     async def _submit(self, params):
@@ -174,14 +175,16 @@ class HostedRoomAuthorityRPC:
             if waiter is None:
                 waiter = self.loop.create_future()
                 self.authority.waiters[receipt.admission_id] = waiter
-            waiter.add_done_callback(lambda done: self._completed(receipt.admission_id, done))
+            from gateway.session_runtime_workers import track_mutation
+            waiter.add_done_callback(lambda done: track_mutation(
+                self.authority, self._completed(receipt.admission_id, done)))
         if receipt.status == 'terminal':
             for row, identity, gen in self._rows():
                 if row['admission_id'] == receipt.admission_id:
-                    self._terminal(row, identity, gen)
+                    await self._terminal(row, identity, gen)
         return asdict(receipt)
 
-    def _completed(self, admission_id, future):
+    async def _completed(self, admission_id, future):
         if future.cancelled() or admission_id not in self.callbacks:
             return
         if future.exception() is not None:
@@ -193,7 +196,7 @@ class HostedRoomAuthorityRPC:
             return
         for row, task, generation in self._rows():
             if row['admission_id'] == admission_id and row['status'] == 'terminal':
-                self._terminal(row, task, generation)
+                await self._terminal(row, task, generation)
 
     async def _history(self, params):
         from gateway.session_local_recovery import local_history, prepare_history
@@ -206,7 +209,7 @@ class HostedRoomAuthorityRPC:
             self.ref, lambda: list(local_history(self.authority, self.ref, prepared)))
         for row, task, generation in rows:
             if row['status'] == 'terminal':
-                receipt = self._terminal(row, task, generation)
+                receipt = await self._terminal(row, task, generation)
                 history.append({**receipt, 'role': 'assistant', 'content': receipt['text']})
         return history
 
@@ -226,7 +229,7 @@ class HostedRoomAuthorityRPC:
         for row, task, generation in reversed(self._rows()):
             if row['status'] != 'terminal' or (wanted is not None and row['admission_id'] not in wanted):
                 continue
-            receipt = self._terminal(row, task, generation)
+            receipt = await self._terminal(row, task, generation)
             raw = receipt['text'].encode('utf-8')
             if len(raw) > MAX_TERMINAL_TEXT_BYTES:
                 receipt['text'] = raw[:MAX_TERMINAL_TEXT_BYTES + 4].decode('utf-8', 'ignore')
@@ -240,7 +243,7 @@ class HostedRoomAuthorityRPC:
         rows = self._rows()
         for row, task, generation in rows:
             if row['status'] == 'terminal':
-                self._terminal(row, task, generation)
+                await self._terminal(row, task, generation)
         current = next(((row, task, generation) for row, task, generation in rows if row['status'] in {'started', 'unknown', 'queued'}), None)
         result = {'active': current is not None and current[0]['status'] != 'unknown',
                   'task_id': current[1].task_id if current else None,
@@ -296,7 +299,7 @@ class HostedRoomAuthorityRPC:
         # The discarding caller settles the room task from this reply. The attempt's own terminal
         # callback would settle it a second time and, for a local member, re-enter the room's
         # preparation from the loop while the caller waits on this reply.
-        return {**self._terminal(row, task, generation, notify=False), 'discarded': True}
+        return {**await self._terminal(row, task, generation, notify=False), 'discarded': True}
 
     async def _approve(self, params):
         if params['choice'] not in {'once', 'deny'}:

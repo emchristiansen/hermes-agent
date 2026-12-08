@@ -154,7 +154,7 @@ def _hygiene_cooldown_for_failure(gateway, session_key: str, base_cooldown_secon
     return min(base_cooldown_seconds * multiplier, _HYGIENE_COOLDOWN_MAX_SECONDS)
 
 
-def _reset_hygiene_failure_streak(gateway, session_key: str) -> None:
+async def _reset_hygiene_failure_streak(gateway, session_key: str) -> None:
     """Clear the hygiene failure streak after a compression that reduced context.
 
     Peeks, never get-or-creates: a no-op 0 write must not create a never-evicted ``_sessions`` row."""
@@ -167,7 +167,7 @@ def _reset_hygiene_failure_streak(gateway, session_key: str) -> None:
     store = getattr(gateway, "persistence", None)
     if store is not None:
         try:
-            store.coordination.reset_hygiene_failure_streak(session_key=session_key)
+            await asyncio.to_thread(store.coordination.reset_hygiene_failure_streak, session_key=session_key)
         except Exception as exc:
             logger.debug("hygiene failure streak persistent reset failed: %s", exc)
 
@@ -261,7 +261,7 @@ async def run_codex_hygiene_compaction(
     except TimeoutError:
         # Executor thread keeps running (own RPC timeouts); brake retries so a wedged app-server isn't re-hit.
         if failure_cooldown_seconds >= 0:
-            _record_hygiene_cooldown(
+            await asyncio.to_thread(_record_hygiene_cooldown,
                 gateway, session_id, failure_cooldown_seconds, "codex app-server thread compaction timed out")
         logger.warning(
             "Session hygiene: codex app-server thread compaction for "
@@ -276,7 +276,7 @@ async def run_codex_hygiene_compaction(
     count_after = getattr(compressor, "compression_count", 0)
     if count_after > count_before:
         # Native boundary recorded: compacted server-side; mirror NOT rewritten, agent stays cached.
-        _reset_hygiene_failure_streak(gateway, session_key)
+        await _reset_hygiene_failure_streak(gateway, session_key)
         return "compacted"
     # No boundary: internal skip or compaction error; the codex route already persisted its own cooldown.
     return "failed:no-boundary"

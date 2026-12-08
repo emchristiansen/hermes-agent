@@ -40,7 +40,7 @@ async def test_a_bare_custom_desktop_row_resumes_on_the_profiles_route(monkeypat
         seed_session(authority.persistence, 'old-desktop', 'desktop', cwd=str(home), model='mock-model',
                      model_config=model_config)
         authority._native_legacy_transports = {owner.actor.transport_id: owner.actor}
-        live = authority.sessions[resolve_local_target(authority, owner.actor, 'old-desktop').session_id]
+        live = authority.sessions[(await resolve_local_target(authority, owner.actor, 'old-desktop')).session_id]
         assert _route(runner, live) == ('mock-model', URL, 'profile-key')
         from gateway.run_turn_prepare import GatewayTurnPrepareMixin
         _model, runtime = GatewayTurnPrepareMixin._resolve_session_agent_runtime(runner, source=live.source)

@@ -185,7 +185,7 @@ async def test_a_closed_sessions_refusal_goes_with_its_live_state(tmp_path, monk
                 end_reason='new_session')
     assert _dispatch(route, 'chat')['status'] == 'rejected', 'its turn may still be running'
 
-    retire_live_sessions(authority, ['chat'])
+    await retire_live_sessions(authority, ['chat'])
 
     assert (authority.profile_id, 'chat') not in delegation._refused, 'retired with its live state'
     assert _dispatch(route, 'chat')['status'] == 'dispatched'

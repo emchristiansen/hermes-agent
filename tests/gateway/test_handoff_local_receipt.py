@@ -116,7 +116,7 @@ async def test_a_handed_off_bot_chat_opens_on_its_lane_after_a_restart(tmp_path,
     cold = await initialize_session_authority(_Runner(tmp_path), profile_id='fixture', instance_id='cold')
     # A browser Webapp viewer: never a native legacy transport, so legacy adoption is not its way in.
     webapp = SessionActor('webapp', 'fixture', frozenset({'session:read', 'session:control'}), 'browser')
-    assert resolve_titled_session(cold, webapp, 'Bot Chat') == head
+    assert await resolve_titled_session(cold, webapp, 'Bot Chat') == head
     cold.authorize(webapp, head, 'session:control')  # pin, rename, archive
 
     live = cold.sessions[head.session_id]
@@ -186,7 +186,7 @@ async def test_a_handed_off_bot_chat_stays_the_bots_chat_while_its_lane_holds_it
     assert displaceable_bot_chat(cold, cold.persistence.sessions.get_by_title('Bot Chat')) is None
     target, live, entry = await _target(cold, owner)
     assert target == ref and live.route == route == entry.session_key
-    assert resolve_titled_session(cold, owner, 'Bot Chat') == ref
+    assert await resolve_titled_session(cold, owner, 'Bot Chat') == ref
     assert session_row(cold.persistence, ref.session_id)['title'] == 'Bot Chat'
 
 
@@ -382,7 +382,7 @@ async def test_a_platform_resume_of_a_local_conversation_continues_its_current_h
 
     cold = await initialize_session_authority(_Runner(tmp_path), profile_id='fixture', instance_id='cold')
     cold.authorize(owner, head, 'session:control')
-    assert resolve_titled_session(cold, owner, 'Bot Chat') == head
+    assert await resolve_titled_session(cold, owner, 'Bot Chat') == head
     assert cold.sessions[head.session_id].route == route
 
 
@@ -664,7 +664,7 @@ async def test_a_named_profiles_handed_off_bot_chat_opens_on_its_lane_after_a_re
         async with _async_profile_runtime_scope(bot):
             cold = active_authority(runner)
             webapp = SessionActor('webapp', cold.profile_id, frozenset({'session:read', 'session:control'}), 'browser')
-            assert resolve_titled_session(cold, webapp, 'Bot Chat') == ref
+            assert await resolve_titled_session(cold, webapp, 'Bot Chat') == ref
             cold.authorize(webapp, ref, 'session:control')  # pin, rename, archive
             live = cold.sessions[ref.session_id]
             assert live.source.platform == Platform.TELEGRAM and live.route.startswith('agent:bot:telegram:')

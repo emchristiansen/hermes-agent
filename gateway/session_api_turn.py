@@ -257,7 +257,7 @@ def owns_api_run(adapter, run_id, owner_scope):
     return _valid_owner_scope(stored) and hmac.compare_digest(stored, owner_scope)
 
 
-def recover_api_turns(adapter):
+async def recover_api_turns(adapter):
     """Recover committed work only after the real API adapter is published. A parked profile's
     retained (retiring) authority is not served: its store is never read here."""
     from gateway.session_authorities import owner_scope, serving_authorities
@@ -265,17 +265,20 @@ def recover_api_turns(adapter):
         # Startup is unscoped (the launch profile's home): each profile's media root, config and
         # API bindings must pair with its own state.db, never the launch profile's.
         with owner_scope(authority):
-            recover_authority_api_turns(adapter, authority)
+            await recover_authority_api_turns(adapter, authority)
 
 
-def recover_authority_api_turns(adapter, authority):
+async def recover_authority_api_turns(adapter, authority):
     from gateway.session_ingress_media import collect_unheld_api_images
     import logging
     store = authority_persistence(authority)
-    collect_unheld_api_images(store)
-    from gateway.session_api_media import compact_settled_api_payloads
-    compact_settled_api_payloads(store)
-    targets = sorted(store.admissions.pending_targets(statuses=frozenset({'queued'}), principal_id='api'))
+    def recover_targets():
+        from gateway.session_api_media import compact_settled_api_payloads
+        collect_unheld_api_images(store)
+        compact_settled_api_payloads(store)
+        return sorted(store.admissions.pending_targets(statuses=frozenset({'queued'}), principal_id='api'))
+
+    targets = await asyncio.to_thread(recover_targets)
     for sid in targets:
         try:
             ref = restore_api_session(authority, sid)

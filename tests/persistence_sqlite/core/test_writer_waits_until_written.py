@@ -115,5 +115,25 @@ def test_writer_connection_read_inside_a_write_fails_at_once(db, monkeypatch):
     assert time.monotonic() - started < 2.0
     # A read outside any write still uses the writer connection and returns.
     with db._read_ctx() as read:
+        name, site, acquired = db._writer_owner
+        assert name == threading.current_thread().name
+        assert site[0].co_name == "writer_connection_read"
+        assert started <= acquired <= time.monotonic()
         assert read.execute("SELECT 1").fetchone()[0] == 1
     assert getattr(db, "_writer_owner_ident", None) is None
+
+    assert db._writer_owner is None
+
+
+@pytest.mark.asyncio
+async def test_gateway_loop_write_is_rejected_before_lock_acquisition(db):
+    import asyncio
+    from persistence.sqlite._state.write import GatewayLoopWrite, register_gateway_loop
+
+    register_gateway_loop(asyncio.get_running_loop())
+    sql = "UPDATE sessions SET title = ? WHERE id = ?"
+    with pytest.raises(GatewayLoopWrite, match="gateway loop"):
+        db._write_sql(sql, ("loop", "owned"))
+    assert "gateway loop" in write_phase._gateway_loop_violations.pop()
+    await asyncio.to_thread(db._write_sql, sql, ("worker", "owned"))
+    assert get_session(db, "owned")["title"] == "worker"

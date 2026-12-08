@@ -68,11 +68,11 @@ def _runner(home, *, multiplex, native=False):
         supports_draft_streaming=False, supports_edit=True, supports_threads=False,
         markdown_dialect="plain", len_unit="chars",
     ), transport=transport)
-    runner._publish_primary_adapter(Platform.RELAY, relay)
+    asyncio.run(runner._publish_primary_adapter(Platform.RELAY, relay))
     discord = None
     if native:
         discord = _NativeDiscord(PlatformConfig(enabled=True), Platform.DISCORD)
-        runner._publish_primary_adapter(Platform.DISCORD, discord)
+        asyncio.run(runner._publish_primary_adapter(Platform.DISCORD, discord))
     return runner, relay, discord
 
 

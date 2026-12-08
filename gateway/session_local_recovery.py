@@ -204,6 +204,24 @@ def restore_local_session(authority, sid):
     return publish_local_session(authority, sid, prepared)
 
 
+async def restore_local_session_async(authority, sid):
+    """Load routing in a worker, then publish against the current receipt and locked index."""
+    store = authority.runner.session_store
+
+    while True:
+        await asyncio.to_thread(store._ensure_loaded)
+        prepared = prepare_local_session(authority, sid)
+        if store._lock.acquire(blocking=False):
+            break
+    try:
+        receipt, _, route, _, _ = prepared
+        current = store._entries.get(route)
+        stray = current is not None and _stray_route_target(authority, receipt, current.session_id)
+        return publish_local_session(authority, sid, prepared, route_proof=(None, stray))
+    finally:
+        store._lock.release()
+
+
 def publish_local_session(authority, sid, prepared, *, route_proof=None):
     """Publish on the owner loop. Startup supplies a locked, read-only route proof."""
     from gateway.session_authority import LiveSession

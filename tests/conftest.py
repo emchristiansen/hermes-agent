@@ -491,6 +491,17 @@ def _neutralize_git_safe_directory_read(request, monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _check_gateway_loop_writes():
+    """Catch violations even when a best-effort gateway callback handled the exception."""
+    yield
+    module = sys.modules.get("persistence.sqlite._state.write")
+    if module is not None and module._gateway_loop_violations:
+        violations = module._gateway_loop_violations.copy()
+        module._gateway_loop_violations.clear()
+        pytest.fail("\n".join(violations))
+
+
+@pytest.fixture(autouse=True)
 def _close_leaked_session_dbs():
     """Close every store holder a test constructed but forgot to close.
 

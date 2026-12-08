@@ -1169,7 +1169,7 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayTeardownMixin, Gateway
 
     async def _finalize_shutdown_agents(self, active_agents: dict[str, Any]) -> None:
         for session_key, agent in active_agents.items():
-            self._flush_agent_transcript_at_shutdown(agent)
+            await asyncio.to_thread(self._flush_agent_transcript_at_shutdown, agent)
             # Off-loop + bounded: plugin on_session_finalize hooks can do arbitrary synchronous work
             # (e.g. a full-session trace export) — same hang class as the memory provider below.
             messages = await self._finalize_session_off_loop(

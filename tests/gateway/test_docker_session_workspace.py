@@ -6,6 +6,7 @@ session's policy, but never reached ``resolve_task_overrides(task_id)['cwd']``, 
 source. So ``container_persistent: false`` mounted no ``/workspace`` at all, and ``true`` shared ONE
 ``profile:<name>`` container bound to whichever session's cwd created it first.
 """
+import asyncio
 import json
 from dataclasses import asdict
 
@@ -256,7 +257,7 @@ def test_deleting_a_session_releases_its_workspace_binding(home, tmp_path):
         pass
     assert terminal_tool.resolve_task_overrides('local-a')['cwd'] == str(ws1)
     authority = SimpleNamespace(runner=SimpleNamespace(), sessions={}, profile_id='fixture', instance_id='i', epoch=1)
-    retire_live_sessions(authority, ['local-a'])
+    asyncio.run(retire_live_sessions(authority, ['local-a']))
     assert terminal_tool.resolve_task_overrides('local-a') == {}
 
 

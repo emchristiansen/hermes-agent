@@ -18,6 +18,7 @@ streak is always 0 there. These tests pin the streak to ``PersistentState``
 
 from __future__ import annotations
 
+import asyncio
 from types import SimpleNamespace
 
 import pytest
@@ -122,7 +123,7 @@ class TestCooldownLadder:
         runner = _Runner()
         for _ in range(3):
             _hygiene_cooldown_for_failure(runner, KEY, BASE)
-        _reset_hygiene_failure_streak(runner, KEY)
+        asyncio.run(_reset_hygiene_failure_streak(runner, KEY))
         assert runner._session_state(KEY).persistent.hygiene_failure_streak == 0
         assert _hygiene_cooldown_for_failure(runner, KEY, BASE) == BASE
 
@@ -134,7 +135,7 @@ class TestCooldownLadder:
         try:
             runner = _Runner()
             assert _hygiene_cooldown_for_failure(runner, KEY, BASE) == BASE
-            _reset_hygiene_failure_streak(runner, KEY)
+            asyncio.run(_reset_hygiene_failure_streak(runner, KEY))
 
             restarted_runner = _Runner()
             assert _hygiene_cooldown_for_failure(
@@ -202,7 +203,7 @@ class TestDegradedRunners:
 
         gw = _Exploding()
         assert _hygiene_cooldown_for_failure(gw, KEY, BASE) == BASE
-        _reset_hygiene_failure_streak(gw, KEY)  # must not raise
+        asyncio.run(_reset_hygiene_failure_streak(gw, KEY))  # must not raise
 
 
 

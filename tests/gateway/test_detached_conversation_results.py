@@ -39,7 +39,7 @@ async def test_a_reminder_the_app_set_on_the_old_conversation_fires_after_a_resu
     assert [turn[1:] for turn in ran if turn[0] == 'fire after resume'] == [(a, lane)]
 
     await _chat(adapter, source, sent, '/new')
-    retire_live_sessions(authority, [a])  # what a restart leaves: A not mounted
+    await retire_live_sessions(authority, [a])  # what a restart leaves: A not mounted
     chat_before = len(sent)
     assert await asyncio.to_thread(deliver_to_local_chat, home, a, 'fire after restart') is None
     await async_wait_until(lambda: _noted(authority, a, 'fire after restart'), timeout=10, what='the note in A')

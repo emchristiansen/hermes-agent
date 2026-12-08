@@ -481,8 +481,8 @@ class GatewaySlashCommandsMixin(
 
         # No running agent anywhere for this scope. Background delegations the session dispatched in an
         # earlier turn still count as "active": stop them; each returns as an interrupted completion.
-        from tools.async_delegation import interrupt_for_session
-        if interrupt_for_session(session_key=session_key, reason="stop_command",
+        from tools.async_delegation import interrupt_gateway_session
+        if await interrupt_gateway_session(session_key=session_key, reason="stop_command",
                                  parent_session_id=str(getattr(session_entry, "session_id", "") or "")):
             return EphemeralReply(t("gateway.stop.stopped"))
         # A platform status indicator can still be stuck —
