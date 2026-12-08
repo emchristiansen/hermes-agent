@@ -107,7 +107,7 @@ async def probe():
     await async_wait_until(lambda: not adapter._active_sessions, timeout=35, what='the warm-up turn to finish')
     assert event._gateway_accepted, adapter.sent
     assert any("LOCAL_ACK_MESSAGING_WARM" in text for text in adapter.sent), adapter.sent
-    entry = runner.session_store.get_or_create_session(source)
+    entry = await asyncio.to_thread(runner.session_store.get_or_create_session, source)
     warm_agent = runner._cached_agent_for(entry.session_key)
     assert isinstance(warm_agent, AIAgent), "Messaging warmup must retain a real live agent"
 

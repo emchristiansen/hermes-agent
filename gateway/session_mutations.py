@@ -394,9 +394,10 @@ async def _project_committed(authority, ref, operation, result):
         from gateway.session import SessionEntry
         store = authority.runner.session_store
         from gateway.session_persistence import candidate_turn
+        receipt = await asyncio.to_thread(authority_persistence(authority).bindings.receipt, ref.session_id)
+        entry = SessionEntry.from_dict(receipt.entry)
         async with candidate_turn(store):
             with store._lock:
-                entry = SessionEntry.from_dict(authority_persistence(authority).bindings.receipt(ref.session_id).entry)
                 entry.origin = authority.sessions[ref.session_id].source
                 store._entries[entry.session_key] = entry
 

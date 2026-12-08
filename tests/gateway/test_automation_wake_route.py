@@ -67,13 +67,13 @@ async def test_subagent_process_notice_enters_its_parent_route_but_not_after_res
         authority.persistence.lineage.publish_compression_child(root, CompressionChild(session_id=root + '-tip', source='discord'),
                                                                 [NewMessage.from_live({'role': 'user', 'content': 'summary'})],
                                                                 require_compression_lease=False)
-        assert runner.session_store.advance_compression_session(key, root, root + '-tip') is not None
+        assert await asyncio.to_thread(runner.session_store.advance_compression_session, key, root, root + '-tip') is not None
     event = {'type': 'completion', 'session_id': 'proc-worker', 'started_at': 1,
              'session_key': key, 'parent_session_id': nested}
     assert await runner._inject_watch_notification('worker-finished', event) is True
     rows = authority.persistence.admissions.list(session_id=root, pending_only=False)
     assert len(rows) == 2 and 'worker-finished' in rows[-1].payload['text']
-    runner.session_store.reset_session(key)
+    await asyncio.to_thread(runner.session_store.reset_session, key)
     # A notice pinned to a session /new closed is never admitted to the fresh one: dropped, or requeued
     # while the completion pre-flight reads a reset compression tip as uncertain.
     stale = dict(event, session_id='proc-old-worker')
@@ -101,8 +101,8 @@ async def test_subagent_notice_is_dropped_after_its_resumed_child_was_switched_a
     worker = root + '-worker'
     seed_session(authority.persistence, worker, 'subagent', parent_session_id=root, model_config={'_delegate_from': root})
     # /resume the child, then /resume its parent: the child ends at a user boundary (session_switch).
-    runner.session_store.switch_session(key, worker)
-    runner.session_store.switch_session(key, root)
+    await asyncio.to_thread(runner.session_store.switch_session, key, worker)
+    await asyncio.to_thread(runner.session_store.switch_session, key, root)
     event = {'type': 'completion', 'session_id': 'proc-worker', 'started_at': 1,
              'session_key': key, 'parent_session_id': worker}
     assert await runner._inject_watch_notification('worker-finished', event) is None
@@ -116,7 +116,7 @@ async def _resumed_delegate_route(tmp_path, monkeypatch):
     child = root + '-worker'
     # A delegate run (shaped like reserve_child_execution's row) resumed on the chat with /resume <id> --all.
     seed_session(authority.persistence, child, 'subagent', parent_session_id=root, model_config={'_delegate_from': root})
-    assert runner.session_store.switch_session(key, child) is not None
+    assert await asyncio.to_thread(runner.session_store.switch_session, key, child) is not None
     await _admit_human(runner, authority, MessageEvent(text='on child', source=source, message_id='h2'))
     return runner, authority, source, key, child
 
@@ -136,7 +136,7 @@ async def test_wake_on_a_resumed_delegate_passes_preflight_after_compression(tmp
     from gateway.session_contract import SessionRef
     from gateway.session_envelope import check_native_route
     runner, authority, source, key, child = await _resumed_delegate_route(tmp_path, monkeypatch)
-    tip = _compress(runner, authority, key, child)
+    tip = await asyncio.to_thread(_compress, runner, authority, key, child)
     event = {'type': 'completion', 'session_id': 'proc', 'started_at': 1, 'session_key': key, 'parent_session_id': tip}
     assert await runner._inject_watch_notification('done', event) is True
     wake = authority.persistence.admissions.list(session_id=child)[-1]
@@ -150,7 +150,7 @@ async def test_wake_on_a_resumed_delegate_passes_preflight_after_compression(tmp
 @pytest.mark.asyncio
 async def test_notice_pinned_before_compression_reaches_the_resumed_delegate_chat(tmp_path, monkeypatch):
     runner, authority, _, key, child = await _resumed_delegate_route(tmp_path, monkeypatch)
-    tip = _compress(runner, authority, key, child)
+    tip = await asyncio.to_thread(_compress, runner, authority, key, child)
     # A process the resumed run started before compressing: the pre-flight and admission agree on the tip.
     assert (await runner._classify_completion_owner(child, key))[::2] == ('deliver', tip)
     event = {'type': 'completion', 'session_id': 'proc-before', 'started_at': 1, 'session_key': key,
@@ -222,7 +222,7 @@ async def test_wake_after_a_reset_borrows_the_previous_conversations_envelope(tm
     runner, authority, _adapter, _source, metadata = await _native_owner(tmp_path, monkeypatch, 'human-1')
     try:
         route = metadata['gateway_session_key']
-        fresh = runner.session_store.reset_session(route)
+        fresh = await asyncio.to_thread(runner.session_store.reset_session, route)
         assert fresh is not None and fresh.session_id != metadata['gateway_session_id']
         event = {'type': 'completion', 'session_id': 'proc-fresh', 'started_at': 1, 'session_key': route,
                  'parent_session_id': fresh.session_id}
@@ -249,7 +249,7 @@ async def test_wake_prefers_the_fresh_conversations_own_envelope(tmp_path, monke
     runner, authority, adapter, _source, metadata = await _native_owner(tmp_path, monkeypatch, 'human-1')
     try:
         route = metadata['gateway_session_key']
-        fresh = runner.session_store.reset_session(route)
+        fresh = await asyncio.to_thread(runner.session_store.reset_session, route)
         assert fresh is not None
         human = MessageEvent(text='fresh human', message_id='human-2',
                              source=adapter.build_source(chat_id='42', chat_type='dm', user_id='42',
@@ -275,8 +275,8 @@ async def test_wake_walks_more_than_one_reset(tmp_path, monkeypatch):
     runner, authority, _adapter, _source, metadata = await _native_owner(tmp_path, monkeypatch, 'human-1')
     try:
         route = metadata['gateway_session_key']
-        runner.session_store.reset_session(route)
-        fresh = runner.session_store.reset_session(route)
+        await asyncio.to_thread(runner.session_store.reset_session, route)
+        fresh = await asyncio.to_thread(runner.session_store.reset_session, route)
         assert fresh is not None
         event = {'type': 'completion', 'session_id': 'proc-twice', 'started_at': 1, 'session_key': route,
                  'parent_session_id': fresh.session_id}
@@ -295,8 +295,8 @@ async def test_wake_without_any_envelope_still_refuses(tmp_path, monkeypatch):
     try:
         empty_source = adapter.build_source(chat_id='99', chat_type='dm', user_id='42',
                                             user_name='human', message_id=None)
-        empty = runner.session_store.get_or_create_session(empty_source)
-        fresh = runner.session_store.reset_session(empty.session_key)
+        empty = await asyncio.to_thread(runner.session_store.get_or_create_session, empty_source)
+        fresh = await asyncio.to_thread(runner.session_store.reset_session, empty.session_key)
         assert fresh is not None
         event = MessageEvent(text='notice', source=empty_source,
                              internal=True, metadata={'gateway_session_key': empty.session_key,
@@ -315,7 +315,7 @@ async def test_wake_after_nine_resets_still_reaches_the_old_envelope(tmp_path, m
         route = metadata['gateway_session_key']
         fresh = None
         for _ in range(9):
-            fresh = runner.session_store.reset_session(route)
+            fresh = await asyncio.to_thread(runner.session_store.reset_session, route)
         assert fresh is not None
         event = {'type': 'completion', 'session_id': 'proc-nine', 'started_at': 1, 'session_key': route,
                  'parent_session_id': fresh.session_id}
@@ -335,7 +335,7 @@ async def test_wake_does_not_borrow_across_users_on_a_shared_route(tmp_path, mon
         tmp_path, monkeypatch, 'human-1', fields, group_sessions_per_user=False)
     try:
         route = metadata['gateway_session_key']
-        fresh = runner.session_store.reset_session(route)
+        fresh = await asyncio.to_thread(runner.session_store.reset_session, route)
         assert fresh is not None
         event = MessageEvent(text='notice', source=adapter.build_source(**{**fields, 'user_id': '7'}),
                              internal=True, metadata={'gateway_session_key': route,
@@ -372,15 +372,15 @@ async def test_wake_crosses_an_intermediate_compression_tip(tmp_path, monkeypatc
     runner, authority, _adapter, _source, metadata = await _native_owner(tmp_path, monkeypatch, 'human-1')
     try:
         route = metadata['gateway_session_key']
-        first = runner.session_store.reset_session(route)
+        first = await asyncio.to_thread(runner.session_store.reset_session, route)
         assert first is not None
         tip = first.session_id + '-tip'
         seed_messages(authority.persistence, first.session_id, {'role': 'user', 'content': 'fresh'})
         authority.persistence.lineage.publish_compression_child(
             first.session_id, CompressionChild(session_id=tip, source='discord'),
             [NewMessage.from_live({'role': 'user', 'content': 'summary'})], require_compression_lease=False)
-        assert runner.session_store.advance_compression_session(route, first.session_id, tip) is not None
-        second = runner.session_store.reset_session(route)
+        assert await asyncio.to_thread(runner.session_store.advance_compression_session, route, first.session_id, tip) is not None
+        second = await asyncio.to_thread(runner.session_store.reset_session, route)
         assert second is not None
         assert authority.persistence.sessions.get(second.session_id).parent_session_id == tip
         event = {'type': 'completion', 'session_id': 'proc-compressed', 'started_at': 1,

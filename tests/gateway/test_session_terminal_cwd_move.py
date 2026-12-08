@@ -1,5 +1,6 @@
 """A workspace move clears the saved terminal cwd too (#41128 follow-up): the next command after a
 move runs in the new folder even when the session had ``cd``-ed before it."""
+import asyncio
 import pytest
 
 from gateway.session_terminal_cwd import persist_turn_cwd, restore_turn_cwd
@@ -58,7 +59,7 @@ async def test_a_refresh_whose_cwd_save_fails_still_publishes_its_committed_poli
     owner = _connect(authority)
     try:
         sid = (await _call(owner, 'session.create', request_id='t', source='cli', cwd=str(tmp_path)))['session_id']
-        assert store.set_session_metadata(authority.sessions[sid].route, 'terminal_cwd', str(tmp_path))
+        assert await asyncio.to_thread(store.set_session_metadata, authority.sessions[sid].route, 'terminal_cwd', str(tmp_path))
         mirror = store.sessions_dir / 'sessions.json'
         mirror.unlink(missing_ok=True)
         mirror.mkdir()

@@ -8,6 +8,7 @@ was the launch profile's own session-deletion marker, so the launch profile then
 for good: ``POST /api/sessions`` answered 409 ``session_deleted`` for a session it never had, and
 after a prune the refusal never aged out.
 """
+import asyncio
 import json
 import time
 from contextlib import asynccontextmanager
@@ -146,7 +147,7 @@ async def test_a_secondary_retirement_leaves_the_id_free_in_the_launch_profile(t
             with store._lock:
                 stale = store._snapshot_routing_locked()  # a worker's snapshot, saved late
             await retire(served, ref)
-            store._persist_routing_data(*stale)
+            await asyncio.to_thread(store._persist_routing_data, *stale)
         assert served.alpha_db.sessions.get(sid) is None
         assert own not in _durable(store) and launch_keyed not in _durable(store), \
             'a stale whole-index save restored the deleted route'
@@ -186,7 +187,7 @@ async def test_a_launch_delete_fences_only_the_launch_profiles_routes(tmp_path, 
         with store._lock:
             stale = store._snapshot_routing_locked()
         _delete_row(served.launch_db, 'user-42')
-        store._persist_routing_data(*stale)
+        await asyncio.to_thread(store._persist_routing_data, *stale)
         assert launch_key not in _durable(store), "a stale save restored the launch profile's deleted route"
         assert alpha_key in _durable(store), "alpha's route to its own session was refused"
         assert _conflict(served.alpha_db, 'user-42') == ('session_exists', 'Session already exists')
@@ -205,7 +206,7 @@ async def test_a_shared_fence_an_earlier_release_wrote_still_guards_every_route(
         _past_the_horizon(served.launch_db)
         key = 'agent:alpha:telegram:9'
         store._entries[key] = _entry(key, 'gone')
-        store._save()
+        await asyncio.to_thread(store._save)
         assert key not in _durable(store)
         assert key not in json.loads((store.sessions_dir / 'sessions.json').read_text())
         store._save_sessions_json({key: store._entries.pop(key).to_dict()})  # an earlier release's unfiltered mirror
@@ -252,18 +253,18 @@ async def test_a_delayed_snapshot_cannot_restore_a_pruned_route_once_its_fence_a
     async with _served(tmp_path, monkeypatch) as served:
         store = served.store
         key, sid, stale = await _pruned_alpha_route(served, tmp_path)
-        store._persist_routing_data(*stale)
+        await asyncio.to_thread(store._persist_routing_data, *stale)
         assert key not in _durable(store)
         assert key not in _mirror(store), 'the sessions.json mirror kept the pruned route'
         _past_the_horizon(served.alpha_db, served.launch_db)
-        _restart(store)
+        await asyncio.to_thread(_restart, store)
         assert key not in store._entries, 'a pruned route came back on startup after its fence aged out'
 
         seed_session(served.alpha_db, sid, 'telegram')
         store._entries[key] = _entry(key, sid)
-        store._save()
+        await asyncio.to_thread(store._save)
         assert key in _durable(store) and key in _mirror(store), 'the recreated id was refused a route'
-        _restart(store)
+        await asyncio.to_thread(_restart, store)
         assert store._entries[key].session_id == sid
 
 
@@ -286,10 +287,10 @@ async def test_a_pruned_id_routes_again_after_the_owner_alone_sweeps_past_the_ho
 
         seed_session(served.alpha_db, sid, 'telegram')
         store._entries[key] = _entry(key, sid)
-        store._save()
+        await asyncio.to_thread(store._save)
         assert key in _durable(store), 'an expired shared fence refused the recreated route'
         assert key in _mirror(store), 'an expired shared fence kept the recreated route out of sessions.json'
-        _restart(store)
+        await asyncio.to_thread(_restart, store)
         assert store._entries[key].session_id == sid
 
 
@@ -342,7 +343,7 @@ async def test_a_secondary_delete_fence_outlives_the_horizon_while_a_prune_fence
             store._routing_persistence.routing.upsert_routing_entry(key, json.dumps(stale[0][key]), routing_scope=store._routing_scope())
             assert key not in _durable(store), f'an aged delete fence let a per-entry save restore {key}'
         store._save_sessions_json({key: stale[0][key] for key in keys})  # a mirror written before the delete
-        _restart(store)
+        await asyncio.to_thread(_restart, store)
         for key in keys:
             assert key not in store._entries, f'an aged delete fence let the sessions.json import restore {key}'
 
@@ -364,11 +365,11 @@ async def test_a_start_within_the_horizon_strips_a_pruned_route_from_an_older_mi
         key, _sid, stale = await _pruned_alpha_route(served, tmp_path)
         store._write_sessions_json = mirror
         store._save_sessions_json(stale[0])
-        _restart(store)
+        await asyncio.to_thread(_restart, store)
         assert key not in store._entries
         assert key not in _mirror(store), 'the start kept the pruned route in the mirror'
         _past_the_horizon(served.alpha_db, served.launch_db)
-        _restart(store)
+        await asyncio.to_thread(_restart, store)
         assert key not in store._entries, 'a pruned route came back on startup after its fence aged out'
 
 
@@ -398,23 +399,23 @@ async def test_a_pruned_route_stays_out_of_the_mirror_and_a_reused_id_keeps_one_
                 'request_id': 'r', 'source': 'gui', 'cwd': str(tmp_path), 'model': 'frozen', 'toolsets': []})
             sid = ref.session_id
             store._entries[key] = _routed_entry(key, sid, '333')
-            store._save()  # a full save while mirror writes are on
+            await asyncio.to_thread(store._save)  # a full save while mirror writes are on
             assert key in _mirror(store)
             store._write_sessions_json = mirror
             await _prune(served, ref)
         if not mirror:
-            _restart(store)
+            await asyncio.to_thread(_restart, store)
             assert key not in store._entries, 'a start inside the horizon restored the pruned route'
         _age_retirements(served.alpha_db, served.launch_db)  # a quiet week: no full save, no restart
-        _restart(store)
+        await asyncio.to_thread(_restart, store)
         assert key not in store._entries, 'the first start past the horizon restored the pruned route'
         assert key not in _mirror(store)
 
         status, text = await _create(served, sid)  # the launch profile reuses the id
         assert status == 201, text
         store._entries[launch_key] = _routed_entry(launch_key, sid, '444')
-        store._save()
-        _restart(store)
+        await asyncio.to_thread(store._save)
+        await asyncio.to_thread(_restart, store)
         routes = sorted(k for k, v in _durable(store).items() if json.loads(v).get('session_id') == sid)
         assert routes == [launch_key], routes
         bindings = [(sid, entry.origin, None) for entry in store.list_sessions()
@@ -439,7 +440,7 @@ async def test_a_malformed_retirement_value_fences_its_route_without_aborting_a_
                   'agent:alpha:telegram:3': 'fine'}
         for key, sid in routes.items():
             store._entries[key] = _entry(key, sid)
-        store._save()
+        await asyncio.to_thread(store._save)
         assert set(_durable(store)) == {'agent:alpha:telegram:3'}, 'a malformed value aborted the whole-index save'
         for key in ('agent:alpha:telegram:1', 'agent:alpha:telegram:2'):
             store._routing_persistence.routing.upsert_routing_entry(
@@ -448,7 +449,7 @@ async def test_a_malformed_retirement_value_fences_its_route_without_aborting_a_
 
         raw_holder(store._routing_persistence)._execute_write(lambda conn: conn.execute('DELETE FROM gateway_routing'))
         store._save_sessions_json({key: _entry(key, sid).to_dict() for key, sid in routes.items()})
-        _restart(store)
+        await asyncio.to_thread(_restart, store)
         assert set(store._entries) == {'agent:alpha:telegram:3'}, 'a malformed value aborted the import'
 
         # The lane's other reads of these values: listing, reclaiming and rewriting a marker.
@@ -479,7 +480,7 @@ async def test_deleting_the_launch_session_keeps_an_earlier_releases_shared_fenc
         store._routing_persistence.routing.upsert_routing_entry(key, json.dumps(stale), routing_scope=store._routing_scope())
         assert key not in _durable(store), "a per-entry save restored alpha's deleted route"
         store._save_sessions_json({key: stale})
-        _restart(store)
+        await asyncio.to_thread(_restart, store)
         assert key not in store._entries, "the sessions.json import restored alpha's deleted route"
         _past_the_horizon(served.launch_db)
         assert served.launch_db.state_meta.get(retired_session_key('user-42')) is not None, 'the delete shortened the marker'
@@ -504,5 +505,5 @@ async def test_deleting_the_launch_session_writes_a_launch_only_marker(tmp_path,
         store._routing_persistence.routing.upsert_routing_entry(key, json.dumps(entry), routing_scope=store._routing_scope())
         assert key in _durable(store), "the launch delete fenced alpha's route"
         store._save_sessions_json({key: entry})
-        _restart(store)
+        await asyncio.to_thread(_restart, store)
         assert store._entries[key].session_id == 'user-42'

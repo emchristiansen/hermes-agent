@@ -195,7 +195,7 @@ async def test_multiplexed_stamped_admission_queued_across_a_restart_runs_in_its
                 if legacy_owner:
                     entry = next(e for e in runner.session_store.list_sessions() if e.origin.chat_id == 'chan-w')
                     entry.transport_profile = None
-                    runner.session_store._save_entry(entry.session_key)
+                    await asyncio.to_thread(runner.session_store._save_entry, entry.session_key)
                     assert runner.session_store.lookup_by_session_key(entry.session_key).transport_profile is None
         finally:
             _close(runner)

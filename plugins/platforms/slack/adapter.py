@@ -4173,7 +4173,8 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
             return True
         if thread_marker in self._mentioned_threads or event_thread_ts in self._mentioned_threads:
             return True
-        if is_thread_reply and self._has_active_session_for_thread(
+        if is_thread_reply and await asyncio.to_thread(
+            self._has_active_session_for_thread,
             channel_id=channel_id, thread_ts=event_thread_ts, user_id=user_id, team_id=team_id,
             chat_type=chat_type):
             return True
@@ -4413,7 +4414,8 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
         thread_root_media_types: list[str] = []
         if not is_thread_reply:
             return channel_context, thread_root_media_urls, thread_root_media_types
-        has_active_thread_session = self._has_active_session_for_thread(
+        has_active_thread_session = await asyncio.to_thread(
+            self._has_active_session_for_thread,
             channel_id=channel_id, thread_ts=event_thread_ts, user_id=user_id, team_id=team_id,
             chat_type="dm" if is_dm else "group")
 

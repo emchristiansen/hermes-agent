@@ -1,4 +1,5 @@
 """Local creation is durable before publication and restart never replays a claim."""
+import asyncio
 import json
 from types import SimpleNamespace
 
@@ -136,7 +137,7 @@ async def test_branch_and_local_entries_keep_the_routing_prune_sweep_running(tmp
     bind_api_session(authority, 'api-owner')
     branched = await mutate_session(authority, actor, ref, dict(session_id=ref.session_id, request_id='branch',
         expected_revision=0, expected_generation=0, operation='branch', payload={}))
-    telegram = store.get_or_create_session(
+    telegram = await asyncio.to_thread(store.get_or_create_session, 
         SessionSource(platform=Platform.TELEGRAM, chat_id='7', user_id='7', chat_type='dm'))
     # Cold store: only the durable index feeds the sweep.
     cold = SessionStore(tmp_path / 'sessions', GatewayConfig())

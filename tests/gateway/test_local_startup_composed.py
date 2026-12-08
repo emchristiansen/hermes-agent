@@ -87,7 +87,7 @@ async def test_two_home_restart_and_hot_reserve_keep_recovery_contract(tmp_path,
             with owner_scope(authority):
                 ids = {kind: _create(authority, kind).session_id
                        for kind in ('queued', 'unknown', 'close', 'ended', 'compressed')}
-                ids['orphans'] = _empty_cron_receipts(authority, monkeypatch, count=4)
+                ids['orphans'] = await _empty_cron_receipts(authority, monkeypatch, count=4)
                 for kind in ('queued', 'unknown', 'close'):
                     sid = ids[kind]
                     row, _ = authority.persistence.admissions.admit(epoch=authority.epoch,

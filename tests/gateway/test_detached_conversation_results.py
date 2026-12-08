@@ -106,7 +106,7 @@ async def test_a_result_of_the_apps_turn_that_finishes_after_the_chat_resumed_th
     runner, adapter, authority, source, sent, ran, _gates, lane, ref_a = await _moved_on(monkeypatch)
     a = ref_a.session_id
     assert await _app_turn(authority, ref_a, 'start a job') == ('terminal', 'completed')
-    evt = _process_event(runner, authority.sessions[a], a, exit_code=0, output='done')
+    evt = await _process_event(runner, authority.sessions[a], a, exit_code=0, output='done')
     await _chat(adapter, source, sent, '/resume First chat')
     ran_before = len(ran)
 

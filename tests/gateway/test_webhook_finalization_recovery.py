@@ -55,7 +55,7 @@ async def settled_before_finalizer(*, compress=False):
                 [NewMessage.from_live({"role": "user", "content": "retained summary"})],
                 require_compression_lease=False,
             )
-            assert runner.session_store.advance_compression_session(
+            assert await asyncio.to_thread(runner.session_store.advance_compression_session, 
                 entry.session_key, logical, physical
             ) is not None
             # The logical webhook still owns terminal settlement/finalization

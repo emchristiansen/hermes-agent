@@ -9,18 +9,18 @@ from tests.fixtures.storage_holder import raw_holder
 
 
 
-def _empty_cron_receipts(authority, monkeypatch, count=12):
+async def _empty_cron_receipts(authority, monkeypatch, count=12):
     import time
     from gateway.session_cron import _actor, _create
     from gateway.session_local import commit_local_session
     monkeypatch.setattr('cron.jobs.get_job', lambda jid: {'id': jid, 'name': jid, 'prompt': 'synthetic', 'model': 'fixture-model'})
     ids = []
     for i in range(count):
-        receipt, _ = _create(authority, _actor(authority, None), {
+        receipt, _ = await _create(authority, _actor(authority, None), {
             'job_id': 'synthetic', 'request_id': str(i), 'extra_prompt': None})
-        commit_local_session(authority.persistence, epoch=authority.epoch, receipt=receipt)
+        await asyncio.to_thread(commit_local_session, authority.persistence, epoch=authority.epoch, receipt=receipt)
         ids.append(receipt['session_id'])
-    raw_holder(authority.persistence)._execute_write(lambda conn: conn.executemany(
+    await asyncio.to_thread(raw_holder(authority.persistence)._execute_write, lambda conn: conn.executemany(
         'UPDATE sessions SET started_at=?, last_activity_at=? WHERE id=?',
         [(time.time() - 8 * 3600, time.time() - 8 * 3600, sid) for sid in ids]))
     return ids
@@ -33,7 +33,7 @@ async def test_local_backlog_read_leaves_owner_loop_responsive(tmp_path, monkeyp
     from gateway.run_runtime import recover_gateway_native_sessions
 
     first, _ = await _owner(tmp_path, monkeypatch)
-    ids = _empty_cron_receipts(first, monkeypatch)
+    ids = await _empty_cron_receipts(first, monkeypatch)
     assert all(first.persistence.sessions.get(sid).message_count == 0 for sid in ids)
     owner_thread = threading.get_ident()
     entered, release, control = threading.Event(), threading.Event(), threading.Event()
@@ -82,7 +82,7 @@ async def test_exhausted_reader_fallback_keeps_idle_reads_nonnested(tmp_path, mo
     from contextlib import contextmanager
     from gateway.session_local_startup import recover_local_sessions_async
     authority, _ = await _owner(tmp_path, monkeypatch)
-    ids = _empty_cron_receipts(authority, monkeypatch, count=3)
+    ids = await _empty_cron_receipts(authority, monkeypatch, count=3)
     db, reads, local = raw_holder(authority.persistence), [], threading.local()
     monkeypatch.setattr(db, '_checkout_read_conn', lambda: None)
     original = db._read_ctx

@@ -46,7 +46,7 @@ async def test_delete_of_secondary_profile_session_does_not_409(tmp_path, monkey
             store._entries['agent:main:telegram:111'] = SessionEntry(
                 session_key='agent:main:telegram:111', session_id=ref.session_id,
                 created_at=now, updated_at=now)
-            store._save()
+            await asyncio.to_thread(store._save)
             result = await mutate_session(authority, actor, ref, dict(
                 session_id=ref.session_id, request_id='delete', expected_revision=0,
                 expected_generation=0, operation='delete', payload={}))
@@ -105,7 +105,7 @@ async def test_a_stale_routing_save_cannot_restore_a_deleted_secondary_route(tmp
             await mutate_session(authority, actor, ref, dict(
                 session_id=ref.session_id, request_id='delete', expected_revision=0,
                 expected_generation=0, operation='delete', payload={}))
-            store._persist_routing_data(*stale)
+            await asyncio.to_thread(store._persist_routing_data, *stale)
         routing_db = store._routing_persistence
         assert key not in routing_db.routing.load_routing_entries(routing_scope=store._routing_scope())
         assert session_row(authority.persistence, ref.session_id) is None

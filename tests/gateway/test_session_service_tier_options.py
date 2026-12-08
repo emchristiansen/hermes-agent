@@ -119,8 +119,8 @@ async def test_service_tier_config_publishes_route_gated_fast_for_cold_messaging
     authority = await initialize_session_authority(runner, profile_id=str(tmp_path), instance_id='owner')
     source_ok = SessionSource(platform=Platform.TELEGRAM, chat_id='cold-ok', user_id='u-1', chat_type='dm')
     source_no = SessionSource(platform=Platform.TELEGRAM, chat_id='cold-no', user_id='u-2', chat_type='dm')
-    sid_ok = authority.register(source_ok).session_id
-    sid_no = authority.register(source_no).session_id
+    sid_ok = (await authority.register_async(source_ok)).session_id
+    sid_no = (await authority.register_async(source_no)).session_id
     runner.session_store.set_model_override(
         authority.sessions[sid_no].route,
         {

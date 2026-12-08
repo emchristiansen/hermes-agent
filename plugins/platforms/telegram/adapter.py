@@ -5712,7 +5712,7 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
                 if notice else f"[The user attempted to send a {kind}{named} but it could not be downloaded.]",
             )
 
-    def _observe_unmentioned_group_message(
+    async def _observe_unmentioned_group_message(
         self, message: Message, msg_type: MessageType, update_id: Optional[int] = None, event: Optional[MessageEvent] = None) -> None:
         """Append skipped group chatter to the target session without dispatching."""
         store = getattr(self, "_session_store", None)
@@ -5721,14 +5721,15 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
         adapter_name = getattr(self, "name", "telegram")
         try:
             event = event or self._build_message_event(message, msg_type, update_id=update_id)
-            session_entry = store.get_or_create_session(self._telegram_group_observe_shared_source(event.source))
+            session_entry = await asyncio.to_thread(
+                store.get_or_create_session, self._telegram_group_observe_shared_source(event.source))
             entry = {
                 "role": "user", "content": self._telegram_group_observe_attributed_text(event),
                 "timestamp": time.time(), "observed": True}
             if event.message_id:
                 entry["message_id"] = str(event.message_id)
             self._accept_update()
-            store.append_to_transcript(session_entry.session_id, entry)
+            await asyncio.to_thread(store.append_to_transcript, session_entry.session_id, entry)
             logger.info(
                 "[%s] Telegram group message observed (no bot trigger): chat=%s from=%s", adapter_name,
                 getattr(getattr(message, "chat", None), "id", "unknown"), event.source.user_id or "unknown")
@@ -5826,12 +5827,12 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
             level, "[Telegram] Blocked %s %s in chat %s", what, getattr(getattr(msg, "from_user", None), "id", None),
             getattr(getattr(msg, "chat", None), "id", None))
 
-    def _gate_or_observe(self, msg, update, msg_type: MessageType) -> bool:
+    async def _gate_or_observe(self, msg, update, msg_type: MessageType) -> bool:
         """Group trigger gate; observes unmentioned chatter when configured. True = proceed."""
         if self._should_process_message(msg):
             return True
         if self._should_observe_unmentioned_group_message(msg):
-            self._observe_unmentioned_group_message(msg, msg_type, update_id=update.update_id)
+            await self._observe_unmentioned_group_message(msg, msg_type, update_id=update.update_id)
         return False
 
     async def _build_triggered_event(self, msg, update, msg_type: MessageType) -> MessageEvent:
@@ -5854,7 +5855,7 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
             return
         if await self.consume_vault_code_reply(msg):  # a one-time code: deleted, handed over, never a turn
             return
-        if not self._gate_or_observe(msg, update, MessageType.TEXT):
+        if not await self._gate_or_observe(msg, update, MessageType.TEXT):
             return
         await self._ensure_forum_commands(update.message)
         self._enqueue_text_event(await self._build_triggered_event(msg, update, MessageType.TEXT))
@@ -5895,7 +5896,7 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
         # Before the gate: a GPS tick in place is not new input, observed or not (#151333).
         if lat is None or lon is None or is_redundant_live_refresh(self, msg, location, lat, lon):
             return
-        if not self._gate_or_observe(msg, update, MessageType.LOCATION):
+        if not await self._gate_or_observe(msg, update, MessageType.LOCATION):
             return
         parts = ["[The user shared a location pin.]"]
         if venue:
@@ -6180,7 +6181,7 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
                 if msg.caption:
                     _event.text = self._clean_bot_trigger_text(expand_link_entities(msg))
                 await self._cache_observed_media(msg, _event)
-                self._observe_unmentioned_group_message(msg, _event.message_type, update_id=update.update_id, event=_event)
+                await self._observe_unmentioned_group_message(msg, _event.message_type, update_id=update.update_id, event=_event)
             return
         event = self._build_message_event(msg, self._media_message_type(msg), update_id=update.update_id)
         if msg.caption:
