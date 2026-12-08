@@ -8,6 +8,7 @@ from contextlib import closing
 import pytest
 
 from persistence.sqlite._holder import StoreHolder
+from sqlite_support import _WAL_SIZE_LIMIT_BYTES, is_sqlite_wal_reset_vulnerable
 
 
 @pytest.mark.parametrize("journal_mode", ["delete", "wal"])
@@ -39,7 +40,11 @@ def test_blocked_probe_resolves_writer_mode_before_first_write(tmp_path, monkeyp
             if journal_mode == "wal":
                 assert db._wal_active
                 assert db._conn.execute("PRAGMA wal_autocheckpoint").fetchone()[0] == 0
-                assert db._checkpoint_worker.thread.is_alive()
+                assert db._conn.execute("PRAGMA journal_size_limit").fetchone()[0] == _WAL_SIZE_LIMIT_BYTES
+                if is_sqlite_wal_reset_vulnerable():
+                    assert db._checkpoint_worker is None
+                else:
+                    assert db._checkpoint_worker.thread.is_alive()
             else:
                 assert not db._wal_active
                 assert db._checkout_read_conn() is None
@@ -54,3 +59,23 @@ def test_confirmed_wal_file_keeps_read_pool(tmp_path):
         assert db._wal_active is True
     finally:
         db.close()
+
+
+def test_existing_wal_on_vulnerable_sqlite_has_no_concurrent_checkpoint(tmp_path, monkeypatch):
+    from persistence.sqlite._state import checkpoint
+
+    path = tmp_path / "state.db"
+    with closing(sqlite3.connect(path)) as seed:
+        assert seed.execute("PRAGMA journal_mode=WAL").fetchone()[0] == "wal"
+        seed.execute("CREATE TABLE sample(value)")
+
+    # SQLite 3.51.2 predates the upstream WAL-reset fix in 3.51.3.
+    monkeypatch.setattr(sqlite3, "sqlite_version_info", (3, 51, 2))
+    with StoreHolder(path) as db:
+        assert db._wal_active
+        assert db._checkpoint_worker is None
+        assert db._conn.execute("PRAGMA wal_autocheckpoint").fetchone()[0] == 0
+        db._execute_write(lambda conn: conn.execute("INSERT INTO sample VALUES (1)"))
+        monkeypatch.setattr(checkpoint, "_connect_tracked_db", lambda *a, **kw: pytest.fail("opened a checkpoint connection"))
+        db._try_wal_checkpoint()
+        assert db._read_one("SELECT value FROM sample")[0] == 1

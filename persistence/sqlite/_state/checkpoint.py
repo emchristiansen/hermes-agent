@@ -46,6 +46,9 @@ class WalCheckpointer:
 
 def run_pass(holder, previous):
     """Return the WAL signature for comparison after a full idle interval."""
+    # Even PASSIVE can race a writer resetting the WAL on affected SQLite releases.
+    if is_sqlite_wal_reset_vulnerable():
+        return None
     try:
         wal = Path(str(holder.db_path) + "-wal")
         stat = wal.stat()
@@ -66,8 +69,7 @@ def run_pass(holder, previous):
             if not holder._checkpoint_allowed():
                 return None
             busy, frames, copied = conn.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone()
-            if (signature == previous and not busy and frames == copied and frames >= 0
-                    and not is_sqlite_wal_reset_vulnerable() and holder._checkpoint_allowed()):
+            if signature == previous and not busy and frames == copied and frames >= 0 and holder._checkpoint_allowed():
                 now = wal.stat()
                 if signature == (now.st_ino, now.st_mtime_ns, now.st_size):
                     conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()

@@ -63,7 +63,7 @@ from persistence.sqlite._state.repair import _claim_repair_attempt, preflight_db
 from persistence.conversation.messages import ReadCheck
 from persistence.core.errors import CompressionInProgress, DeclarativeDrift
 from persistence.sqlite._state import checkpoint
-from sqlite_support import apply_database_pragmas, apply_wal_with_fallback
+from sqlite_support import _apply_wal_companions, apply_database_pragmas, apply_wal_with_fallback
 from storage_errors import is_malformed_db_error, is_sqlite_lock_error
 from storage_user_copy import set_last_init_error
 
@@ -610,6 +610,8 @@ class StoreHolder:
             # normalize any sidecars that became visible during WAL setup.
             _secure_state_db_files(self.db_path)
             if self._wal_active:
+                # An initially blocked mode probe leaves these per-connection settings untouched.
+                _apply_wal_companions(conn)
                 conn.execute(f"PRAGMA cache_size={-checkpoint.WRITER_CACHE_KIB}")
             apply_database_pragmas(conn, db_label="state.db")
             if self._wal_active:
@@ -1384,7 +1386,7 @@ class StoreHolder:
         return None
 
     def _start_checkpointer(self):
-        if self._wal_active and not self.read_only:
+        if self._wal_active and not self.read_only and not checkpoint.is_sqlite_wal_reset_vulnerable():
             self._checkpoint_worker = checkpoint.WalCheckpointer(self)
             self._checkpoint_worker.thread.start()
 
