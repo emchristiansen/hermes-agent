@@ -176,7 +176,7 @@ def review_continue(peer, home, workspace, receipt, clients, wait_for):
     import sqlite3
     with closing(sqlite3.connect((home / 'state.db').as_uri() + '?mode=ro', uri=True)) as db:
         from tests.fixtures.storage_holder import policy_key
-        receipt['b_seed'] = json.loads(db.execute('SELECT value FROM state_meta WHERE key=?',
+        receipt['b_seed'] = json.loads(db.execute('SELECT value FROM local_binding_records WHERE key=?',
                                                   (policy_key(b_sid),)).fetchone()[0]).get('review_seed')
         receipt['b_rows'] = [list(r) for r in db.execute(
             'SELECT session_id, role, active, compacted, substr(coalesce(content, \'\'), 1, 80) FROM messages '

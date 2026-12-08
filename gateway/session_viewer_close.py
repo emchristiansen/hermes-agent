@@ -304,6 +304,9 @@ async def settle_viewer_close(authority, session_id):
         live.event_stream.release()
     from gateway.session_retirement import retire_closed
     retire_closed(authority, session_id, live, target, idle_stamp)
+    if platform == 'kanban':
+        await tracked_write(authority, partial(authority_persistence(authority).bindings.retire_kanban_receipts,
+                                               epoch=authority.epoch, session_id=session_id))
 
 
 async def _resolve_abandoned_unknown(authority, session_id, live, close):

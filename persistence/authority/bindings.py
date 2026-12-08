@@ -281,6 +281,13 @@ class SessionBindingRepository(Protocol):
         """Bind an API route in one write, in order: epoch; ``gate`` (a callable answered here) raised as ``AuthorityRefusal``; a retired id is ``not_found``; with ``walked_from`` every generation of ``api_generation_id(walked_from, n)`` before the id must still be retired (its sweep expiry is dropped), else ``chain_moved``; a stored binding of another storage source is ``permission_denied``, one with another declared key ``admission_conflict``, else nothing is written; the declared key held by another session is ``admission_conflict``, else reserved; a row of another source is ``permission_denied``; a ``bot_room`` title that differs or another session holds is ``admission_conflict``; a row on another session key adopts only the caller's declared or legacy key (registered, stamped into the receipt), else ``admission_conflict``; the route held by another session that has its own binding is ``admission_conflict``. Then the row (inserted if absent, hidden for ``bot_room``), its route columns, the routing entry and the receipt."""
         ...
 
+    def retire_kanban_receipts(self, *, epoch: int, session_id: str | None) -> None:
+        """Remove ended, settled runs from boot recovery while preserving exact historical lookup.
+
+        With no session id, sweep the live set in resumable batches.
+        """
+        ...
+
     def release_handed_off_receipts(self, *, epoch: int, lanes: frozenset[str]) -> dict[str, tuple[str, str]]:
         """One write: epoch, then every receipt whose current target row now carries another route and a source in ``lanes`` is handed off: its earlier segments take the lane's identity, the conversation's title follows its head, and the receipt and its legacy binding are deleted. Returns owner to (row, source) for the receipts handed off."""
         ...

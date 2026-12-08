@@ -88,7 +88,7 @@ def delete_targets(conn, session_id, rule=None):
     # shows one row for it, so its delete takes the creation id (policy, FIFO) and every segment.
     owner = local_lineage_owner(conn, session_id)
     targets.add(owner)
-    saved = conn.execute('SELECT value FROM state_meta WHERE key=?',
+    saved = conn.execute('SELECT value FROM local_binding_records WHERE key=?',
                          (POLICY_PREFIX + owner,)).fetchone()
     if saved is not None:
         receipt = json.loads(saved[0])

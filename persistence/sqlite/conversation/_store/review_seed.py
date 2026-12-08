@@ -27,7 +27,7 @@ def _source_target(conn, intent: Mapping[str, Any], owner_db: str):
         return None, intent['unavailable']
     if intent['db'] != owner_db:
         return None, 'different_owner_store'
-    row = conn.execute('SELECT value FROM state_meta WHERE key=?', (POLICY_PREFIX + intent['session_id'],)).fetchone()
+    row = conn.execute('SELECT value FROM local_binding_records WHERE key=?', (POLICY_PREFIX + intent['session_id'],)).fetchone()
     if row is None:
         return None, 'source_session_missing'
     from persistence.sqlite.conversation._store.local_lineage import validate_local_lineage
@@ -81,12 +81,12 @@ def seed_review_continuity(holder: StoreHolder, *, epoch: int, session_id: str, 
 
     def write(conn):
         _epoch(conn, epoch)
-        row = conn.execute('SELECT value FROM state_meta WHERE key=?', (key,)).fetchone()
+        row = conn.execute('SELECT value FROM local_binding_records WHERE key=?', (key,)).fetchone()
         if row is None:
             raise AuthorityRefusal('storage_unavailable')
         receipt = json.loads(row[0])
         if 'review_seed' not in receipt:
             receipt['review_seed'] = _seed(holder, conn, session_id, intent, owner_db)
-            conn.execute('UPDATE state_meta SET value=? WHERE key=?', (_json(receipt), key))
+            conn.execute('UPDATE local_binding_records SET value=? WHERE key=?', (_json(receipt), key))
         return receipt['review_seed']
     return holder._execute_write(write)

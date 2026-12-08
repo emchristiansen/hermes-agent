@@ -25,6 +25,11 @@ def moved_receipts(conn, target_ids=None):
         "WHERE m.key GLOB ? AND s.session_key IS NOT NULL "
         "AND s.session_key IS NOT CASE WHEN json_valid(m.value) THEN json_extract(m.value, '$.route') END",
         (len(POLICY_PREFIX) + 1, POLICY_PREFIX + '*')).fetchall()
+    if target_ids:
+        rows.extend(conn.execute(
+            "SELECT m.session_id,m.target,s.source FROM kanban_closed_bindings m JOIN sessions s ON s.id=m.target "
+            "WHERE m.target IN (SELECT value FROM json_each(?)) AND s.session_key IS NOT NULL "
+            "AND s.session_key IS NOT json_extract(m.value,'$.route')", (json.dumps(list(target_ids)),)))
     return {owner: (target, source) for owner, target, source in rows
             if target_ids is None or target in target_ids}
 
@@ -32,7 +37,8 @@ def moved_receipts(conn, target_ids=None):
 def release_receipts(conn, owners):
     """Retire *owners*' local receipts (creation policy and legacy binding): the row they guarded now
     belongs to a messaging lane, which restores it from its route like any other platform session."""
-    conn.executemany('DELETE FROM state_meta WHERE key IN (?,?)',
+    conn.executemany('DELETE FROM kanban_launch_contexts WHERE session_id=?', [(owner,) for owner in owners])
+    conn.executemany('DELETE FROM local_binding_records WHERE key IN (?,?)',
                      [(POLICY_PREFIX + owner, LEGACY_PREFIX + owner) for owner in owners])
 
 
@@ -48,7 +54,7 @@ def hand_off_conversations(conn, moved):
     handed off: one whose lineage is malformed stays as it is (its own reads refuse it, logged)."""
     handed = {}
     for owner, (target, source) in moved.items():
-        saved = conn.execute('SELECT value FROM state_meta WHERE key=?', (POLICY_PREFIX + owner,)).fetchone()
+        saved = conn.execute('SELECT value FROM local_binding_records WHERE key=?', (POLICY_PREFIX + owner,)).fetchone()
         lineage = (_receipt(saved[0]) or {}).get('lineage', [owner]) if saved else [owner]
         if not isinstance(lineage, list) or not all(isinstance(sid, str) for sid in lineage):
             continue

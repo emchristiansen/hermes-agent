@@ -677,9 +677,9 @@ def test_lost_turn_lease_flush_fails_fast_without_patience_retry(
     sleeps = []
     original = db._sleep_before_write_retry
 
-    def track_sleep(deadline, patience_s):
-        sleeps.append(patience_s)
-        return original(deadline, patience_s)
+    def track_sleep(started, deadline):
+        sleeps.append(deadline)
+        return original(started, deadline)
 
     monkeypatch.setattr(db, "_sleep_before_write_retry", track_sleep)
     monkeypatch.setattr(StoreHolder, "_COMPRESSION_BUSY_WAIT_S", 5.0)

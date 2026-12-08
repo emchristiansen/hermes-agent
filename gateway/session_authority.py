@@ -1606,6 +1606,7 @@ async def initialize_session_authority(runner, *, profile_id, instance_id, persi
     await asyncio.to_thread(redeliver_recovered_messages, persistence, epoch)
     await asyncio.to_thread(backfill_legacy_session_owners, persistence)
     await asyncio.to_thread(backfill_compression_created_sources, persistence)
+    await asyncio.to_thread(persistence.bindings.retire_kanban_receipts, epoch=epoch, session_id=None)
     from gateway.session_local_recovery import release_handed_off_receipts
     await asyncio.to_thread(release_handed_off_receipts, persistence, epoch=epoch)
     from gateway.session_bot import release_superseded_bot_chat_at_boot

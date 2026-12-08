@@ -380,10 +380,19 @@ def test_a_failed_first_ledger_write_leaves_a_receipt_the_ended_run_records_lost
                                               failure_limit=99, release_claim=True, end_run=True, force_trip=True)
                 assert kb.get_task(conn, tid).status == 'blocked'
                 assert not kb.unblock_task(conn, tid, expected_terminal_run=run)  # (missing)
+                from hermes_cli.kanban_db_retry_policy import OWNER_ADMISSION_LOST_EVENT, OwnerAdmissionLoss
+                with kb.write_txn(conn):
+                    kb._append_event(conn, tid, OWNER_ADMISSION_LOST_EVENT,
+                                     dict(receipt, session_id='other-owner', outcome=OwnerAdmissionLoss.NEVER_COMMITTED.value),
+                                     run_id=run)
+                store.bindings.retire_kanban_receipts(epoch=owner.authority.epoch, session_id=None)
+                assert sid in store.bindings.local_session_ids()
                 ok, message = record_owner_admission_lost(
                     conn, tid, expected_terminal_run=run, expected_session=sid, reason='ledger write failed',
                     author='test', write_txn=kb.write_txn, append_event=kb._append_event)
                 assert ok, message
+            store.bindings.retire_kanban_receipts(epoch=owner.authority.epoch, session_id=None)
+            assert sid not in store.bindings.boot_session_ids()
             with pytest.raises(AuthorityRefusal, match='stale_kanban_claim'):
                 await run_task(redial, owner.params)  # the lost attempt is never admitted afterwards
             assert store.admissions.list(session_id=sid, pending_only=False) == []

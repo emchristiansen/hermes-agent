@@ -19,6 +19,7 @@ from session_rules.legacy_local import not_client_labels
 from session_rules.local_create import same_create_retry
 
 from ..gateway._local_lineage import hand_off_conversations, moved_receipts
+from . import kanban_receipts
 from ._runtime import _epoch, _json
 
 
@@ -31,14 +32,15 @@ def commit_local_session(holder, *, epoch, receipt, client_request, created_sour
             # Lost (a copy): never judge a retry by this attempt's own filtered map instead.
             raise AuthorityRefusal('invalid_params')
         request = {}
-    encoded = _json(receipt)
-    receipt = json.loads(encoded)
+    receipt = json.loads(_json(receipt))
+    compact, snapshot = kanban_receipts.packed(receipt)
+    encoded = _json(compact)
     sid, route = receipt['session_id'], receipt['route']
     from ..conversation._store.local import POLICY_PREFIX
     key = POLICY_PREFIX + sid
     def write(conn):
         _epoch(conn, epoch)
-        old = conn.execute('SELECT value FROM state_meta WHERE key=?', (key,)).fetchone()
+        old = conn.execute('SELECT value FROM local_binding_records WHERE key=?', (key,)).fetchone()
         if old is not None:
             try:
                 saved = json.loads(old[0])
@@ -49,7 +51,7 @@ def commit_local_session(holder, *, epoch, receipt, client_request, created_sour
                 raise AuthorityRefusal('storage_unavailable') from exc
             if not same:
                 raise AuthorityRefusal('invalid_params')
-            return saved, False
+            return kanban_receipts.hydrated(conn, saved), False
         from ..conversation._store.retirement import RETIRED_PREFIX
         if conn.execute('SELECT 1 FROM state_meta WHERE key=?', (RETIRED_PREFIX + sid,)).fetchone():
             # Deleted: its receipt was retired with the transcript; a create/cron retry must not
@@ -83,6 +85,7 @@ def commit_local_session(holder, *, epoch, receipt, client_request, created_sour
         conn.execute("INSERT INTO gateway_routing(scope,session_key,entry_json,updated_at) VALUES('',?,?,?)",
                      (route, _json(entry), started))
         conn.execute('INSERT INTO state_meta(key,value) VALUES(?,?)', (key, encoded))
+        kanban_receipts.store_snapshot(conn, sid, snapshot)
         return receipt, True
     return holder._execute_write(write)
 
@@ -106,10 +109,20 @@ def release_handed_off_receipts(holder, *, epoch, lanes):
     restores from its route like any other platform session, and move the rest of its conversation
     there with it (``hand_off_conversations``). Only receipts whose CURRENT target a messaging lane
     now holds (a source in *lanes*): any other refused receipt stays as it is, logged when it is touched."""
+    from ..conversation._store.local import POLICY_PREFIX
+    with holder._read_ctx() as conn:
+        candidates = {owner: pair for owner, pair in moved_receipts(conn).items() if pair[1] in lanes}
     def write(conn):
         _epoch(conn, epoch)
-        moved = {owner: (target, source) for owner, (target, source) in moved_receipts(conn).items()
-                 if source in lanes}
+        # A route or compression tip may have changed since discovery.
+        moved = {}
+        for owner, (target, source) in candidates.items():
+            if conn.execute("SELECT 1 FROM state_meta m JOIN sessions s ON s.id=? WHERE m.key=? "
+                            "AND json_valid(m.value) AND json_extract(m.value,'$.entry.session_id')=s.id "
+                            "AND s.source=? AND s.session_key IS NOT NULL "
+                            "AND s.session_key IS NOT json_extract(m.value,'$.route')",
+                            (target, POLICY_PREFIX + owner, source)).fetchone():
+                moved[owner] = target, source
         return hand_off_conversations(conn, moved)
     return holder._execute_write(write)
 
@@ -117,16 +130,16 @@ def release_handed_off_receipts(holder, *, epoch, lanes):
 def local_receipt(holder, session_id):
     from ..conversation._store.local import POLICY_PREFIX
     with holder._read_ctx() as conn:
-        row = conn.execute('SELECT value FROM state_meta WHERE key=?', (POLICY_PREFIX + session_id,)).fetchone()
-    if row is None:
-        raise AuthorityRefusal('storage_unavailable')
-    try:
-        value = json.loads(row[0])
-        if not isinstance(value, dict):
-            raise ValueError('invalid receipt')
-        return value
-    except (TypeError, ValueError) as exc:
-        raise AuthorityRefusal('storage_unavailable') from exc
+        row = conn.execute('SELECT value FROM local_binding_records WHERE key=?', (POLICY_PREFIX + session_id,)).fetchone()
+        if row is None:
+            raise AuthorityRefusal('storage_unavailable')
+        try:
+            value = json.loads(row[0])
+            if not isinstance(value, dict):
+                raise ValueError('invalid receipt')
+            return kanban_receipts.hydrated(conn, value)
+        except (TypeError, ValueError) as exc:
+            raise AuthorityRefusal('storage_unavailable') from exc
 
 
 def binding_record(receipt):
@@ -185,7 +198,7 @@ def handoff_head(holder, session_id):
     from ..conversation._store.local import POLICY_PREFIX, _policy_target, local_lineage_owner
     with holder._read_ctx() as conn:
         owner = local_lineage_owner(conn, session_id)
-        saved = conn.execute('SELECT value FROM state_meta WHERE key=?', (POLICY_PREFIX + owner,)).fetchone()
+        saved = conn.execute('SELECT value FROM local_binding_records WHERE key=?', (POLICY_PREFIX + owner,)).fetchone()
     target = _policy_target(saved[0]) if saved else None
     start = target or session_id
     return (owner if target else None), get_compression_tip(holder, start) or start
@@ -197,7 +210,7 @@ def handoff_head(holder, session_id):
 _BOOT_RECEIPTS_SQL = (
     "SELECT m.key FROM state_meta m LEFT JOIN sessions s "
     "ON s.id = CASE WHEN json_valid(m.value) THEN json_extract(m.value, '$.entry.session_id') END "
-    "WHERE m.key LIKE ? AND (s.ended_at IS NULL OR s.end_reason = 'compression' "
+    "WHERE m.key GLOB ? AND (s.ended_at IS NULL OR s.end_reason = 'compression' "
     "OR EXISTS (SELECT 1 FROM session_admissions a WHERE a.target_session_id = substr(m.key, ?) "
     "AND a.status IN ('queued','started','unknown')) "
     "OR EXISTS (SELECT 1 FROM state_meta c WHERE c.key = ? || substr(m.key, ?)))")
@@ -210,7 +223,7 @@ def local_receipt_ids(holder):
     start = len(POLICY_PREFIX) + 1
     with holder._read_ctx() as conn:
         return [row[0][len(POLICY_PREFIX):] for row in conn.execute(
-            _BOOT_RECEIPTS_SQL, (POLICY_PREFIX + '%', start, CLOSE_PREFIX, start))]
+            _BOOT_RECEIPTS_SQL, (POLICY_PREFIX + '*', start, CLOSE_PREFIX, start))]
 
 
 def end_idle_local_session(holder, *, epoch, session_id, target_id, reason):
@@ -236,7 +249,7 @@ def local_physical_target(conn, session_id):
     """Resolve a local owner's current transcript on the caller's transaction."""
     from ..conversation._store.local import POLICY_PREFIX
     from ..conversation._store.local_lineage import validate_local_lineage
-    saved = conn.execute('SELECT value FROM state_meta WHERE key=?',
+    saved = conn.execute('SELECT value FROM local_binding_records WHERE key=?',
                          (POLICY_PREFIX + session_id,)).fetchone()
     if saved is None:
         return session_id
@@ -323,10 +336,10 @@ def adopt_untracked_compression(holder, *, epoch, session_id, expected):
     from ..conversation._store.local_lineage import _commit_local_target, validate_local_lineage
     def write(conn):
         _epoch(conn, epoch)
-        saved = conn.execute('SELECT value FROM state_meta WHERE key=?', (POLICY_PREFIX + session_id,)).fetchone()
+        saved = conn.execute('SELECT value FROM local_binding_records WHERE key=?', (POLICY_PREFIX + session_id,)).fetchone()
         receipt = json.loads(saved[0])
         try:
-            if binding_record(receipt) != expected:
+            if binding_record(kanban_receipts.hydrated(conn, receipt)) != expected:
                 return
         except AuthorityRefusal:  # a receipt missing an identity field is not the expected one
             return
@@ -350,7 +363,7 @@ def reset_local_target(holder, *, epoch, parent_session_id, entry):
         parent = conn.execute('SELECT * FROM sessions WHERE id=?', (parent_session_id,)).fetchone()
         if parent is None or parent['end_reason'] == 'compression':
             raise AuthorityRefusal('admission_conflict')
-        saved = conn.execute('SELECT value FROM state_meta WHERE key=?',
+        saved = conn.execute('SELECT value FROM local_binding_records WHERE key=?',
                              (POLICY_PREFIX + parent['chat_id'],)).fetchone()
         if saved is None:
             raise AuthorityRefusal('storage_unavailable')
@@ -394,7 +407,7 @@ def local_session_ids(holder):
     from ..conversation._store.local import POLICY_PREFIX
     with holder._read_ctx() as conn:
         return [row[0][len(POLICY_PREFIX):] for row in conn.execute(
-            'SELECT key FROM state_meta WHERE key LIKE ?', (POLICY_PREFIX + '%',))]
+            'SELECT key FROM state_meta WHERE key GLOB ?', (POLICY_PREFIX + '*',))]
 
 
 def local_lineages(holder):
@@ -403,7 +416,8 @@ def local_lineages(holder):
     from ..conversation._store.local import POLICY_PREFIX
     found = []
     with holder._read_ctx() as conn:
-        rows = conn.execute('SELECT value FROM state_meta WHERE key GLOB ?', (POLICY_PREFIX + '*',)).fetchall()
+        rows = conn.execute("SELECT value FROM state_meta WHERE key GLOB ? UNION ALL SELECT value FROM kanban_closed_bindings "
+                            "WHERE json_array_length(value, '$.lineage') > 1", (POLICY_PREFIX + '*',)).fetchall()
     for (raw,) in rows:
         try:
             receipt = json.loads(raw)
@@ -422,7 +436,7 @@ def binding_marks(holder, session_id, lineage_of=None):
     from ..conversation._store.local import POLICY_PREFIX, local_lineage_owner
     from ..conversation._store.local_migration import LEGACY_PREFIX
     with holder._read_ctx() as conn:
-        policy = conn.execute('SELECT 1 FROM state_meta WHERE key=?', (POLICY_PREFIX + session_id,)).fetchone()
+        policy = conn.execute('SELECT 1 FROM local_binding_records WHERE key=?', (POLICY_PREFIX + session_id,)).fetchone()
         legacy = conn.execute('SELECT 1 FROM state_meta WHERE key=?', (LEGACY_PREFIX + session_id,)).fetchone()
         owner = local_lineage_owner(conn, lineage_of) if lineage_of and (policy or legacy) else None
     return policy is not None, legacy is not None, owner
