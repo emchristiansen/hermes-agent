@@ -683,3 +683,46 @@ def test_batch_upsert_only_falls_back_for_store_failures(tmp_path, monkeypatch, 
         expected = tokens
     assert [_routing_row(store, e.session_key)["active_turn_token"] for e in entries] == expected
     store.close_all_db_handles()
+
+
+def test_loop_lookup_completes_while_turn_marker_waits_for_sqlite(tmp_path, monkeypatch):
+    import asyncio
+    import sqlite3
+    from concurrent.futures import ThreadPoolExecutor
+    from contextlib import closing
+
+    from persistence_assembly import store_location
+
+    # Bound the rendezvous so a reader regression releases the fixture writer on failure.
+    rendezvous_seconds = 10
+    store = _make_store(tmp_path, monkeypatch)
+    try:
+        entry = store.get_or_create_session(_source())
+        key = entry.session_key
+        writing = threading.Event()
+        routing = store._routing_persistence.routing
+        upsert = routing.upsert_routing_entry
+
+        def observe_write(*args, **kwargs):
+            writing.set()
+            return upsert(*args, **kwargs)
+
+        async def lookup():
+            return store.lookup_by_session_key(key).active_turn_token
+
+        monkeypatch.setattr(routing, "upsert_routing_entry", observe_write)
+        path = store_location(store.persistence.scope)
+        assert path.is_relative_to(tmp_path)
+        with ThreadPoolExecutor(2) as pool, closing(sqlite3.connect(path)) as writer:
+            writer.execute("BEGIN IMMEDIATE")
+            marker = pool.submit(store.mark_turn_active, key)
+            try:
+                assert writing.wait(rendezvous_seconds)
+                assert pool.submit(asyncio.run, lookup()).result(timeout=rendezvous_seconds) is None
+                assert not marker.done()
+            finally:
+                writer.rollback()
+            token = marker.result(timeout=rendezvous_seconds)
+        assert token and _routing_row(store, key)["active_turn_token"] == token
+    finally:
+        store.close_all_db_handles()
