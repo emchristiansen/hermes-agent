@@ -39,7 +39,8 @@ def test_blocked_probe_resolves_writer_mode_before_first_write(tmp_path, monkeyp
             db._execute_write(lambda conn: conn.execute("INSERT INTO sample VALUES (1)"))
             if journal_mode == "wal":
                 assert db._wal_active
-                assert db._conn.execute("PRAGMA wal_autocheckpoint").fetchone()[0] == 0
+                threshold = db._conn.execute("PRAGMA wal_autocheckpoint").fetchone()[0]
+                assert (threshold > 0) == is_sqlite_wal_reset_vulnerable()
                 assert db._conn.execute("PRAGMA journal_size_limit").fetchone()[0] == _WAL_SIZE_LIMIT_BYTES
                 if is_sqlite_wal_reset_vulnerable():
                     assert db._checkpoint_worker is None
@@ -74,8 +75,19 @@ def test_existing_wal_on_vulnerable_sqlite_has_no_concurrent_checkpoint(tmp_path
     with StoreHolder(path) as db:
         assert db._wal_active
         assert db._checkpoint_worker is None
-        assert db._conn.execute("PRAGMA wal_autocheckpoint").fetchone()[0] == 0
+        threshold = db._conn.execute("PRAGMA wal_autocheckpoint").fetchone()[0]
+        assert threshold > 0
         db._execute_write(lambda conn: conn.execute("INSERT INTO sample VALUES (1)"))
         monkeypatch.setattr(checkpoint, "_connect_tracked_db", lambda *a, **kw: pytest.fail("opened a checkpoint connection"))
         db._try_wal_checkpoint()
         assert db._read_one("SELECT value FROM sample")[0] == 1
+        wal = path.with_name("state.db-wal")
+        # Updating one row dirties the same page each commit, so after a checkpoint
+        # SQLite can reuse the existing frames for every subsequent cycle.
+        for cycle in range(3):
+            for _ in range(threshold):
+                db._execute_write(lambda conn: conn.execute("UPDATE sample SET value = 1 - value"))
+            if cycle == 0:
+                first_cycle_bytes = wal.stat().st_size
+            else:
+                assert wal.stat().st_size <= first_cycle_bytes

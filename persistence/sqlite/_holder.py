@@ -615,7 +615,12 @@ class StoreHolder:
                 conn.execute(f"PRAGMA cache_size={-checkpoint.WRITER_CACHE_KIB}")
             apply_database_pragmas(conn, db_label="state.db")
             if self._wal_active:
-                conn.execute("PRAGMA wal_autocheckpoint=0")
+                # https://sqlite.org/wal.html#walresetbug: affected versions must checkpoint
+                # on the writer connection, since a separate checkpointer can race its WAL reset.
+                if not checkpoint.is_sqlite_wal_reset_vulnerable():
+                    conn.execute("PRAGMA wal_autocheckpoint=0")
+                elif conn.execute("PRAGMA wal_autocheckpoint").fetchone()[0] == 0:
+                    conn.execute(f"PRAGMA wal_autocheckpoint={checkpoint.AUTO_CHECKPOINT_PAGES}")
             conn.execute("PRAGMA foreign_keys=ON")
         except BaseException:
             self._close_connection_quietly(conn)

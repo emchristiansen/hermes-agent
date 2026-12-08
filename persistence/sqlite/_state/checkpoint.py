@@ -10,6 +10,9 @@ from pathlib import Path
 from persistence.sqlite._state.dbfile import _connect_tracked_db
 from sqlite_support import _apply_wal_companions, is_sqlite_wal_reset_vulnerable
 
+# SQLite defaults to checkpointing every 1000 pages (https://sqlite.org/wal.html#ckpt).
+AUTO_CHECKPOINT_PAGES = 1000
+
 logger = logging.getLogger("hermes_state")
 # Sample quiet WALs twice, five seconds apart, including after a pinned reader exits.
 CHECK_INTERVAL_S = 5
