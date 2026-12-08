@@ -293,7 +293,7 @@ class SessionLifecycleMixin:
             return (not entry.suspended and entry.updated_at < cutoff
                     and not self._has_active_processes_safe(key, context="prune"))
 
-        with self._lock:
+        with self._candidate_gate, self._lock:
             self._ensure_loaded_locked()
             held = getattr(self, "_unparsed_routes", None) or {}
             removed_keys = [key for key, entry in list(self._entries.items()) if _idle(entry.session_key, entry)]

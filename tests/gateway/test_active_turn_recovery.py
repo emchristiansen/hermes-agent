@@ -19,6 +19,7 @@ import pytest
 from gateway.config import GatewayConfig, Platform
 from gateway.run import GatewayRunner
 from gateway.session import SessionEntry, SessionSource, SessionStore
+from persistence.core.errors import StoreUnavailable
 
 
 ACTIVE_TURN_MAX_AGE_SECONDS = 60 * 60
@@ -212,7 +213,7 @@ def test_state_db_commit_survives_legacy_mirror_failure(tmp_path, monkeypatch):
     routing_store = store._routing_persistence
     assert routing_store is not None
     monkeypatch.setattr(routing_store.routing, "upsert_routing_entry", MagicMock(
-        side_effect=OSError("fast upsert unavailable")
+        side_effect=StoreUnavailable("fast upsert unavailable")
     ))
     store._save_sessions_json = MagicMock(
         side_effect=OSError("legacy mirror unavailable")

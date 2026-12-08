@@ -134,3 +134,36 @@ def test_a_refused_switch_never_strips_an_overlapping_successful_adoption(tmp_pa
     assert winner[0] is not None and winner[0].session_id == child
     assert store.get_or_create_session(source).session_id == child
     db.close()
+
+
+def test_unrelated_lookup_completes_during_delegate_adoption(tmp_path, monkeypatch):
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    store = SessionStore(tmp_path / "sessions", GatewayConfig())
+    entry, other = [store.get_or_create_session(SessionSource(platform=Platform.TELEGRAM, chat_id=chat))
+                    for chat in ("first", "second")]
+    child = entry.session_id + "-worker"
+    db = store._persistence_for_key(entry.session_key)
+    seed_session(db, child, "subagent", parent_session_id=entry.session_id,
+                 model_config={"_delegate_from": entry.session_id})
+    writing, proceed = threading.Event(), threading.Event()
+    patch = db.sessions.patch_model_config
+
+    def paused_patch(*args, **kwargs):
+        writing.set()
+        assert proceed.wait(10)
+        return patch(*args, **kwargs)
+
+    monkeypatch.setattr(db.sessions, "patch_model_config", paused_patch)
+    with ThreadPoolExecutor() as pool:
+        switch = pool.submit(store.switch_session, entry.session_key, child, expected_session_id=entry.session_id)
+        try:
+            assert writing.wait(5)
+            read = pool.submit(store.lookup_by_session_key, other.session_key)
+            assert read.result(timeout=5).session_id == other.session_id
+            assert store.peek_session_id(entry.session_key) == entry.session_id
+        finally:
+            proceed.set()
+        assert switch.result().session_id == child
+    store.close_all_db_handles()

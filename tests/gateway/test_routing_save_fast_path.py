@@ -12,8 +12,11 @@ from __future__ import annotations
 import json
 import threading
 
+import pytest
+
 from gateway.config import GatewayConfig, Platform
 from gateway.session import SessionSource, SessionStore
+from persistence.core.errors import StoreUnavailable
 
 
 def _source(user_id: str = "user-1") -> SessionSource:
@@ -174,7 +177,7 @@ class TestFallbacks:
         entry = store.get_or_create_session(_source())
 
         def boom(*args, **kwargs):
-            raise RuntimeError("disk on fire")
+            raise StoreUnavailable("disk on fire")
 
         monkeypatch.setattr(store._routing_persistence.routing, "upsert_routing_entry", boom)
         store.update_session(entry.session_key, last_prompt_tokens=1234)
@@ -577,4 +580,106 @@ def test_discard_commits_only_changed_routes_as_one_batch(tmp_path, monkeypatch)
     assert store.discard_active_turn_markers() == 2
     assert batches == [keys]
     assert all(_routing_row(store, key)["active_turn_token"] is None for key in keys)
+    store.close_all_db_handles()
+
+
+def test_overlapping_compression_advance_is_durable_on_return(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    store = _make_store(tmp_path, monkeypatch)
+    entry = store.get_or_create_session(SessionSource(platform=Platform.TELEGRAM, chat_id="first"))
+    key, parent = entry.session_key, entry.session_id
+    gate = _GatedSaveLock(store._save_lock)
+    store._save_lock = gate
+
+    def first():
+        gate.gated_thread = threading.current_thread()
+        return store.advance_compression_session(key, parent, "child")
+
+    with ThreadPoolExecutor() as pool:
+        pending = pool.submit(first)
+        try:
+            assert gate.reached.wait(5)
+            assert store.advance_compression_session(key, parent, "child").session_id == "child"
+            restarted = _make_store(tmp_path, monkeypatch)
+            try:
+                assert restarted.peek_session_id(key) == "child"
+            finally:
+                restarted.close_all_db_handles()
+        finally:
+            gate.release.set()
+        assert pending.result().session_id == "child"
+    store.close_all_db_handles()
+
+
+def test_reset_orders_replacement_after_turn_marker_publication(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    store = _make_store(tmp_path, monkeypatch)
+    entry = store.get_or_create_session(SessionSource(platform=Platform.TELEGRAM, chat_id="first"))
+    key = entry.session_key
+    writing, proceed = threading.Event(), threading.Event()
+    routing = store._routing_persistence.routing
+    original = routing.upsert_routing_entry
+    gate = _GatedSaveLock(store._candidate_gate)
+    store._candidate_write_lock = gate
+
+    def paused_upsert(*args, **kwargs):
+        writing.set()
+        assert proceed.wait(10)
+        return original(*args, **kwargs)
+
+    def reset():
+        gate.gated_thread = threading.current_thread()
+        return store.reset_session(key)
+
+    monkeypatch.setattr(routing, "upsert_routing_entry", paused_upsert)
+    with ThreadPoolExecutor() as pool:
+        marker = pool.submit(store.mark_turn_active, key)
+        try:
+            assert writing.wait(5)
+            replacement = pool.submit(reset)
+            assert gate.reached.wait(5)
+            proceed.set()
+            token = marker.result(timeout=5)
+            restarted = _make_store(tmp_path, monkeypatch)
+            try:
+                durable = restarted.lookup_by_session_key(key)
+                assert durable.session_id == entry.session_id
+                assert durable.active_turn_token == token and token is not None
+            finally:
+                restarted.close_all_db_handles()
+        finally:
+            proceed.set()
+            gate.release.set()
+        new_entry = replacement.result()
+    assert new_entry.session_id != entry.session_id
+    store.close_all_db_handles()
+    restarted = _make_store(tmp_path, monkeypatch)
+    assert restarted.lookup_by_session_key(key).active_turn_token is None
+    assert restarted.peek_session_id(key) == new_entry.session_id
+    restarted.close_all_db_handles()
+
+
+@pytest.mark.parametrize("failure", [StoreUnavailable, TypeError])
+def test_batch_upsert_only_falls_back_for_store_failures(tmp_path, monkeypatch, failure):
+    store = _make_store(tmp_path, monkeypatch)
+    entries = [store.get_or_create_session(SessionSource(platform=Platform.TELEGRAM, chat_id=chat))
+               for chat in ("first", "second")]
+    tokens = [store.mark_turn_active(entry.session_key) for entry in entries]
+
+    def broken(*args, **kwargs):
+        raise failure("routing batch failed")
+
+    monkeypatch.setattr(store._routing_persistence.routing, "upsert_routing_entries", broken)
+    if failure is StoreUnavailable:
+        assert store.discard_active_turn_markers() == len(entries)
+        mirror = json.loads((store.sessions_dir / "sessions.json").read_text())
+        assert all(mirror[e.session_key]["active_turn_token"] is None for e in entries)
+        expected = [None] * len(entries)
+    else:
+        with pytest.raises(TypeError, match="routing batch failed"):
+            store.discard_active_turn_markers()
+        expected = tokens
+    assert [_routing_row(store, e.session_key)["active_turn_token"] for e in entries] == expected
     store.close_all_db_handles()

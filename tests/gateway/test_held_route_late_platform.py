@@ -174,6 +174,7 @@ def _seed_held(tmp_path, db, *, turn_active=False):
 
 def test_a_fallback_full_write_keeps_the_held_route(tmp_path, monkeypatch):
     """A turn-marker write whose single-row upsert fails falls back to a full rewrite: held rows go with it."""
+    from persistence.core.errors import PermanentStoreError
     from persistence_assembly import open_persistence, profile_scope
     with open_persistence(profile_scope()) as db:
         store, key = _seed_held(tmp_path, db)
@@ -181,7 +182,7 @@ def test_a_fallback_full_write_keeps_the_held_route(tmp_path, monkeypatch):
         live = restarted.get_or_create_session(SessionSource(platform=Platform.TELEGRAM, chat_id="t1"))
 
         def _fail(*_a, **_k):
-            raise RuntimeError("disk I/O error")
+            raise PermanentStoreError("disk I/O error")
         monkeypatch.setattr(type(db.routing), "upsert_routing_entry", _fail)
         assert restarted.mark_turn_active(live.session_key)
         assert key in db.routing.load_routing_entries(routing_scope=restarted._routing_scope())

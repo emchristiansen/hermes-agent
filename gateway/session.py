@@ -1046,7 +1046,7 @@ class SessionStore(
         """Apply stale/reset decisions to ``_entries`` under ``_lock``. If another thread replaced
         the entry during the lock-free window the snapshot no longer applies: route is healthy."""
         decision = _RouteDecision()
-        with self._lock:
+        with self._candidate_gate, self._lock:
             self._ensure_loaded_locked()
             if force_new:
                 return decision
@@ -1127,7 +1127,7 @@ class SessionStore(
             source_value=source.platform.value, display_name=source.chat_name,
             parent_session_id=decision.prev_session_id,
         )
-        with self._lock:
+        with self._candidate_gate, self._lock:
             current = self._entries.get(session_key)
             if current is None or (force_new and current is observed):
                 self._entries[session_key] = current = candidate
@@ -1196,7 +1196,7 @@ class SessionStore(
 
     def reset_session(self, session_key: str, display_name: Optional[str] = None) -> Optional[SessionEntry]:
         """Force reset a session, creating a new session ID."""
-        with self._lock:
+        with self._candidate_gate, self._lock:
             old_entry = self._entry_locked(session_key)
             if old_entry is None:
                 return None
@@ -1245,7 +1245,7 @@ class SessionStore(
         if not old or not new or old == new:
             return 0
         old_ns, new_ns = f"agent:{old}:", f"agent:{new}:"
-        with self._lock:
+        with self._candidate_gate, self._lock:
             held = getattr(self, "_unparsed_routes", None) or {}
             moving = [key for key in self._entries if key.startswith(old_ns)]
             moving_held = [key for key in held if key.startswith(old_ns)]
@@ -1285,7 +1285,7 @@ class SessionStore(
         if not name:
             return 0
         ns = f"agent:{name}:"
-        with self._lock:
+        with self._candidate_gate, self._lock:
             held = getattr(self, "_unparsed_routes", None) or {}
             dropped = [key for key in self._entries if key.startswith(ns)]
             dropped += [key for key in held if key.startswith(ns) and key not in self._entries]
@@ -1306,7 +1306,7 @@ class SessionStore(
         """
         if not session_id:
             return 0
-        with self._lock:
+        with self._candidate_gate, self._lock:
             self._ensure_loaded_locked()
             dropped = self._route_keys_for_sessions_locked({session_id})
             self._drop_routes_locked(dropped)
@@ -1324,7 +1324,7 @@ class SessionStore(
         """Drop *session_key*'s routing entry while it still names *session_id*: the conversation
         moved onto another lane (a handoff into another Telegram topic), so this one starts a fresh
         conversation at its next message instead of sharing it. Nothing is ended. True = dropped."""
-        with self._lock:
+        with self._candidate_gate, self._lock:
             entry = self._entry_locked(session_key)
             if entry is None or entry.session_id != session_id:
                 return False
@@ -1336,7 +1336,7 @@ class SessionStore(
         """Undo a ``switch_session`` that could not complete: put *entry* (the route as it was, pins
         and overrides included) back while its key still names *expected_session_id*, and reopen the
         row the switch ended. False = the route moved on since (a newer switch owns it)."""
-        with self._lock:
+        with self._candidate_gate, self._lock:
             current = self._entry_locked(entry.session_key)
             if current is None or current.session_id != expected_session_id:
                 return False
@@ -1363,21 +1363,23 @@ class SessionStore(
         Prompt pins follow non-boundary repoints by default; /resume opts out explicitly because it
         starts a different conversation on the same routing key.
         """
-        with self._lock:
-            old_entry = self._entry_locked(session_key)
-            refused = old_entry is None or (
-                expected_session_id is not None and old_entry.session_id != expected_session_id)
-            if refused and old_entry is not None:
-                logger.info(
-                    "Session switch for %s refused: route moved from %s to %s after the caller's snapshot",
-                    session_key, expected_session_id, old_entry.session_id,
-                )
-            # Adopt a delegate target under the route lock, after the CAS and BEFORE the route moves: a
-            # failed marker write leaves the old route intact, and a refused switch never adopts, so it
-            # has nothing to undo that an overlapping successful switch onto the same row relies on.
-            if not refused and self._persistence_for_key(session_key):
+        with self._candidate_gate:
+            with self._lock:
+                old_entry = self._entry_locked(session_key)
+                if old_entry is None:
+                    return None
+                if expected_session_id is not None and old_entry.session_id != expected_session_id:
+                    logger.info(
+                        "Session switch for %s refused: route moved from %s to %s after the caller's snapshot",
+                        session_key, expected_session_id, old_entry.session_id,
+                    )
+                    return None
+            # Keep competing route writers behind the CAS while readers use the index.
+            if self._persistence_for_key(session_key):
                 self._adopt_delegate_row(session_key, target_session_id)
-            if not refused and old_entry.session_id != target_session_id:
+            with self._lock:
+                if old_entry.session_id == target_session_id:
+                    return old_entry
                 new_entry = self._replace_route_locked(
                     session_key, old_entry, target_session_id, _now(),
                     display_name=old_entry.display_name, model_override=old_entry.model_override,
@@ -1393,10 +1395,6 @@ class SessionStore(
                         if preserve_prompt_pin and "terminal_cwd" in old_entry.metadata else {}
                     ),
                 )
-        if refused:
-            return None
-        if old_entry.session_id == target_session_id:
-            return old_entry
 
         try:
             self._save()

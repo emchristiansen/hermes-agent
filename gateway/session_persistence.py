@@ -13,6 +13,7 @@ import json
 import threading
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict, Optional
+from persistence.core.errors import STORE_FAILURES
 from utils import atomic_json_write
 
 if TYPE_CHECKING:
@@ -110,7 +111,7 @@ class SessionPersistenceMixin:
 
     def retire_runtime_sessions(self, session_ids):
         """Publish committed retirement; durable fences reject delayed saves."""
-        with self._lock:
+        with self._candidate_gate, self._lock:
             targets = set(session_ids)
             self._drop_routes_locked(self._route_keys_for_sessions_locked(targets))
             for sid in targets:
@@ -478,7 +479,13 @@ class SessionPersistenceMixin:
         keys the DB doesn't have, then persisted to the DB on the next _save).
         """
         if self._loaded:
-            self._reconcile_recovered_routing_locked()
+            # Reconciliation may replace a live entry that a writer is committing.
+            if (getattr(self, "_routing_fallback_baseline", None) is not None
+                    and self._candidate_gate.acquire(blocking=False)):
+                try:
+                    self._reconcile_recovered_routing_locked()
+                finally:
+                    self._candidate_gate.release()
             self._promote_held_routes_locked()
             return
         self.sessions_dir.mkdir(parents=True, exist_ok=True)
@@ -520,7 +527,6 @@ class SessionPersistenceMixin:
         import sqlite3
 
         from gateway.session_route_recovery import _messaging_platform, _row_source
-        from persistence.core.errors import STORE_FAILURES
         store = self._persistence_for_key(entry.session_key)
         try:
             row = store.sessions.get(entry.session_id) if store is not None else None
@@ -773,7 +779,7 @@ class SessionPersistenceMixin:
 
     @property
     def _candidate_gate(self):
-        # A reader never needs this gate.
+        # Route replacement, candidate publication, and delegate adoption take this gate before _lock.
         # Snapshot writers must see a failure-atomic field update either before it starts
         # or after it has been durably written and published in memory.
         return self._lazy("_candidate_write_lock", threading.RLock)
@@ -851,7 +857,7 @@ class SessionPersistenceMixin:
                         store.routing.upsert_routing_entries(rows, routing_scope=self._routing_scope())
                     persisted.update((k, (revision, value)) for k, value in rows.items())
                 return
-            except Exception as exc:
+            except STORE_FAILURES as exc:
                 logger.warning("gateway.session: routing upsert failed (%s); saving full index", exc)
         if candidate is None:
             self._save_entries()

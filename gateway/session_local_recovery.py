@@ -204,15 +204,27 @@ def restore_local_session(authority, sid):
     return publish_local_session(authority, sid, prepared)
 
 
+@contextlib.contextmanager
+def _route_write(store):
+    with store._candidate_gate, store._lock:
+        yield
+
+
 async def restore_local_session_async(authority, sid):
     """Load routing in a worker, then publish against the current receipt and locked index."""
     store = authority.runner.session_store
 
+    def load_for_publication():
+        with store._candidate_gate:
+            store._ensure_loaded()
+
     while True:
-        await asyncio.to_thread(store._ensure_loaded)
+        await asyncio.to_thread(load_for_publication)
         prepared = prepare_local_session(authority, sid)
-        if store._lock.acquire(blocking=False):
-            break
+        if store._candidate_gate.acquire(blocking=False):
+            if store._lock.acquire(blocking=False):
+                break
+            store._candidate_gate.release()
     try:
         receipt, _, route, _, _ = prepared
         current = store._entries.get(route)
@@ -220,6 +232,7 @@ async def restore_local_session_async(authority, sid):
         return publish_local_session(authority, sid, prepared, route_proof=(None, stray))
     finally:
         store._lock.release()
+        store._candidate_gate.release()
 
 
 def publish_local_session(authority, sid, prepared, *, route_proof=None):
@@ -235,7 +248,7 @@ def publish_local_session(authority, sid, prepared, *, route_proof=None):
     from gateway.session_history_mount import is_history_mount
     if live is None or is_history_mount(live):
         source = adapter.kept_source(source)
-        with store._lock if route_proof is None else contextlib.nullcontext():
+        with _route_write(store) if route_proof is None else contextlib.nullcontext():
             if route_proof is None:
                 store._ensure_loaded_locked()
             current = store._entries.get(route)
@@ -267,7 +280,7 @@ def publish_local_session(authority, sid, prepared, *, route_proof=None):
     elif _route_already_restored(store, route, target, receipt.get('lineage', [sid])):
         pass  # every claim of a live session lands here: no write, so no wait on the store lock
     else:
-        with store._lock if route_proof is None else contextlib.nullcontext():
+        with _route_write(store) if route_proof is None else contextlib.nullcontext():
             current = store._entry_locked(route) if route_proof is None else store._entries.get(route)
             if current is None:
                 # A route the loaded store cannot see (an older release's scope, a pruned row) is the

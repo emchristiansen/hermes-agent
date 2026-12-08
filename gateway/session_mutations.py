@@ -393,7 +393,7 @@ def _project_committed(authority, ref, operation, result):
         # per-session counters match cold recovery in this process too.
         from gateway.session import SessionEntry
         store = authority.runner.session_store
-        with store._lock:
+        with store._candidate_gate, store._lock:
             entry = SessionEntry.from_dict(authority_persistence(authority).bindings.receipt(ref.session_id).entry)
             entry.origin = authority.sessions[ref.session_id].source
             store._entries[entry.session_key] = entry

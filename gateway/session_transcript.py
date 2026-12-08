@@ -142,15 +142,17 @@ class SessionTranscriptMixin:
         must fail closed."""
         if not session_key or not expected_session_id or not target_session_id:
             return None
-        with self._lock:
+        with self._candidate_gate, self._lock:
             entry = self._entry_locked(session_key)
             if entry is None:
                 return None
-            if entry.session_id == target_session_id:
-                return entry
-            if not self._heal_compression_tip_locked(entry, expected_session_id, target_session_id):
-                return None  # route moved (session_id != expected) or nothing to heal
-        self._save()  # bookkeeping, not user activity: leave ``updated_at`` alone
+            if entry.session_id != target_session_id and not self._heal_compression_tip_locked(
+                entry, expected_session_id, target_session_id
+            ):
+                return None
+            # Another caller may have published this target but still be waiting to write it.
+            data, generation = self._snapshot_routing_locked()
+        self._persist_routing_data(data, generation)
         return entry
 
     def _get_transcript_drain_lock(self):
@@ -264,7 +266,7 @@ class SessionTranscriptMixin:
 
     def _publish_transcript_reroute(self, session_id: str, child_id: str) -> None:
         """Repoint every route at the compression child and save (index authoritative again)."""
-        with self._lock:
+        with self._candidate_gate, self._lock:
             changed = False
             for entry in self._entries.values():
                 if entry.session_id == session_id:
