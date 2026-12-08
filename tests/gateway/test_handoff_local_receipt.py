@@ -675,3 +675,46 @@ async def test_a_named_profiles_handed_off_bot_chat_opens_on_its_lane_after_a_re
     finally:
         for home in (root, bot):
             process_ownership.release(home)
+
+
+@pytest.mark.asyncio
+async def test_boot_moves_settled_legacy_kanban_lineage_before_retiring_it(tmp_path):
+    from contextlib import closing
+    import sqlite3
+    from gateway.session_authority import initialize_session_authority
+    from persistence.sqlite.conversation._store.local import POLICY_PREFIX
+    from tests.persistence_sqlite.authority.test_kanban_receipt_retirement import board_at, launch
+
+    board = tmp_path / 'board.db'
+    board_at(board)
+    runner = _Runner(tmp_path)
+    warm = await initialize_session_authority(runner, profile_id='fixture', instance_id='warm')
+    from tests.fixtures.storage_holder import raw_holder
+    store = warm.persistence
+    sid, original = launch(store, board, 'handoff')
+    store.admissions.admit(epoch=warm.epoch, principal_id='user-1', session_id=sid,
+                           request_id='handoff', payload={'text': 'handoff'})
+    claimed = store.admissions.claim(epoch=warm.epoch, session_id=sid)
+    store.admissions.settle(epoch=warm.epoch, admission_id=claimed.admission_id,
+                            generation=claimed.generation, outcome='completed', result=None)
+    head = sid + '-reset'
+    entry = dict(store.bindings.receipt(sid).entry, session_id=head)
+    store.bindings.reset_target(epoch=warm.epoch, parent_session_id=sid, entry=entry)
+    route = 'agent:main:telegram:dm:42'
+
+    def legacy(conn):
+        key = POLICY_PREFIX + sid
+        receipt = json.loads(conn.execute('SELECT value FROM state_meta WHERE key=?', (key,)).fetchone()[0])
+        receipt['policy']['kanban_json'] = original
+        conn.execute('UPDATE state_meta SET value=? WHERE key=?', (json.dumps(receipt), key))
+        conn.execute('DELETE FROM kanban_launch_contexts WHERE session_id=?', (sid,))
+        conn.execute("UPDATE sessions SET source='telegram', session_key=? WHERE id=?", (route, head))
+    raw_holder(store)._execute_write(legacy)
+    with closing(sqlite3.connect(board)) as conn, conn:
+        conn.execute('UPDATE task_runs SET ended_at=1')
+    cold = await initialize_session_authority(_Runner(tmp_path), profile_id='fixture', instance_id='cold')
+    with raw_holder(cold.persistence)._read_ctx() as conn:
+        assert list(map(tuple, conn.execute('SELECT source,session_key FROM sessions WHERE id IN (?,?)',
+                                           (sid, head)))) == [('telegram', route)] * 2
+        assert conn.execute('SELECT 1 FROM kanban_launch_contexts WHERE session_id=?', (sid,)).fetchone() is None
+    assert not _receipt_held(cold, sid)

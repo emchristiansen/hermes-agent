@@ -14,8 +14,9 @@ from tests.persistence_sqlite.authority.test_binding_local import PRINCIPAL, PRO
 
 def board_at(path):
     with closing(sqlite3.connect(path)) as conn, conn:
-        conn.execute("CREATE TABLE task_runs(id INTEGER PRIMARY KEY, task_id TEXT, claim_lock TEXT, ended_at REAL)")
-        conn.execute("INSERT INTO task_runs VALUES (1,'card','claim',NULL)")
+        conn.execute("CREATE TABLE task_runs(id INTEGER PRIMARY KEY, task_id TEXT, claim_lock TEXT, ended_at REAL, status TEXT)")
+        conn.execute("CREATE TABLE task_events(id INTEGER PRIMARY KEY, task_id TEXT, run_id INTEGER, kind TEXT, payload TEXT)")
+        conn.execute("INSERT INTO task_runs VALUES (1,'card','claim',NULL,'running')")
 
 
 def launch(store, board, request):
@@ -81,6 +82,7 @@ def test_legacy_sweep_resumes_after_committed_batch(store, tmp_path, monkeypatch
     with closing(sqlite3.connect(board)) as conn, conn:
         conn.execute("UPDATE task_runs SET ended_at=1")
     monkeypatch.setattr(kanban_receipts, 'RECEIPT_BATCH', 1)
+    monkeypatch.setattr(kanban_receipts, 'SWEEP_BATCHES', len(originals) + 1)
     write = holder._execute_write
     calls = []
     def interrupted(operation):
@@ -109,3 +111,40 @@ def test_handoff_releases_the_frozen_launch_context(store, tmp_path):
     assert sid in store.bindings.release_handed_off_receipts(epoch=1, lanes=frozenset({'telegram'}))
     with holder._read_ctx() as conn:
         assert conn.execute('SELECT 1 FROM kanban_launch_contexts WHERE session_id=?', (sid,)).fetchone() is None
+
+def test_reclaimed_attempt_requires_its_own_owner_marker(store, tmp_path):
+    board = tmp_path / 'board.db'
+    board_at(board)
+    seed(store)
+    sid, _ = launch(store, board, 'claimed')
+    settle(store, sid, 'claimed')
+    marker = json.dumps(dict(session_id=sid, request_id='claimed', db=str(store.store_path.resolve())))
+    with closing(sqlite3.connect(board)) as conn, conn:
+        conn.execute("UPDATE task_runs SET ended_at=1, status='reclaimed', claim_lock=NULL")
+        conn.execute("INSERT INTO task_events(task_id,run_id,kind,payload) VALUES ('card',2,'owner_admitted',?)", (marker,))
+    store.bindings.retire_kanban_receipts(epoch=1, session_id=sid)
+    assert sid in store.bindings.local_session_ids()
+    with closing(sqlite3.connect(board)) as conn, conn:
+        conn.execute("INSERT INTO task_events(task_id,run_id,kind,payload) VALUES ('card',1,'owner_admitted',?)", (marker,))
+    store.bindings.retire_kanban_receipts(epoch=1, session_id=sid)
+    assert sid not in store.bindings.local_session_ids()
+
+
+def test_maintenance_resumes_beyond_candidate_free_boot_batch(store, tmp_path, monkeypatch):
+    seed(store)
+    holder = store.holder()
+    board = tmp_path / 'board.db'
+    board_at(board)
+    sid, _ = launch(store, board, 'later')
+    settle(store, sid, 'later')
+    with closing(sqlite3.connect(board)) as conn, conn:
+        conn.execute("UPDATE task_runs SET ended_at=1")
+    first = POLICY_PREFIX + '!first'
+    holder.set_meta(first, json.dumps({'policy': {'source': 'cli'}}))
+    monkeypatch.setattr(kanban_receipts, 'RECEIPT_BATCH', 1)
+    store.bindings.retire_kanban_receipts(epoch=1, session_id=None)
+    assert sid in store.bindings.local_session_ids()
+    with holder._read_ctx() as conn:
+        assert conn.execute('SELECT value FROM state_meta WHERE key=?', (kanban_receipts._CURSOR,)).fetchone()[0] == first
+    store.bindings.retire_kanban_receipts(epoch=1, session_id=None)
+    assert sid not in store.bindings.local_session_ids()
