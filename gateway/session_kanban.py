@@ -99,7 +99,7 @@ async def run_task(connection, params):
     from gateway.run import _load_gateway_config
     from functools import partial
     from gateway.session_local import commit_local_session, stage_local_session
-    from gateway.session_local_recovery import restore_local_session
+    from gateway.session_local_recovery import restore_local_session_async
     from gateway.session_runtime_workers import tracked_write
     from gateway.session_contract import Submission
     from persistence.authority.bindings import local_session_id
@@ -122,7 +122,7 @@ async def run_task(connection, params):
         if (not connection.native_owner or set(params) not in ({'board', 'task_id', 'run_id', 'claim_lock'}, {'board', 'task_id', 'run_id', 'claim_lock', 'db'})
                 or any(params[k] != context.get(k) for k in params)):
             raise AuthorityRefusal('permission_denied')
-        ref = restore_local_session(authority, sid)
+        ref = await restore_local_session_async(authority, sid)
     else:
         from hermes_cli.kanban_db_provider_wall import route_inputs
         captured = route_inputs(authority.profile_id)  # before the config read it vouches for
@@ -139,7 +139,7 @@ async def run_task(connection, params):
                                   trusted_policy=policy, trusted_secrets=private)
         if isinstance(ref, dict):
             await tracked_write(authority, partial(commit_local_session, store, epoch=authority.epoch, receipt=ref))
-            ref = restore_local_session(authority, ref['session_id'])
+            ref = await restore_local_session_async(authority, ref['session_id'])
     from hermes_cli.kanban_db_connect import connect_closing
     from hermes_cli import kanban_db as kb
     import os

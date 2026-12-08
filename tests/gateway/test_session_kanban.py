@@ -252,13 +252,13 @@ def test_kanban_run_commits_the_new_session_off_the_owner_loop(tmp_path, monkeyp
     class Published(Exception):
         """Ends the call once the session is published: the claim guard after it needs a real session."""
 
-    def restore_local_session(authority, sid):
+    async def restore_local_session_async(authority, sid):
         threads['publish'] = threading.get_ident()
         raise Published(sid)
 
     monkeypatch.setattr('gateway.session_local.stage_local_session', stage_local_session)
     monkeypatch.setattr('gateway.session_local.commit_local_session', commit_local_session)
-    monkeypatch.setattr('gateway.session_local_recovery.restore_local_session', restore_local_session)
+    monkeypatch.setattr('gateway.session_local_recovery.restore_local_session_async', restore_local_session_async)
 
     authority = SimpleNamespace(profile_id=str(tmp_path), persistence=storage_handle(tmp_path), epoch=1)
     actor = SessionActor('owner', str(tmp_path), frozenset({'session:create'}), 'transport')

@@ -395,3 +395,37 @@ def test_a_failed_first_ledger_write_leaves_a_receipt_the_ended_run_records_lost
             await owner.close()
 
     asyncio.run(scenario())
+
+
+@pytest.mark.asyncio
+async def test_cold_resend_repairs_the_retired_routing_mirror_off_loop(kanban_owner, monkeypatch):
+    import json
+    import threading
+    from gateway.session_kanban import run_task
+
+    owner = kanban_owner(_CONFIG)
+    try:
+        first = await run_task(owner.connection, owner.params)
+        store = owner.runner.session_store
+        owner.authority.sessions.pop(first['session_id'])
+        retired = "agent:default:cli:retired"
+        await asyncio.to_thread(store.fence_retired_routes, ["gone"], namespace="default")
+        mirror = store.sessions_dir / "sessions.json"
+        mirror.write_text(json.dumps({retired: {"session_id": "gone"}}))
+        store._loaded = False
+        store._entries.clear()
+        save = store._save
+        writer_threads = []
+
+        def observe_repair():
+            writer_threads.append(threading.get_ident())
+            return save()
+
+        monkeypatch.setattr(store, "_save", observe_repair)
+        resent = await run_task(owner.connection, owner.params)
+        assert resent["receipt"]["admission_id"] == first["receipt"]["admission_id"]
+        assert writer_threads and threading.get_ident() not in writer_threads
+        assert retired not in json.loads(mirror.read_text())
+        assert first["session_id"] in owner.authority.sessions
+    finally:
+        await owner.close()
