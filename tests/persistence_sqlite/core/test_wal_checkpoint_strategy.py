@@ -1,14 +1,7 @@
-"""Tests for the store holder's WAL checkpoint strategy (issue #45383).
-
-Verifies that ALL checkpoints on the shared state.db use PASSIVE mode:
-periodic, close(), and pre-VACUUM. TRUNCATE fires a full WAL reset, and
-transient per-cron-run connections closing many times an hour would race
-the live gateway writer and corrupt B-tree pages (#45383).
-"""
+"""WAL checkpoint scheduling, failure reporting and explicit administrator maintenance."""
 
 import logging
 import sqlite3
-from unittest.mock import MagicMock
 
 import pytest
 
@@ -45,97 +38,44 @@ def db(tmp_path):
         pass
 
 
-class TestTryWalCheckpointPassive:
-    """_try_wal_checkpoint() should use PASSIVE mode for periodic use."""
+def test_manual_pass_uses_separate_connection(db, monkeypatch):
+    from persistence.sqlite._state import checkpoint
 
-    def test_checkpoint_uses_passive_mode(self, db):
-        """PASSIVE checkpoint does not require exclusive lock: safe for large DBs."""
-        # Capture the real connection's execute before mocking
-        real_conn = db._conn
-        execute_calls = []
+    if not db._wal_active:
+        pytest.skip("requires WAL mode")
+    connect = checkpoint._connect_tracked_db
+    calls = []
 
-        def tracking_execute(sql, *args, **kwargs):
-            execute_calls.append(sql)
-            return real_conn.execute(sql, *args, **kwargs)
+    def tracked(*args, **kwargs):
+        conn = connect(*args, **kwargs)
+        conn.set_trace_callback(calls.append)
+        return conn
 
-        # sqlite3.Connection.execute is read-only (C extension): replace _conn
-        mock_conn = MagicMock()
-        mock_conn.execute.side_effect = tracking_execute
-        mock_conn.fetchone.return_value = None
-        db._conn = mock_conn
+    monkeypatch.setattr(checkpoint, "_connect_tracked_db", tracked)
+    db._try_wal_checkpoint()
+    assert [sql for sql in calls if "wal_checkpoint(" in sql] == ["PRAGMA wal_checkpoint(PASSIVE)"]
 
+
+def test_failed_checkpoint_is_logged(db, caplog, monkeypatch):
+    from persistence.sqlite._state import checkpoint
+
+    if not db._wal_active:
+        pytest.skip("requires WAL mode")
+
+    def fail(*args, **kwargs):
+        raise sqlite3.OperationalError("disk I/O error")
+
+    monkeypatch.setattr(checkpoint, "_connect_tracked_db", fail)
+    with caplog.at_level(logging.WARNING):
         db._try_wal_checkpoint()
-
-        passive_calls = [c for c in execute_calls if "wal_checkpoint(PASSIVE)" in c]
-        truncate_calls = [c for c in execute_calls if "wal_checkpoint(TRUNCATE)" in c]
-        assert len(passive_calls) == 1, (
-            f"Expected 1 PASSIVE checkpoint call, got {len(passive_calls)}"
-        )
-        assert len(truncate_calls) == 0, (
-            "Periodic checkpoint should NOT use TRUNCATE"
-        )
-
-    def test_failed_checkpoint_never_raises_and_is_not_silent(self, db, caplog):
-        """The periodic checkpoint runs from the write path: a failing PASSIVE
-        checkpoint must not raise into the caller, and must leave a WARNING."""
-        real_conn = db._conn
-        mock_conn = MagicMock()
-        mock_conn.execute.side_effect = sqlite3.OperationalError("disk I/O error")
-        db._conn = mock_conn
-        try:
-            with caplog.at_level(logging.WARNING, logger="hermes_state"):
-                db._try_wal_checkpoint()
-        finally:
-            db._conn = real_conn
-        assert any(r.levelno >= logging.WARNING for r in caplog.records)
+    assert "disk I/O error" in caplog.text
 
 
-
-
-class TestCloseUsesPassive:
-    """close() must use PASSIVE. Transient per-cron-run store holder connections
-    close many times an hour; a TRUNCATE reset there races the live gateway
-    writer on the large WAL DB and corrupts B-tree pages (#45383)."""
-
-    def test_close_uses_passive_mode(self, db):
-        """close() checkpoints PASSIVE, never TRUNCATE."""
-        real_conn = db._conn
-        execute_calls = []
-
-        def tracking_execute(sql, *args, **kwargs):
-            execute_calls.append(sql)
-            return real_conn.execute(sql, *args, **kwargs)
-
-        mock_conn = MagicMock()
-        mock_conn.execute.side_effect = tracking_execute
-        db._conn = mock_conn
-
-        db.close()
-
-        truncate_calls = [c for c in execute_calls if "wal_checkpoint(TRUNCATE)" in c]
-        passive_calls = [c for c in execute_calls if "wal_checkpoint(PASSIVE)" in c]
-        assert len(truncate_calls) == 0, (
-            "close() must NOT TRUNCATE (races the live gateway writer, #45383)"
-        )
-        assert len(passive_calls) == 1, (
-            f"Expected 1 PASSIVE checkpoint at close, got {len(passive_calls)}"
-        )
-
-    def test_failed_checkpoint_at_close_still_releases_the_handle(self, db):
-        """close() is best-effort about the checkpoint: a failing PASSIVE at
-        close must neither raise nor leave the handle open."""
-        real_conn = db._conn
-        mock_conn = MagicMock()
-        mock_conn.execute.side_effect = sqlite3.OperationalError("database is locked")
-        db._conn = mock_conn
-        try:
-            db.close()
-        finally:
-            real_conn.close()
-
-        assert db._conn is None
-        mock_conn.close.assert_called()
-
+def test_close_skips_explicit_checkpoint(db):
+    calls = []
+    db._conn.set_trace_callback(calls.append)
+    db.close()
+    assert not any("wal_checkpoint(" in sql for sql in calls)
 
 
 class TestVacuumUsesPassive:
@@ -205,15 +145,15 @@ class TestCheckpointFrequency:
     """Checkpoint triggers every N writes."""
 
     def test_checkpoint_triggers_at_interval(self, db):
-        """_try_wal_checkpoint is called every _CHECKPOINT_EVERY_N_WRITES writes."""
+        """Writes signal the background worker at the configured interval."""
         call_count = [0]
-        original = db._try_wal_checkpoint
+        original = db._request_checkpoint
 
         def counting_checkpoint():
             call_count[0] += 1
             original()
 
-        db._try_wal_checkpoint = counting_checkpoint
+        db._request_checkpoint = counting_checkpoint
 
         # Write exactly _CHECKPOINT_EVERY_N_WRITES sessions to trigger one checkpoint
         n = db._CHECKPOINT_EVERY_N_WRITES

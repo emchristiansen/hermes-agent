@@ -184,14 +184,15 @@ def test_claim_reclaimed_before_admission_marker_is_refused(tmp_path, monkeypatc
     config = {'model': {'default': 'loop-model', 'provider': 'custom'}, 'platform_toolsets': {'cli': ['terminal']}}
     monkeypatch.setattr('gateway.run._load_gateway_config', lambda: config)
     calls = []
-    def create_local_session(authority, actor, params, *, trusted_policy=None, trusted_secrets=None):
+    def stage_local_session(authority, actor, params, **_trusted):
         # Another process reclaims the task while the owner session is being created.
         with closing(connect(board='owned')) as conn:
             kb.block_task(conn, task_id, reason='replace claim', expected_run_id=old.current_run_id)
             kb.unblock_task(conn, task_id)
             kb.claim_task(conn, task_id)
+        # An exact retry's shape: the existing session's ref, so nothing is committed.
         return SimpleNamespace(session_id='owner-session', profile_id=str(tmp_path))
-    monkeypatch.setattr('gateway.session_local.create_local_session', create_local_session)
+    monkeypatch.setattr('gateway.session_local.stage_local_session', stage_local_session)
     async def submit(actor, submission, **kwargs):
         calls.append(('submit', submission))
     async def resume(ref, params):
@@ -206,3 +207,79 @@ def test_claim_reclaimed_before_admission_marker_is_refused(tmp_path, monkeypatc
     assert calls == []
     with closing(connect(board='owned')) as conn:
         assert conn.execute("SELECT count(*) FROM task_events WHERE task_id=? AND kind='owner_admitted'", (task_id,)).fetchone()[0] == 0
+
+
+def test_kanban_run_commits_the_new_session_off_the_owner_loop(tmp_path, monkeypatch):
+    """The creation's state.db write waits until the writer is free (it never fails on a timer), so it
+    runs in a worker thread: the owner loop keeps serving while it waits. Staging and publication
+    (``restore_local_session`` mutates loop-owned maps) stay on the loop. Regression for 2026-12-07
+    19:09:56, when ``commit_local_session`` waited 20 s on MainThread and froze the gateway."""
+    import asyncio
+    import threading
+    from contextlib import closing
+    from hermes_cli import kanban_db as kb
+    from hermes_cli.kanban_db_connect import connect
+    from gateway.session_contract import SessionActor
+    from tests.waiting import async_wait_until
+    monkeypatch.setenv('HERMES_KANBAN_HOME', str(tmp_path))
+    monkeypatch.setenv('HERMES_HOME', str(tmp_path))
+    monkeypatch.setenv('HOME', str(tmp_path / 'home'))
+    monkeypatch.delenv('HERMES_KANBAN_DB', raising=False)
+    monkeypatch.delenv('HERMES_DELEGATED_CHILD', raising=False)
+    monkeypatch.setattr('hermes_cli.profiles.resolve_profile_env', lambda name: str(tmp_path) if name == 'default' else str(tmp_path / name))
+    workspace = tmp_path / 'workspace'
+    workspace.mkdir()
+    kb.create_board('owned')
+    with closing(connect(board='owned')) as conn:
+        task_id = kb.create_task(conn, title='Owned creation', assignee='default', workspace_kind='dir', workspace_path=str(workspace))
+        kb.recompute_ready(conn)
+        claim = kb.claim_task(conn, task_id)
+    config = {'model': {'default': 'loop-model', 'provider': 'custom'}, 'platform_toolsets': {'cli': ['terminal']}}
+    monkeypatch.setattr('gateway.run._load_gateway_config', lambda: config)
+    threads = {}
+    commit_waiting, loop_served = threading.Event(), threading.Event()
+
+    def stage_local_session(authority, actor, params, **_trusted):
+        threads['stage'] = threading.get_ident()
+        return {'session_id': 'owner-session'}  # a new creation: committed, then published
+
+    def commit_local_session(store, *, epoch, receipt):
+        threads['commit'] = threading.get_ident()
+        commit_waiting.set()
+        # A writer held elsewhere: this commit waits until the owner loop has served other work.
+        assert loop_served.wait(10), 'the owner loop was frozen while the creation commit waited'
+
+    class Published(Exception):
+        """Ends the call once the session is published: the claim guard after it needs a real session."""
+
+    def restore_local_session(authority, sid):
+        threads['publish'] = threading.get_ident()
+        raise Published(sid)
+
+    monkeypatch.setattr('gateway.session_local.stage_local_session', stage_local_session)
+    monkeypatch.setattr('gateway.session_local.commit_local_session', commit_local_session)
+    monkeypatch.setattr('gateway.session_local_recovery.restore_local_session', restore_local_session)
+
+    authority = SimpleNamespace(profile_id=str(tmp_path), persistence=storage_handle(tmp_path), epoch=1)
+    actor = SessionActor('owner', str(tmp_path), frozenset({'session:create'}), 'transport')
+    connection = SimpleNamespace(authority=authority, actor=actor, native_owner=True)
+    params = dict(board='owned', task_id=task_id, run_id=claim.current_run_id, claim_lock=claim.claim_lock)
+    from gateway.session_kanban import run_task
+
+    async def main():
+        loop_thread = threading.get_ident()
+
+        async def other_owner_work():
+            await async_wait_until(commit_waiting.is_set, what='the creation commit to start')
+            loop_served.set()
+
+        other = asyncio.create_task(other_owner_work())
+        with pytest.raises(Published, match='owner-session'):
+            await run_task(connection, params)
+        await other
+        return loop_thread
+
+    loop_thread = asyncio.run(main())
+    assert threads['stage'] == loop_thread
+    assert threads['commit'] != loop_thread
+    assert threads['publish'] == loop_thread

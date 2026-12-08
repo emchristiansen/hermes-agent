@@ -1677,22 +1677,21 @@ def _is_fts_write_corruption_error(exc: sqlite3.DatabaseError) -> bool:
 
 
 def _enter_fts_fail_open(
-    holder: StoreHolder, exc: sqlite3.DatabaseError, *, deadline: float | None = None, patience_s: float | None = None,
+    holder: StoreHolder, exc: sqlite3.DatabaseError, *, started: float | None = None, deadline: float | None = None,
 ) -> bool:
     """Detach corrupt FTS indexes so canonical writes can continue. Breadcrumb +
     trigger drop commit atomically: once triggers are absent the index has a
     gap of unknown extent, so nobody may reinstall them without a full rebuild.
 
-    A busy write lock is waited out on the caller's write budget (default
-    ``_WRITE_PATIENCE_S``), like ``_execute_write``: the writer connection's busy
+    A busy write lock is waited out on the caller's write budget (*started*, *deadline*; both or
+    neither, default ``_WRITE_PATIENCE_S`` from now), like ``_execute_write``: the writer connection's busy
     timeout is only 1 s, and the usual holder is a sibling writer detaching the
     same corrupt index — giving up after 1 s cost that turn's canonical write."""
     if not holder._fts_enabled or not _is_fts_write_corruption_error(exc):
         return False
-    if patience_s is None:
-        patience_s = holder._WRITE_PATIENCE_S
-    if deadline is None:
-        deadline = time.monotonic() + patience_s
+    if started is None or deadline is None:
+        started = time.monotonic()
+        deadline = started + holder._WRITE_PATIENCE_S
     while True:
         # Re-checked every attempt: a sibling may quarantine the file while we wait for the
         # lock, and nothing may be committed on a quarantined handle.
@@ -1718,7 +1717,7 @@ def _enter_fts_fail_open(
         except sqlite3.Error as detach_exc:
             if (
                 isinstance(detach_exc, sqlite3.OperationalError) and is_sqlite_lock_error(detach_exc)
-                and holder._sleep_before_write_retry(deadline, patience_s)
+                and holder._sleep_before_write_retry(started, deadline)
             ):
                 continue
             logger.error(

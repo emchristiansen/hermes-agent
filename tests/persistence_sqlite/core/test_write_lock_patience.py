@@ -18,6 +18,7 @@ rides out long holds, and exhausted patience raises an error that names
 the real cause instead of reading like disk damage.
 """
 
+import math
 import sqlite3
 import threading
 import time
@@ -74,15 +75,12 @@ class TestTranscriptWritePatience:
         msgs = get_messages(db, "s1")
         assert any(m["content"] == "survived the lock" for m in msgs)
 
-    def test_transcript_patience_outlasts_routine_patience(self, db):
-        """append_message must be given MORE patience than routine writes:
-        the invariant that lets background writers give up while the
-        turn-critical append keeps waiting."""
-        assert db._TRANSCRIPT_WRITE_PATIENCE_S > db._WRITE_PATIENCE_S
-        # Both budgets must comfortably exceed the old ~2.25s worst case
-        # (15 attempts x 150ms) that lost races against real maintenance.
-        assert db._WRITE_PATIENCE_S >= 10.0
-        assert db._TRANSCRIPT_WRITE_PATIENCE_S >= 30.0
+    def test_writes_that_must_land_have_no_deadline(self, db):
+        """Routine and transcript writes never fail on a timer: they wait until
+        the lock is free. Only observation-only activity writes stay bounded."""
+        assert math.isinf(db._WRITE_PATIENCE_S)
+        assert math.isinf(db._TRANSCRIPT_WRITE_PATIENCE_S)
+        assert math.isfinite(db._ACTIVITY_WRITE_PATIENCE_S)
 
     def test_exhausted_patience_names_the_real_cause(self, db, monkeypatch):
         """When patience genuinely runs out, the error must say the lock was

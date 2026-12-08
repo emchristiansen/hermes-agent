@@ -12,6 +12,7 @@ import contextlib
 import errno
 import hashlib
 import logging
+import math
 import os
 import queue
 import random
@@ -48,7 +49,9 @@ from persistence.sqlite._state.readpool import (
 from persistence.sqlite._state import holders as _state_holders
 from persistence.sqlite._state import lockguard as _lockguard
 from persistence.sqlite._state.lockowners import log_write_lock_holders
-from persistence.sqlite._state.write import WriterMutexTimeout, write_site, writer_mutex_until
+from persistence.sqlite._state.write import (
+    WRITE_PROGRESS_LOG_S, WriterMutexTimeout, write_site, writer_connection_read, writer_mutex_until,
+)
 from persistence.sqlite._state.dbfile import (
     _chmod_pinned_inode, _connect_tracked_db, _fd_is_truly_unlinked, _is_operator_store_link, _prepare_connection_retirement,
     _read_sqlite_application_id, _stat_sqlite_sidecar_identity,
@@ -59,7 +62,8 @@ from persistence.sqlite._state.dbfile import (
 from persistence.sqlite._state.repair import _claim_repair_attempt, preflight_db_writability, repair_state_db_schema
 from persistence.conversation.messages import ReadCheck
 from persistence.core.errors import CompressionInProgress, DeclarativeDrift
-from sqlite_support import _on_disk_journal_mode, apply_database_pragmas, apply_wal_with_fallback
+from persistence.sqlite._state import checkpoint
+from sqlite_support import _apply_wal_companions, apply_database_pragmas, apply_wal_with_fallback
 from storage_errors import is_malformed_db_error, is_sqlite_lock_error
 from storage_user_copy import set_last_init_error
 
@@ -284,10 +288,15 @@ class StoreHolder:
     # SQLite's deterministic busy handler convoys under many hermes processes: keep its
     # timeout short (1s) and retry with random jitter. Patience is TIME-based (a sibling
     # legitimately holds the lock for seconds: checkpoint at close, VACUUM, recovery, FTS
-    # optimize); attempt-counted budgets destroyed turns on a healthy store. Transcript
-    # writes (failure aborts the turn) get the long budget; observation-only activity
-    # writes sit on the response-critical path and get a sub-second one.
-    _WRITE_PATIENCE_S, _TRANSCRIPT_WRITE_PATIENCE_S, _ACTIVITY_WRITE_PATIENCE_S = 20.0, 60.0, 0.5
+    # optimize); attempt-counted budgets destroyed turns on a healthy store. A write that must
+    # land (routine and transcript writes) never fails on a timer (Eric's exactly-once rule:
+    # "nothing fails on a timer"): it waits until the lock is free, logging progress every
+    # WRITE_PROGRESS_LOG_S and naming the holder. On 2026-12-07 the 20 s budget refused
+    # kanban.run three times (19:03:02, 19:06:03, 19:09:56 PST) behind apply_worker_receipt
+    # transactions held 25-94 s on a 38 GB state.db; each refusal crashed a card attempt.
+    # Observation-only activity writes keep their sub-second budget: a skipped heartbeat is
+    # retried at the next window, not a failure.
+    _WRITE_PATIENCE_S, _TRANSCRIPT_WRITE_PATIENCE_S, _ACTIVITY_WRITE_PATIENCE_S = math.inf, math.inf, 0.5
     # A live compression lock gets a short wait (compression publishes in seconds), but the lease
     # is a correctness boundary: a writer still locked out afterwards is refused.
     # Observation-only activity heartbeat/label writes (#76354 review S1): these run on (or adjacent to) the
@@ -366,6 +375,8 @@ class StoreHolder:
         finally:
             del caller
         self._lock = threading.Lock()
+        self._checkpoint_guard = threading.Lock()
+        self._checkpoint_worker = None
         # Read-path split (WAL only): reads borrow from a BOUNDED read-only pool so they
         # never queue behind writer flushes on self._lock (see _read_ctx); unbounded
         # per-thread connections pinned fds for the process lifetime and hit EMFILE.
@@ -429,6 +440,7 @@ class StoreHolder:
                     self._retire_connection = _prepare_connection_retirement()
                 self._open_writer()
             self._record_db_file_identity()
+            self._start_checkpointer()
             initialization_complete = True
         except Exception as exc:
             # Surface WHY via /resume and friends; callers keep their ``_session_db = None`` path. A browse open
@@ -568,6 +580,21 @@ class StoreHolder:
         if qpath is None and self.db_path.exists() and has_invalid_sqlite_header_preopen(self.db_path):
             raise sqlite3.DatabaseError(msg)
 
+    def _writer_uses_wal(self, conn: sqlite3.Connection) -> bool:
+        """Confirm the effective mode before configuring checkpoints or admitting writes."""
+        started = time.monotonic()
+        while True:
+            try:
+                row = conn.execute("PRAGMA main.journal_mode").fetchone()
+            except sqlite3.OperationalError as exc:
+                if not is_sqlite_lock_error(exc):
+                    raise
+                self._sleep_before_write_retry(started, math.inf)
+                continue
+            if not row or not row[0]:
+                raise sqlite3.DatabaseError("SQLite returned no journal mode for the writer")
+            return row[0] == "wal"
+
     def _open_writer_conn(self) -> sqlite3.Connection:
         """Connect + WAL/pragma setup for a writer connection (no schema init). Short timeout:
         jittered application-level retry handles contention, not SQLite's busy handler;
@@ -578,15 +605,22 @@ class StoreHolder:
         try:
             conn.row_factory = sqlite3.Row
             mode = apply_wal_with_fallback(conn, db_label="state.db")
-            # "wal" is also the *assumed* mode when the on-disk probe was blocked by a concurrent opener
-            # (#86515): the lock-free mode=ro read pool needs a confirmed WAL header, so confirm it here.
-            # Unknown -> reads queue on the writer lock (slow but correct) instead of racing SQLITE_BUSY
-            # on a file that may really be in rollback-journal mode.
-            self._wal_active = mode == "wal" and _on_disk_journal_mode(conn) == "wal"
+            self._wal_active = mode == "wal" and self._writer_uses_wal(conn)
             # Existing WAL/SHM files may predate the main-file hardening;
             # normalize any sidecars that became visible during WAL setup.
             _secure_state_db_files(self.db_path)
+            if self._wal_active:
+                # An initially blocked mode probe leaves these per-connection settings untouched.
+                _apply_wal_companions(conn)
+                conn.execute(f"PRAGMA cache_size={-checkpoint.WRITER_CACHE_KIB}")
             apply_database_pragmas(conn, db_label="state.db")
+            if self._wal_active:
+                # https://sqlite.org/wal.html#walresetbug: affected versions must checkpoint
+                # on the writer connection, since a separate checkpointer can race its WAL reset.
+                if not checkpoint.is_sqlite_wal_reset_vulnerable():
+                    conn.execute("PRAGMA wal_autocheckpoint=0")
+                elif conn.execute("PRAGMA wal_autocheckpoint").fetchone()[0] == 0:
+                    conn.execute(f"PRAGMA wal_autocheckpoint={checkpoint.AUTO_CHECKPOINT_PAGES}")
             conn.execute("PRAGMA foreign_keys=ON")
         except BaseException:
             self._close_connection_quietly(conn)
@@ -614,7 +648,8 @@ class StoreHolder:
         # callers then disable persistence for the whole run ("database
         # is locked", #74478). The store is healthy; wait it out with the same jittered patience the write
         # path uses.
-        deadline = time.monotonic() + self._WRITE_PATIENCE_S
+        started = time.monotonic()
+        deadline = started + self._WRITE_PATIENCE_S
         while True:
             try:
                 self._connect_and_init()
@@ -627,6 +662,8 @@ class StoreHolder:
                 if now >= deadline:
                     log_write_lock_holders(self.db_path, self._WRITE_PATIENCE_S)
                     raise
+                if math.isinf(deadline):  # an open that must succeed: say who it waits on
+                    self._log_foreign_lock_progress(started, now)
                 jitter = random.uniform(self._WRITE_RETRY_SLOW_MIN_S, self._WRITE_RETRY_SLOW_MAX_S)
                 time.sleep(min(jitter, max(deadline - now, 0.001)))
 
@@ -731,7 +768,7 @@ class StoreHolder:
         if pooled_only:
             yield None
             return
-        with self._lock:
+        with writer_connection_read(self._lock, self):
             if self._conn is None:  # close() raced a still-unwinding reader
                 if not reopen:
                     raise sqlite3.ProgrammingError(f"SessionDB for {self.db_path} is closed")
@@ -857,6 +894,7 @@ class StoreHolder:
             ) from exc
         if self._wal_active:  # a reopened writer is a live generation holder like the first open
             self._wal_lock_guard = _lockguard.hold(self.db_path)
+            self._start_checkpointer()
 
     def _execute_write(  # health: allow CC -- lock retry, rollback and repair share one deadline
         self, fn: Callable[[sqlite3.Connection], T], patience_s: Optional[float] = None,
@@ -869,8 +907,10 @@ class StoreHolder:
         self._log_reopen_notice("write")
         if patience_s is None:
             patience_s = self._WRITE_PATIENCE_S
-        deadline = time.monotonic() + patience_s
+        started = time.monotonic()
+        deadline = started + patience_s  # math.inf for a write that must land: it never refuses
         compression_deadline: Optional[float] = None  # set on the first compression-busy collision
+        compression_started: Optional[float] = None
         # One retry for SQLITE_IOERR raised by BEGIN IMMEDIATE itself (callback not run: nothing
         # replayed). Once fn has started, an IOERR leaves settlement unknown and must propagate.
         # The callback has not run at that point, so there is no durable effect to replay and the retry is
@@ -910,7 +950,7 @@ class StoreHolder:
                 # Success — periodic best-effort checkpoint + FTS merge.
                 self._write_count += 1
                 if self._write_count % self._CHECKPOINT_EVERY_N_WRITES == 0:
-                    self._try_wal_checkpoint()
+                    self._request_checkpoint()
                 if self._write_count % self._FTS_MERGE_EVERY_N_WRITES == 0:
                     _try_incremental_merge_fts(self)
                 return result
@@ -927,21 +967,20 @@ class StoreHolder:
                 # refused rather than left to land a stale turn once a long-running or wedged compression
                 # finally lets go.
                 if compression_deadline is None:
-                    compression_deadline = min(time.monotonic() + self._COMPRESSION_BUSY_WAIT_S, deadline)
-                if self._sleep_before_write_retry(
-                    compression_deadline, self._COMPRESSION_BUSY_WAIT_S
-                ):
+                    compression_started = time.monotonic()
+                    compression_deadline = min(compression_started + self._COMPRESSION_BUSY_WAIT_S, deadline)
+                if self._sleep_before_write_retry(compression_started, compression_deadline):
                     continue
                 raise
             except sqlite3.Error as exc:
                 # 'no more rows' is a transient engine error on contended WAL appends (some builds
                 # raise it as InterfaceError, a sibling of DatabaseError): retry like locked/busy.
-                if _is_no_more_rows(exc) and self._sleep_before_write_retry(deadline, patience_s):
+                if _is_no_more_rows(exc) and self._sleep_before_write_retry(started, deadline):
                     continue
                 err_msg = str(exc).lower()
                 if isinstance(exc, sqlite3.OperationalError):
                     if is_sqlite_lock_error(exc):
-                        if self._sleep_before_write_retry(deadline, patience_s):
+                        if self._sleep_before_write_retry(started, deadline):
                             continue
                         # Say what actually happened, not disk/permission damage. The holder goes to
                         # the log, not the message: classify_persistence_error() buckets by phrase and
@@ -956,7 +995,7 @@ class StoreHolder:
                         ) from exc
                     if (
                         _DISK_IO_ERROR_MARKER in err_msg and not fn_started and not ioerr_begin_retried
-                        and self._sleep_before_write_retry(deadline, patience_s)
+                        and self._sleep_before_write_retry(started, deadline)
                     ):
                         # Retry on the SAME connection: close()+reopen would cancel this process's
                         # POSIX locks for every sibling (howtocorrupt §2.2).
@@ -974,7 +1013,7 @@ class StoreHolder:
                             self._raise_if_db_replaced()
                     # Corrupt FTS shadow tables fail every write via the sync triggers while canonical
                     # rows are intact: detach the derived indexes atomically and retry (never rebuild here).
-                    if _enter_fts_fail_open(self, exc, deadline=deadline, patience_s=patience_s):
+                    if _enter_fts_fail_open(self, exc, started=started, deadline=deadline):
                         continue
                     # What survives both checks is structural damage: quarantine.
                     if self._is_structural_corruption_error(exc):
@@ -1034,7 +1073,7 @@ class StoreHolder:
 
     def _ensure_db_file_generation(self) -> None:
         """Mint a once-per-file generation stamp (state_meta + application_id). First opener wins (INSERT
-        OR IGNORE); application_id is written only while 0 so racers converge. PASSIVE checkpoint only.
+        OR IGNORE); application_id is written only while 0 so racers converge.
 
         See #45383.
         """
@@ -1067,10 +1106,6 @@ class StoreHolder:
                     current = (int(token[:8], 16) & 0x7FFFFFFF) or 1
                     self._conn.execute(f"PRAGMA application_id={current}")
                 self._db_file_application_id = current
-                try:
-                    self._conn.execute("PRAGMA wal_checkpoint(PASSIVE)")
-                except sqlite3.Error:
-                    pass
         except sqlite3.Error as exc:
             logger.debug("state.db generation stamp skipped: %s", exc)
 
@@ -1306,19 +1341,35 @@ class StoreHolder:
                 "database disk image is malformed (reported earlier in this process: "
                 f"{storage_corrupt_reason(self.db_path)})"))
 
-    def _sleep_before_write_retry(self, deadline: float, patience_s: float) -> bool:
+    def _sleep_before_write_retry(self, started: float, deadline: float) -> bool:
         """Sleep one jitter interval if the budget allows; True = retry, False = deadline passed. Small
-        jitter for the first _WRITE_RETRY_SLOW_AFTER_S, then slow; never overshoots the deadline."""
+        jitter for the first _WRITE_RETRY_SLOW_AFTER_S after *started*, then slow; never overshoots the
+        deadline. With no deadline (``math.inf``) it always retries and logs the lock holders every
+        ``WRITE_PROGRESS_LOG_S``."""
         now = time.monotonic()
         if now >= deadline:
             return False
-        slow = now - (deadline - patience_s) >= self._WRITE_RETRY_SLOW_AFTER_S
+        slow = now - started >= self._WRITE_RETRY_SLOW_AFTER_S
+        if math.isinf(deadline):
+            self._log_foreign_lock_progress(started, now)
         jitter = random.uniform(*(
             (self._WRITE_RETRY_SLOW_MIN_S, self._WRITE_RETRY_SLOW_MAX_S) if slow
             else (self._WRITE_RETRY_MIN_S, self._WRITE_RETRY_MAX_S)
         ))
         time.sleep(min(jitter, max(deadline - now, 0.001)))
         return True
+
+    def _log_foreign_lock_progress(self, started: float, now: float) -> None:
+        """For a write with no deadline that has met SQLite's write lock (another process holds it) for
+        ``WRITE_PROGRESS_LOG_S`` or more: one line per holder per ``WRITE_PROGRESS_LOG_S`` naming who
+        holds the lock now and how long this write has waited. Shorter waits log nothing."""
+        if now - started < WRITE_PROGRESS_LOG_S:
+            return
+        last = getattr(self, "_foreign_lock_logged_at", None)
+        if last is not None and now - last < WRITE_PROGRESS_LOG_S:
+            return
+        self._foreign_lock_logged_at = now
+        log_write_lock_holders(self.db_path, now - started)
 
     def _foreign_state_db_holders(self) -> list[tuple[int, str]]:
         """Foreign processes holding this DB or its WAL sidecars (see ``_state.holders``)."""
@@ -1339,26 +1390,28 @@ class StoreHolder:
             return "a deleted WAL generation (split-brain)"
         return None
 
-    def _try_wal_checkpoint(self) -> None:
-        """Best-effort PASSIVE WAL checkpoint; never raises. PASSIVE never blocks writers;
-        TRUNCATE corrupted B-trees on 65K+ page databases under exclusive-lock I/O pressure.
+    def _start_checkpointer(self):
+        if self._wal_active and not self.read_only and not checkpoint.is_sqlite_wal_reset_vulnerable():
+            self._checkpoint_worker = checkpoint.WalCheckpointer(self)
+            self._checkpoint_worker.thread.start()
 
-        Previous TRUNCATE strategy caused B-tree corruption on large databases (65K+ pages) due to the
-        exclusive-lock I/O pressure from checkpointing thousands of frames at once (issue #45383).
-        """
-        if self._quarantine_reason() is not None:
-            return
-        try:
-            with self._lock:
-                if self._conn is None:
-                    return  # closed underneath the timer: nothing to checkpoint, nothing to re-guard
-                if self._wal_lock_guard:
-                    _lockguard.hold(self.db_path, self._wal_lock_guard)  # a -shm minted after open
-                result = self._conn.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone()
-                if result and result[1] > 0:
-                    logger.debug("WAL checkpoint: %d/%d pages checkpointed", result[2], result[1])
-        except Exception as exc:  # health: allow BLE001 -- a failed checkpoint is logged; the write has committed
-            logger.warning("WAL checkpoint (PASSIVE) failed: %s", exc)
+    def _request_checkpoint(self):
+        worker = self._checkpoint_worker
+        if worker is not None:
+            worker.wake.set()
+
+    def _checkpoint_allowed(self):
+        if (self._conn is None or self.read_only or not self._wal_active or self._quarantine_reason()
+                or storage_corrupt_reason(self.db_path) or self._db_file_was_replaced()
+                or self._wal_generation_was_lost()):
+            return False
+        if self._wal_lock_guard:
+            _lockguard.hold(self.db_path, self._wal_lock_guard)
+        return True
+
+    def _try_wal_checkpoint(self):
+        with self._checkpoint_guard:
+            checkpoint.run_pass(self, None)
 
     def __enter__(self) -> "StoreHolder":
         """``with StoreHolder(path) as holder:`` closes on exit; owners must release deterministically.
@@ -1378,12 +1431,8 @@ class StoreHolder:
         return False  # never suppress the caller's exception
 
     def close(self):
-        """Drain queued token deltas, then a PASSIVE checkpoint on writable handles
-        (NOT TRUNCATE: a full WAL reset races the gateway's live writer, tearing
-        B-tree pages). A registry-shared instance RELEASES one refcount instead.
+        """Drain queued token deltas, retire background maintenance and close the holder.
 
-        Drains queued token deltas first (the background writer needs the connection). Read-only connections
-        never request a checkpoint. See #45383.
         When this instance is shared (opened via ``persistence.sqlite._registry.acquire``), ``close()`` RELEASES one
         refcount instead of tearing down the connection: the registry owns the lifecycle and only closes on
         the final release (#90837). This prevents one caller's close from tearing down the writer connection
@@ -1408,43 +1457,38 @@ class StoreHolder:
             self._read_conns_closed = True
         while self._evict_one_idle_read_conn():
             pass
-        with self._lock:
-            if self._conn:
-                generation_lost = not self.read_only and (
-                    self._db_wal_generation_lost
-                    or (bool(self._db_sidecar_identity) and self._wal_generation_was_lost())
-                )
-                # Loss is settled here, not at exit: the unlinked WAL inode dies with this process's
-                # last descriptor (the capture raises and the handle stays open when it fails).
-                retire_without_close = generation_lost and self._settle_lost_generation_locked()
-                quarantine_reason = None if generation_lost else self._quarantine_reason()
-                if quarantine_reason is not None:
-                    logger.warning(
-                        "Skipping the close-time WAL checkpoint for %s: this "
-                        "handle observed %s. Take a snapshot of state.db, -wal and -shm "
-                        "before restarting, then run `hermes sessions recover --source %s --inspect-only`.",
-                        self.db_path, quarantine_reason, self.db_path,
+        with self._checkpoint_guard:
+            conn = None
+            with self._lock:
+                if self._checkpoint_worker is not None:
+                    self._checkpoint_worker.stop()
+                    self._checkpoint_worker = None
+                if self._conn:
+                    generation_lost = not self.read_only and (
+                        self._db_wal_generation_lost
+                        or (bool(self._db_sidecar_identity) and self._wal_generation_was_lost())
                     )
-                elif not self.read_only and not generation_lost:  # PASSIVE, not TRUNCATE (see docstring)
-                    try:
-                        # Every cron run_agent opens+closes a transient store, so a TRUNCATE here fires
-                        # a full WAL reset many times/hour, racing the gateway's long-lived writer on large
-                        # WAL databases and tearing hot B-tree pages -- the #45383 corruption this class's
-                        # own periodic checkpoint was already made PASSIVE to avoid. TRUNCATE belongs only
-                        # on a sole-opener/quiescent connection.
-                        self._conn.execute("PRAGMA wal_checkpoint(PASSIVE)")
-                    except Exception as exc:  # health: allow BLE001 -- a failed checkpoint at close is logged and the close goes on
-                        logger.debug("WAL checkpoint (PASSIVE) at close failed: %s", exc)
-                _lockguard.release(self._wal_lock_guard)  # before the close: see release()
-                if retire_without_close:
-                    self._pin_connection(self._conn)
-                    self._conn = None
-                else:
-                    conn, self._conn = self._conn, None
-                    self._close_connection_quietly(conn)
-                    # Only a clean close ends the generation; retain the recorded
-                    # identity when retiring an unsafe handle.
-                    self._db_sidecar_identity = {}
+                    # Loss is settled here, not at exit: the unlinked WAL inode dies with this process's
+                    # last descriptor (the capture raises and the handle stays open when it fails).
+                    retire_without_close = generation_lost and self._settle_lost_generation_locked()
+                    quarantine_reason = None if generation_lost else self._quarantine_reason()
+                    if quarantine_reason is not None:
+                        logger.warning(
+                            "Skipping the close-time WAL checkpoint for %s: this "
+                            "handle observed %s. Take a snapshot of state.db, -wal and -shm "
+                            "before restarting, then run `hermes sessions recover --source %s --inspect-only`.",
+                            self.db_path, quarantine_reason, self.db_path,
+                        )
+                    _lockguard.release(self._wal_lock_guard)  # before the close: see release()
+                    if retire_without_close:
+                        self._pin_connection(self._conn)
+                        self._conn = None
+                    else:
+                        conn, self._conn = self._conn, None
+                        # Only a clean close ends the generation; retain the recorded
+                        # identity when retiring an unsafe handle.
+                        self._db_sidecar_identity = {}
+            self._close_connection_quietly(conn)
         self._read_budget.unregister(self)  # idempotent: a never-registered (failed-init) handle is a no-op
         _mark_close_settled(self)
 
