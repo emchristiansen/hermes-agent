@@ -1,4 +1,5 @@
 """A late webhook finalizer cannot end a replacement route or generation."""
+import asyncio
 import pytest
 
 from gateway.config import Platform, PlatformConfig
@@ -18,7 +19,7 @@ async def test_webhook_finalization_is_exact_session_and_generation(tmp_path):
     runner.adapters[Platform.WEBHOOK] = adapter
     runner._wire_adapter_handlers(adapter)
     source = adapter.build_source(chat_id='webhook:close:one', user_id='webhook:close', chat_type='webhook')
-    ref = authority.register(source)
+    ref = await authority.register_async(source)
 
     def settled(identity):
         row, _created = authority.persistence.admissions.admit(epoch=authority.epoch, principal_id='fixture',
@@ -30,7 +31,7 @@ async def test_webhook_finalization_is_exact_session_and_generation(tmp_path):
     receipt = settled('first')
     event = MessageEvent(text='fixture', source=source, message_id='first')
     event._webhook_receipt = (authority, receipt)
-    successor = runner.session_store.get_or_create_session(source, force_new=True)
+    successor = await asyncio.to_thread(runner.session_store.get_or_create_session, source, force_new=True)
     assert successor.session_id != ref.session_id
     # Simulate a delayed callback after route publication. The old authority
     # receipt, not the current route, is the only admissible finalization target.

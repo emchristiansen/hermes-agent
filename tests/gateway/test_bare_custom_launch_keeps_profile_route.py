@@ -191,7 +191,7 @@ async def test_adopting_a_legacy_custom_row_recovers_the_entry_serving_its_model
                      model_config={'provider': 'custom'})
         authority.persistence.sessions.end('old-tui', 'tui_close')
         authority._native_legacy_transports = {owner.actor.transport_id: owner.actor}
-        live = authority.sessions[resolve_local_target(authority, owner.actor, 'old-tui').session_id]
+        live = authority.sessions[(await resolve_local_target(authority, owner.actor, 'old-tui')).session_id]
         assert _route(runner, live) == ('saved-model', RELAY, 'relay-key')
     finally:
         await owner.close()

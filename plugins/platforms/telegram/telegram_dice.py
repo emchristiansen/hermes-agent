@@ -23,6 +23,6 @@ async def handle_dice_message(adapter, update, context) -> None:
     event = adapter._build_message_event(msg, MessageType.TEXT, update_id=update.update_id)
     event.text = f"[The user sent a Telegram dice: {dice.emoji} rolled {dice.value}.]"
     if not proceed:  # observed chatter keeps the roll; the message itself has no text to save
-        adapter._observe_unmentioned_group_message(msg, MessageType.TEXT, update_id=update.update_id, event=event)
+        await adapter._observe_unmentioned_group_message(msg, MessageType.TEXT, update_id=update.update_id, event=event)
         return
     await adapter.handle_message(adapter._apply_telegram_group_observe_attribution(event))

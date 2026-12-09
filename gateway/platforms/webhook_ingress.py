@@ -284,7 +284,7 @@ async def _webhook_retry(authority, event, payload, rows):
         raise AuthorityRefusal('admission_conflict')
     event._webhook_duplicate = True
     receipt = authority._receipt(row)
-    finalize_webhook(authority, receipt)
+    await asyncio.to_thread(finalize_webhook, authority, receipt)
     return receipt
 
 
@@ -318,7 +318,7 @@ async def recover_webhook_finalizations(authority):
             adapter = authority.runner._adapter_for_source(entry.origin) if entry.origin is not None else None
             target = authority.physical_target(SessionRef(authority.profile_id, sid))
             await check_native_route(authority.runner, row['payload'], target, entry.origin, adapter)
-            results[sid] = 'finalized' if finalize_webhook(
+            results[sid] = 'finalized' if await asyncio.to_thread(finalize_webhook,
                 authority, authority._receipt(row)) else 'unchanged'
         except (KeyError, AuthorityRefusal):
             results[sid] = 'unavailable'

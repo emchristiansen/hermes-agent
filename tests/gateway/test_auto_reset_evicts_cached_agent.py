@@ -2,6 +2,7 @@
 survive it (#58403)."""
 from __future__ import annotations
 
+import asyncio
 from gateway import run as gateway_run
 
 
@@ -18,7 +19,7 @@ def test_auto_reset_cleanup_clears_last_resolved_model():
     key = "agent:main:telegram:dm:58403"
     runner._session_state(key).conversation.last_resolved_model = "stale/model"
     runner._session_state("other").conversation.last_resolved_model = "keep/me"
-    runner._clear_conversation_scope(key, reason="auto_reset")
+    asyncio.run(runner._clear_conversation_scope(key, reason="auto_reset"))
     assert not runner._session_state(key).conversation.last_resolved_model, (
         "the conversation-boundary funnel must pop the session's entry from "
         "`last_resolved_model` (#58403) — auto-reset routes through it"

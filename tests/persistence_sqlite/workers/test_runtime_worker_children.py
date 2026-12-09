@@ -127,6 +127,7 @@ async def test_child_reserve_verifies_the_parent_claim_and_refuses_while_drainin
     import subprocess
     import sys
     from types import SimpleNamespace
+    from unittest.mock import AsyncMock
     from gateway.session_worker import worker_request
     store = backend.open(scope_a)
     holder = store.holder()
@@ -139,7 +140,7 @@ async def test_child_reserve_verifies_the_parent_claim_and_refuses_while_drainin
             raise AuthorityRefusal('runtime_draining')
     authority = SimpleNamespace(epoch=begin_runtime_epoch(holder, instance_id='owner'), profile_id='p', persistence=store,
                                 _require_admission_open=admission_open, wake_after_worker=lambda session_id: None,
-                                authorize=lambda actor, ref, capability: None,
+                                authorize_async=AsyncMock(return_value=None),
                                 sessions={}, logical_owner=lambda sid: sid)
     connection = SimpleNamespace(authority=authority, actor=SimpleNamespace(
         subject='human', profile_id='p', capabilities={'session:submit', 'worker:adopt'}))
@@ -147,6 +148,7 @@ async def test_child_reserve_verifies_the_parent_claim_and_refuses_while_drainin
              'pid': process.pid, 'birth': worker_birth(psutil.Process(process.pid)), 'secret': 'w' * 32}
     try:
         epoch = (await worker_request(connection, None, scope | {'kind': 'compute'}, operation='register'))['owner_epoch']
+        authority.authorize_async.assert_awaited_once_with(connection.actor, None, 'worker:adopt')
 
         def reserve(sequence, **override):
             return worker_request(connection, None, scope | override | {

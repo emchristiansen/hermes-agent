@@ -6,6 +6,7 @@ They are the owner's chats: Desktop's resume adopts them as writable conversatio
 WebUI's rows (its own agent writes them) still open read-only. The catalog plugin hermes-mobile
 registers ``Platform('mobile')``; its routed chats keep their messaging route.
 """
+import asyncio
 from types import SimpleNamespace
 
 import pytest
@@ -85,7 +86,7 @@ async def test_a_plugin_platform_sharing_the_label_keeps_its_messaging_route(tmp
 
     store, desktop = await _owner(tmp_path, monkeypatch, {})
     Platform._add_pseudo_member('mobile')  # what the hermes-mobile plugin's platform registration yields
-    entry = store.get_or_create_session(SessionSource(platform=Platform('mobile'), chat_id='device-1',
+    entry = await asyncio.to_thread(store.get_or_create_session, SessionSource(platform=Platform('mobile'), chat_id='device-1',
                                                       chat_type='dm', user_id='device-1'))
     seed_messages(store.persistence, entry.session_id, {'role': 'user', 'content': 'from the plugin app'})
     resumed = await desktop.dispatch({'id': 1, 'method': 'session.resume',

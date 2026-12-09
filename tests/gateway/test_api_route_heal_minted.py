@@ -1,4 +1,5 @@
 """An API route the stale-route heal (#54878) handed to an empty minted session goes back to its caller."""
+from unittest.mock import AsyncMock
 from datetime import datetime
 import json
 
@@ -61,7 +62,7 @@ async def test_the_next_admitted_turn_reopens_a_finalized_api_row(tmp_path, monk
     from tests.gateway.test_session_authority_cancel_settlement import REF, _authority, _submit
 
     db, authority = _authority(tmp_path, monkeypatch, platform=Platform.API_SERVER)
-    monkeypatch.setattr(session_api_turn, 'check_api_turn', lambda authority, ref, payload: None)
+    monkeypatch.setattr(session_api_turn, 'check_api_turn_async', AsyncMock())
     ended = []
 
     async def execute(authority, ref, row):

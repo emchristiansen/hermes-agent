@@ -7,6 +7,7 @@ sibling on a shared relay base_url.
 Also: a profile-following session's model pick with an inline secret outside the followed
 sections, and ``--source desktop``. No endpoint is contacted.
 """
+from unittest.mock import AsyncMock
 import json
 from types import SimpleNamespace
 
@@ -59,7 +60,7 @@ async def test_the_model_picker_marks_the_entry_a_session_runs_on_current(home, 
     # deepseek runs glm's model: the first entry on the shared URL (and the one listing it) is not the route.
     agent = SimpleNamespace(model='glm-5.3', provider='custom', requested_provider='custom:deepseek', base_url=RELAY)
     connection = SimpleNamespace(authority=SimpleNamespace(profile_id=str(home), agent=lambda ref: agent))
-    monkeypatch.setattr(session_config, '_authorize', lambda connection, ref, params: None)
+    monkeypatch.setattr(session_config, '_authorize', AsyncMock(return_value=None))
     monkeypatch.setattr('hermes_cli.inventory.build_model_options_payload',
                         lambda ctx, **kwargs: {'provider': ctx.current_provider})
     result = await session_config.model_options(connection, SimpleNamespace(session_id='s'), {})

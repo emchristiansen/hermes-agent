@@ -47,7 +47,7 @@ async def test_owner_serves_existing_routes_and_ws_without_signal_ownership(monk
         from gateway.session import SessionSource
         from gateway.session_authority import initialize_session_authority
         authority = await initialize_session_authority(runner, profile_id='fixture', instance_id='api-owner')
-        ref = authority.register(SessionSource(platform=Platform.TELEGRAM, chat_id='api-test', user_id='fixture'))
+        ref = await authority.register_async(SessionSource(platform=Platform.TELEGRAM, chat_id='api-test', user_id='fixture'))
         request.update(method='session.resume', params={'session_id': ref.session_id})
     before = {sig: signal.getsignal(sig) for sig in (signal.SIGINT, signal.SIGTERM)}
     handle = await start_gateway_api(runner)

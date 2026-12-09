@@ -862,17 +862,14 @@ async def test_hygiene_compression_cooldown_survives_gateway_restart(
 
         main_thread = threading.get_ident()
         streak_threads = []
-        original_cooldown_for_failure = gateway_run._hygiene_cooldown_for_failure
+        coordination = type(db.coordination)
+        increment = coordination.increment_hygiene_failure_streak
 
-        def tracked_cooldown_for_failure(*args, **kwargs):
+        def track_increment(*args, **kwargs):
             streak_threads.append(threading.get_ident())
-            return original_cooldown_for_failure(*args, **kwargs)
+            return increment(*args, **kwargs)
 
-        monkeypatch.setattr(
-            gateway_run,
-            "_hygiene_cooldown_for_failure",
-            tracked_cooldown_for_failure,
-        )
+        monkeypatch.setattr(coordination, "increment_hygiene_failure_streak", track_increment)
 
         class AbortingCompressAgent:
             instances = 0
@@ -1256,3 +1253,75 @@ async def test_hygiene_miss_bounds_the_model_payload(monkeypatch, tmp_path):
     finally:
         release_worker.set()
         db.close()
+
+
+@pytest.mark.asyncio
+async def test_cancelled_summary_revokes_fence_and_orders_cleanup_before_reset(monkeypatch, tmp_path):
+    import sqlite3
+    from contextlib import closing
+    from gateway.run import _reset_hygiene_failure_streak
+    from persistence_assembly import store_location
+
+    session_id = "cancelled-summary"
+    key = "agent:main:telegram:dm:12345"
+    loop = asyncio.get_running_loop()
+    started = loop.create_future()
+    incrementing = asyncio.Event()
+    finish = threading.Event()
+    owner_thread = threading.get_ident()
+
+    class Agent:
+        def __init__(self, **kwargs):
+            self.session_id = session_id
+            self.context_compressor = SimpleNamespace(bind_session_state=MagicMock())
+
+        def _compress_context(self, messages, *args, **kwargs):
+            loop.call_soon_threadsafe(started.set_result, kwargs["commit_fence"])
+            finish.wait()
+            return messages, None
+
+    with open_persistence(profile_scope(home=tmp_path)) as db:
+        seed_session(db, session_id, "telegram", session_key=key)
+        runner, _, event = _make_cooldown_runner(monkeypatch, tmp_path, Agent, db, session_id)
+        coord = type(db.coordination)
+        increment = coord.increment_hygiene_failure_streak
+        threads = []
+
+        def observe_increment(*args, **kwargs):
+            threads.append(threading.get_ident())
+            loop.call_soon_threadsafe(incrementing.set)
+            assert threads[-1] != owner_thread, "the loop attempted to acquire the held SQLite writer"
+            return increment(*args, **kwargs)
+
+        monkeypatch.setattr(coord, "increment_hygiene_failure_streak", observe_increment)
+        session_state = runner._session_state
+        state_threads = []
+
+        def observe_state(session_key):
+            state_threads.append(threading.get_ident())
+            return session_state(session_key)
+
+        monkeypatch.setattr(runner, "_session_state", observe_state)
+        turn = asyncio.create_task(runner._handle_message(event))
+        try:
+            fence = await asyncio.wait_for(started, 10)
+            with closing(sqlite3.connect(store_location(db.scope), isolation_level=None)) as writer:
+                writer.execute("BEGIN IMMEDIATE")
+                turn.cancel()
+                await asyncio.wait_for(incrementing.wait(), 10)
+                assert fence.is_cancelled
+                assert len(threads) == 1 and threads[0] != owner_thread
+                assert any(not task.done() for task in runner._hygiene_updates.values())
+                reset = asyncio.create_task(_reset_hygiene_failure_streak(runner, key))
+                tick = loop.create_future()
+                loop.call_soon(tick.set_result, True)
+                assert await tick and writer.in_transaction
+                writer.execute("ROLLBACK")
+            await reset
+            assert runner._session_state(key).persistent.hygiene_failure_streak == 0
+            assert set(state_threads) == {owner_thread}
+            assert db.messages.read_compression_cooldown(session_id, time.time()) is not None
+            assert await asyncio.to_thread(increment, db.coordination, session_key=key) == 1
+        finally:
+            finish.set()
+            await asyncio.gather(turn, return_exceptions=True)

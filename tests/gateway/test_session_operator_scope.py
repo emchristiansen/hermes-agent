@@ -45,7 +45,7 @@ async def test_operators_share_local_sessions_without_reassigning_receipts(tmp_p
         edit = dict(session_id=ref.session_id, request_id='rename', expected_revision=0,
                     operation='rename', payload={'title': 'Bot Chat'})
         await mutate_session(authority, peer, ref, edit)
-        assert resolve_titled_session(authority, peer, 'Bot Chat') == ref
+        assert await resolve_titled_session(authority, peer, 'Bot Chat') == ref
         assert _profiles(authority, peer, tmp_path, {})['profiles'][0]['canonical_session']['id'] == ref.session_id
         with pytest.raises(AuthorityRefusal, match='revision_conflict'):
             await mutate_session(authority, peer, ref, {**edit, 'request_id': 'stale'})
@@ -104,7 +104,7 @@ async def test_identity_fields_cannot_grant_operator_or_first_claim(tmp_path, mo
     operator = replace(connection.actor, capabilities=connection.actor.capabilities | {'session:operator'})
     from gateway.session_local_migration import resolve_local_target
     with pytest.raises(AuthorityRefusal):
-        resolve_local_target(authority, operator, 'unowned')
+        await resolve_local_target(authority, operator, 'unowned')
     trusted = AuthorityConnection(authority, object(), {'user_id': 'verified'}, operator=True)
     assert 'session:operator' in trusted.actor.capabilities
     resumed = await trusted.dispatch({'id': 1, 'method': 'session.resume',

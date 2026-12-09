@@ -49,7 +49,7 @@ async def test_recovered_route_read_off_loop_and_egress_primed_on_loop(tmp_path,
     source = adapter.build_source(chat_id='42', chat_type='dm', user_id='42')
     first = await initialize_session_authority(runner, profile_id=str(tmp_path), instance_id='old')
     first._schedule = lambda ref: None
-    first.register(source)
+    await first.register_async(source)
     head = MessageEvent(text='queued while the owner went away', source=source, message_id='head')
     with native_callback(runner, head, get_hermes_home()):
         await first.admit_native(head)

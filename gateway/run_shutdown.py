@@ -1169,7 +1169,7 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayTeardownMixin, Gateway
 
     async def _finalize_shutdown_agents(self, active_agents: dict[str, Any]) -> None:
         for session_key, agent in active_agents.items():
-            self._flush_agent_transcript_at_shutdown(agent)
+            await asyncio.to_thread(self._flush_agent_transcript_at_shutdown, agent)
             # Off-loop + bounded: plugin on_session_finalize hooks can do arbitrary synchronous work
             # (e.g. a full-session trace export) — same hang class as the memory provider below.
             messages = await self._finalize_session_off_loop(
@@ -1286,16 +1286,17 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayTeardownMixin, Gateway
         if counts is None:
             return 0
         suspended = 0
-        for session_key in [k for k, v in counts.items() if v >= self._STUCK_LOOP_THRESHOLD]:
-            with suppress(Exception):
-                entry = self.session_store._entries.get(session_key)
-                if entry and not entry.suspended:
-                    entry.suspended = True
-                    suspended += 1
-                    logger.warning(
-                        "Auto-suspended stuck session %s (active across %d consecutive restarts — likely a stuck loop)",
-                        session_key, counts[session_key],
-                    )
+        with self.session_store._lock:
+            for session_key in [k for k, v in counts.items() if v >= self._STUCK_LOOP_THRESHOLD]:
+                with suppress(Exception):
+                    entry = self.session_store._entries.get(session_key)
+                    if entry and not entry.suspended:
+                        entry.suspended = True
+                        suspended += 1
+                        logger.warning(
+                            "Auto-suspended stuck session %s (active across %d consecutive restarts — likely a stuck loop)",
+                            session_key, counts[session_key],
+                        )
         if suspended:
             with suppress(Exception):
                 self.session_store._save()

@@ -28,7 +28,7 @@ def _real_runner(tmp_path):
     runner.config.platforms[Platform.TELEGRAM].home_channel = HomeChannel(
         platform=Platform.TELEGRAM, chat_id=CHAT, name="DM", thread_id=None)
     runner._handle_message = AsyncMock(return_value=None)
-    runner._clear_conversation_scope = MagicMock()
+    runner._clear_conversation_scope = AsyncMock()
     seed_session(db, "cli-a", "cli")
     seed_messages(db, "cli-a", {"role": "user", "content": "cli work"})
     return runner, store, db

@@ -1074,7 +1074,12 @@ def test_failed_coalesced_async_batch_releases_claims_and_retries(
     runner = _runner(adapter)
     _stop_after_sleeps(monkeypatch, runner, count=3, minutes_apart=True)
 
-    asyncio.run(runner._async_delegation_watcher(interval=0))
+    async def deliver_on_gateway_loop():
+        from persistence.sqlite._state.write import register_gateway_loop
+        register_gateway_loop(asyncio.get_running_loop())
+        await runner._async_delegation_watcher(interval=0)
+
+    asyncio.run(deliver_on_gateway_loop())
 
     # First tick fails as one batch, second tick delivers the same batch.
     assert adapter.handle_message.await_count == 2

@@ -2,6 +2,8 @@
 import asyncio
 from types import SimpleNamespace
 
+from unittest.mock import AsyncMock
+
 import pytest
 
 from gateway.session_authority import LiveSession, SessionAuthority
@@ -78,10 +80,10 @@ async def test_cancelling_the_head_of_a_paused_fifo_resumes_its_successor(tmp_pa
     release_successor = asyncio.Event()
     retired = threading.Event()
 
-    def check_api_turn(authority, ref, payload):
+    async def check_api_turn(authority, ref, payload):
         if payload['text'] == 'blocked':
             raise AuthorityRefusal('permission_denied')
-    monkeypatch.setattr(session_api_turn, 'check_api_turn', check_api_turn)
+    monkeypatch.setattr(session_api_turn, 'check_api_turn_async', check_api_turn)
 
     async def execute(authority, ref, row):
         executed.append(row['payload']['text'])
@@ -139,7 +141,7 @@ async def test_hosted_head_cancelled_during_preclaim_does_not_let_successor_skip
     from gateway.config import Platform
 
     db, authority = _authority(tmp_path, monkeypatch, platform=Platform.LOCAL)
-    monkeypatch.setattr(session_local_recovery, 'restore_local_session', lambda authority, sid: None)
+    monkeypatch.setattr(session_local_recovery, 'restore_local_session_async', AsyncMock(return_value=None))
     validated, executed = [], []
     head_checking, release_head = threading.Event(), threading.Event()
 
@@ -188,7 +190,7 @@ async def test_head_cancelled_after_its_last_preclaim_check_does_not_hand_the_cl
     from gateway.config import Platform
 
     db, authority = _authority(tmp_path, monkeypatch, platform=Platform.LOCAL)
-    monkeypatch.setattr(session_local_recovery, 'restore_local_session', lambda authority, sid: None)
+    monkeypatch.setattr(session_local_recovery, 'restore_local_session_async', AsyncMock(return_value=None))
     monkeypatch.setattr(session_local_recovery, 'reopen_local_session', lambda authority, ref: None)
     validated, executed = [], []
     claim_waiting, head_cancelled = threading.Event(), threading.Event()

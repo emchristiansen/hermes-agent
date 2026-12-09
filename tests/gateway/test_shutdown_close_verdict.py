@@ -130,7 +130,7 @@ async def test_a_cancelled_startup_cleanup_keeps_the_launch_profile_owned(tmp_pa
         box['runner'] = runner
         authority = runner.session_authority
         box['db_path'] = store_location(authority.persistence.scope)
-        service = CanonicalHostedRoomService(authority, asyncio.get_running_loop())
+        service = await asyncio.to_thread(CanonicalHostedRoomService, authority, asyncio.get_running_loop())
         authority.hosted_room_service = service
         original = service.stop
 

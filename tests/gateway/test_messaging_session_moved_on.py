@@ -3,6 +3,7 @@
 A messaging lane's control card (goal, loop, heartbeat) follows the conversation through compression,
 and an old conversation opened read-only for a refused delete is not a live session.
 """
+import asyncio
 import pytest
 
 from tests.gateway.test_authority_cold_route_recovery import _cold, _compressed_lane, _ref, _superseded
@@ -74,7 +75,7 @@ async def test_an_old_messaging_conversation_can_be_deleted_from_the_picker(tmp_
     assert 'result' in deleted, deleted
     assert session_row(cold.authority.persistence, 'old') is None
     assert 'old' not in cold.authority.sessions
-    assert cold.store.get_or_create_session(successor.origin).session_id == successor.session_id
+    assert (await asyncio.to_thread(cold.store.get_or_create_session, successor.origin)).session_id == successor.session_id
 
 
 @pytest.mark.asyncio

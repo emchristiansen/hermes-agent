@@ -36,7 +36,7 @@ async def test_follower_is_claimed_only_after_the_settled_turn_released_its_adop
     authority = await _authority(tmp_path, monkeypatch, answer)
     store = authority.runner.session_store
     source = authority.sessions['s'].source
-    key = store.get_or_create_session(source).session_key
+    key = (await asyncio.to_thread(store.get_or_create_session, source)).session_key
     runner = SimpleNamespace(async_session_store=AsyncSessionStore(store))
     runner._clear_durable_active_turn = partial(GatewayRunner._clear_durable_active_turn, runner)
     authority.runner._clear_durable_active_turn = runner._clear_durable_active_turn

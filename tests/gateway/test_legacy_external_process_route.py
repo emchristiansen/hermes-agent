@@ -66,7 +66,7 @@ async def test_a_bot_chat_with_a_held_pick_on_a_process_provider_adopts(home, pr
             composer_override_profile={'model': 'profile-model', 'provider': PROVIDER})
     authority._native_legacy_transports = {owner.actor.transport_id: owner.actor}
     try:
-        bot = authority.sessions[resolve_local_target(authority, owner.actor, 'old-bot').session_id]
+        bot = authority.sessions[(await resolve_local_target(authority, owner.actor, 'old-bot')).session_id]
         model = _model(runner, bot)
         assert model.get('provider') == PROVIDER
         assert not str(model.get('base_url') or '').startswith('process://')
@@ -86,7 +86,7 @@ async def test_an_old_desktop_chat_on_a_process_provider_keeps_its_provider_and_
     _legacy(authority.persistence, home, 'old-desktop', provider=provider, address=address)
     authority._native_legacy_transports = {owner.actor.transport_id: owner.actor}
     try:
-        live = authority.sessions[resolve_local_target(authority, owner.actor, 'old-desktop').session_id]
+        live = authority.sessions[(await resolve_local_target(authority, owner.actor, 'old-desktop')).session_id]
         model = _model(runner, live)
         assert model.get('provider') == provider
         assert not model.get('base_url')

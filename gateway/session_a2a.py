@@ -90,8 +90,8 @@ async def forward(connection, params):
         raise AuthorityRefusal('invalid_params')
     identity = [params[k] for k in ('agent', 'tenant', 'peer', 'context_id')]
     key = 'a2a:' + hashlib.sha256(json.dumps(identity, separators=(',', ':')).encode()).hexdigest()
-    from gateway.session_local_recovery import restore_local_session
-    from gateway.session_local import commit_local_session, stage_local_session
+    from gateway.session_local_recovery import restore_local_session_async
+    from gateway.session_local import commit_local_session, stage_local_session_async
     from gateway.session_runtime_workers import tracked_write
     from persistence.authority.bindings import generation_request_id
     from persistence.authority.runtime import LocalGenerations, PinnedIdentity
@@ -108,7 +108,7 @@ async def forward(connection, params):
         receipt = store.bindings.receipt(sid)
         if json.loads(receipt.policy['request_json']).get('a2a_identity') != identity:
             raise AuthorityRefusal('admission_conflict')
-        ref = restore_local_session(authority, sid)
+        ref = await restore_local_session_async(authority, sid)
     else:
         # Historical `a2a-{agent}-{slug}` titles discarded peer/tenant identity and collapsed
         # context characters, and those `hermes chat --source a2a` rows stored no origin, so a
@@ -123,12 +123,12 @@ async def forward(connection, params):
                            'forwarding into a new session instead of adopting it', legacy.session_id, title)
         token = _forward_identity.set(identity)
         try:
-            ref = stage_local_session(authority, actor, {'source': 'a2a', 'request_id': key})
+            ref = await stage_local_session_async(authority, actor, {'source': 'a2a', 'request_id': key})
         finally:
             _forward_identity.reset(token)
         if isinstance(ref, dict):  # the creation commit runs off the owner loop (N90); a duplicate converges
             await tracked_write(authority, partial(commit_local_session, store, epoch=authority.epoch, receipt=ref))
-            ref = restore_local_session(authority, ref['session_id'])
+            ref = await restore_local_session_async(authority, ref['session_id'])
     if ref.session_id not in connection.subscriptions:
         await connection.resume(ref, {})
     receipt = await authority.submit(actor, Submission(params['input_id'], ref, {'text': params['text']}, 'queue'))

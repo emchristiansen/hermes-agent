@@ -135,19 +135,19 @@ def _claim_before_run(*, assume_fresh):
 
 
 async def _create_chat(connection):
-    from gateway.session_local import stage_local_session
-    from gateway.session_local_recovery import restore_local_session
+    from gateway.session_local import stage_local_session_async
+    from gateway.session_local_recovery import restore_local_session_async
     from gateway.session_local import commit_local_session
     from gateway.session_runtime_workers import tracked_write
     authority = connection.authority
-    staged = stage_local_session(authority, connection.actor, {'source': 'gui', 'request_id': uuid.uuid4().hex},
+    staged = await stage_local_session_async(authority, connection.actor, {'source': 'gui', 'request_id': uuid.uuid4().hex},
                                  client_local=connection.native_owner,
                                  desktop_local=getattr(connection.transport, 'desktop_local', False))
     if not (staged['policy'] or {}).get('model'):
         raise OnboardingRefusal(5080, 'No model is set up to run onboarding on.')
     await tracked_write(authority, partial(commit_local_session, authority_persistence(authority), epoch=authority.epoch,
                                            receipt=staged))
-    return restore_local_session(authority, staged['session_id']).session_id
+    return (await restore_local_session_async(authority, staged['session_id'])).session_id
 
 
 def _settle_runs(authority, plan, stored):
@@ -225,7 +225,7 @@ async def skip(connection, ref, params):
     if not request.session_id:
         raise AuthorityRefusal('invalid_params')
     authority = connection.authority
-    authority.authorize(connection.actor, ref, 'session:control')
+    await authority.authorize_async(connection.actor, ref, 'session:control')
     db = persistence = authority_persistence(authority)
     if load(db, persistence.lineage.tip(ref.session_id), persistence=persistence) is None:
         return {'skipped': False}

@@ -63,7 +63,7 @@ async def test_route_move_after_claim(monkeypatch, case):
     monkeypatch.setattr(runner, '_hmwa_prepare_turn', prepare)
 
     if case == 'viewer_new':
-        ref = authority.register(source)
+        ref = await authority.register_async(source)
         viewer = SessionActor('authenticated-viewer', 'default', frozenset({'session:submit'}), 'viewer')
         submit = asyncio.create_task(authority.submit(viewer, Submission('A', ref, {'text': 'A'}, 'queue')))
     else:
@@ -75,11 +75,11 @@ async def test_route_move_after_claim(monkeypatch, case):
         await async_wait_until(lambda: sent, what='the /new reply')
     elif case == 'resume':  # an idle /resume before the turn's busy guard: no Stop is sent
         seed_session(db, 'R', 'discord')
-        assert store.switch_session(key, 'R', expected_session_id=claimed) is not None
+        assert await asyncio.to_thread(store.switch_session, key, 'R', expected_session_id=claimed) is not None
     else:  # a compression continuation, and a /stop in the same window
         seed_session(db, 'tip', 'discord', parent_session_id=claimed)
         db.sessions.end(claimed, 'compression')
-        assert store.advance_compression_session(key, claimed, 'tip') is not None
+        assert await asyncio.to_thread(store.advance_compression_session, key, claimed, 'tip') is not None
         await adapter.handle_message(MessageEvent(text='/stop', source=source, message_id='stop'))
         assert claimed in authority.pending_stops  # latched for this claim, so the check runs
     await async_wait_until(lambda: store.peek_session_id(key) != claimed, what='the route to move')

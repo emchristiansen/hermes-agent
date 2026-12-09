@@ -46,7 +46,7 @@ def _adopt_and_resolve(home, legacy_route, source='tui', billing=None):
                                                                 route=BillingRoute(model='legacy-model', **billing)))
         authority.persistence.usage.flush_usage()
     try:
-        resolve_local_target(authority, actor, SID)
+        asyncio.run(resolve_local_target(authority, actor, SID))
         policy = restore_policy(authority.persistence.bindings.receipt(SID).policy)
         return policy, _resolve_policy_agent_runtime(runner, policy)
     finally:

@@ -165,7 +165,7 @@ async def test_a_turn_queued_with_browser_control_recovers_and_runs_without_it(a
     owner.sessions.clear()  # the upgraded gateway knows the session only from its store
     scheduled = []
     monkeypatch.setattr(owner, '_schedule', lambda ref: scheduled.append(ref.session_id))
-    recover_api_turns(api)
+    await recover_api_turns(api)
     assert scheduled == [ref.session_id]
 
     [legacy] = [admission_row(record) for record in owner.persistence.admissions.list(session_id=ref.session_id)]

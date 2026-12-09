@@ -43,7 +43,7 @@ async def test_legacy_history_adoption_is_native_owned_atomic_and_retryable(tmp_
     native = SessionActor('native', str(tmp_path), caps, 'native-socket')
     authority._native_legacy_transports = {native.transport_id: native}
     with pytest.raises(AuthorityRefusal, match='not_found'):
-        resolve_titled_session(authority, remote, 'My retained work')
+        await resolve_titled_session(authority, remote, 'My retained work')
     from gateway.session_mutations import mutate_session
     from gateway.session_contract import SessionRef
     with pytest.raises(AuthorityRefusal, match='permission_denied'):
@@ -51,8 +51,8 @@ async def test_legacy_history_adoption_is_native_owned_atomic_and_retryable(tmp_
             {'session_id': 'old-cli', 'request_id': 'steal', 'expected_revision': original['runtime_revision'],
              'operation': 'rename', 'payload': {'title': 'stolen'}})
     assert session_row(db, 'old-cli') == original
-    ref = resolve_titled_session(authority, native, 'My retained work')
-    assert ref == resolve_titled_session(authority, native, 'old-cli')
+    ref = await resolve_titled_session(authority, native, 'My retained work')
+    assert ref == await resolve_titled_session(authority, native, 'old-cli')
     snapshot = await authority.attach(native, ref)
     assert [m['content'] for m in snapshot.history] == ['OLD_QUESTION', 'OLD_ANSWER']
     receipt = db.bindings.receipt(ref.session_id)
@@ -84,7 +84,7 @@ async def test_legacy_history_adoption_is_native_owned_atomic_and_retryable(tmp_
     snapshot = await authority.attach(native, ref)
     assert [m['content'] for m in snapshot.history if not m.get('archived')] == ['COMPRESSED', 'RETAINED']
     assert [m['content'] for m in snapshot.history if m.get('archived')] == ['OLD_QUESTION', 'OLD_ANSWER']
-    assert resolve_titled_session(authority, native, 'old-cli') == ref
+    assert await resolve_titled_session(authority, native, 'old-cli') == ref
     assert db.bindings.receipt(ref.session_id).policy == receipt.policy
     with pytest.raises(AuthorityRefusal, match='permission_denied'):
         await authority.attach(remote, ref)
@@ -95,7 +95,7 @@ async def test_legacy_history_adoption_is_native_owned_atomic_and_retryable(tmp_
         'UPDATE state_meta SET value=? WHERE key=?', ('{}', policy_key(ref.session_id))))
     authority.sessions.clear()
     with pytest.raises(AuthorityRefusal, match='storage_unavailable'):
-        resolve_titled_session(authority, native, 'old-cli')
+        await resolve_titled_session(authority, native, 'old-cli')
 
 
 @pytest.mark.asyncio
@@ -126,14 +126,14 @@ async def test_legacy_adoption_refuses_live_owner_and_foreign_profile_without_wr
         assert active
     try:
         with pytest.raises(AuthorityRefusal, match='runtime_coordination_required'):
-            resolve_titled_session(authority, native, 'old-live')
+            await resolve_titled_session(authority, native, 'old-live')
         with pytest.raises(AuthorityRefusal, match='not_found'):
-            resolve_titled_session(authority, native, 'foreign')
+            await resolve_titled_session(authority, native, 'foreign')
         with raw_holder(db)._read_ctx() as conn:
             assert not conn.execute("SELECT 1 FROM state_meta WHERE key LIKE ?", (policy_key() + '%',)).fetchall()
     finally:
         release_active_session(lease)
-    ref = resolve_titled_session(authority, native, 'old-live')
+    ref = await resolve_titled_session(authority, native, 'old-live')
     db.sessions.set_title(ref.session_id, 'Bot Chat')
     receipt = db.bindings.receipt(ref.session_id)
     entry = dict(receipt.entry, session_id='reset-tip')

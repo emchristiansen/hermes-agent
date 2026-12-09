@@ -546,8 +546,8 @@ class AuthorityConnection:
             return await self._create(params, title)
 
     async def _create(self, params, title):
-        from gateway.session_local import commit_local_session, stage_local_session, staged_creation_follows
-        from gateway.session_local_recovery import restore_local_session
+        from gateway.session_local import commit_local_session, stage_local_session_async, staged_creation_follows
+        from gateway.session_local_recovery import restore_local_session_async
         from gateway.session_local_title import resolve_titled_session, title_new_session
         from gateway.session_policy import BYPASS_FIELDS
         from gateway.session_runtime_workers import tracked_write
@@ -557,7 +557,7 @@ class AuthorityConnection:
         hidden = params.pop('hidden', False)
         if type(hidden) is not bool:
             raise AuthorityRefusal('invalid_params', field='hidden', detail='must be a boolean')
-        ref = title and resolve_titled_session(self.authority, self.actor, title, missing_ok=True)
+        ref = title and await resolve_titled_session(self.authority, self.actor, title, missing_ok=True)
         if (not ref and title == 'Bot Chat'
                 and not any(params.get(name) is True for name in BYPASS_FIELDS)
                 and staged_creation_follows(self.authority, self.actor, params.get('request_id'))):
@@ -577,7 +577,7 @@ class AuthorityConnection:
                 if store.sessions.get(sid) is None:
                     skills_prompt = await asyncio.to_thread(render_launch_skills, params, sid)
             # Host-bound client values apply only over the gateway's own ticketed attach (run_api).
-            ref = stage_local_session(self.authority, self.actor, params, skills_prompt=skills_prompt,
+            ref = await stage_local_session_async(self.authority, self.actor, params, skills_prompt=skills_prompt,
                                       client_local=self.native_owner,
                                       desktop_local=getattr(self.transport, 'desktop_local', False))
             if isinstance(ref, dict):
@@ -586,7 +586,7 @@ class AuthorityConnection:
                 receipt = ref
                 await tracked_write(self.authority, partial(
                     commit_local_session, store, epoch=self.authority.epoch, receipt=receipt))
-                ref = restore_local_session(self.authority, receipt['session_id'])
+                ref = await restore_local_session_async(self.authority, receipt['session_id'])
             # `--accept-hooks`: record this launch's consent; ``resume`` below registers the hooks.
             if params.get('accept_hooks') is True:
                 from gateway.session_policy import accept_launch_hooks, restore_policy
@@ -651,7 +651,7 @@ class AuthorityConnection:
             # A deliberately archived Bot Chat is skipped inside sessions.get_by_title /
             # resolve_by_title (#139779); recoverable auto-archives still resolve.
             from gateway.session_local_title import resolve_titled_session
-            found = resolve_titled_session(self.authority, self.actor, params['title'], missing_ok=True)
+            found = await resolve_titled_session(self.authority, self.actor, params['title'], missing_ok=True)
             if found is None:
                 return {'sessions': [], 'scope': 'stored'}
             store = authority_persistence(self.authority)
@@ -696,10 +696,10 @@ class AuthorityConnection:
             # Bare `-c` / `--resume latest`: the most recent session of that surface family the
             # actor may read (workspace first), resolved by the owner like a title.
             from gateway.session_local_title import resolve_latest_session
-            ref = resolve_latest_session(self.authority, self.actor, params['latest'], params.get('workspace'))
+            ref = await resolve_latest_session(self.authority, self.actor, params['latest'], params.get('workspace'))
         elif 'title' in params:
             from gateway.session_local_title import resolve_titled_session
-            ref = resolve_titled_session(self.authority, self.actor, params['title'])
+            ref = await resolve_titled_session(self.authority, self.actor, params['title'])
         else:
             # The TUI exit hint abbreviates canonical local IDs to ``local-`` plus 16 hex
             # characters. Resolve only that family before authorization so a unique hint reaches
@@ -721,25 +721,25 @@ class AuthorityConnection:
             # after list_sessions projects the tip (#139306).
             if row and (row.source in LEGACY_LOCAL_SOURCES | {Platform.LOCAL.value}
                         or adopts_client_history(self.authority, self.actor, row)):
-                ref = resolve_local_target(self.authority, self.actor, store.lineage.tip(ref.session_id))
+                ref = await resolve_local_target(self.authority, self.actor, store.lineage.tip(ref.session_id))
             elif row:
                 # A messaging compression continuation attaches to its lineage root, the session
                 # its lane's turns stream to; the reply names that root.
                 from gateway.session_route_recovery import messaging_owner_ref
                 ref = messaging_owner_ref(self.authority, ref)
         if params.get('editor') is not None:
-            self.authority.authorize(self.actor, ref, 'session:control')
+            await self.authority.authorize_async(self.actor, ref, 'session:control')
             from gateway.session_local_mcp import resume_editor_mcp
             resume_editor_mcp(self.authority, ref, params['editor'])
         if 'api_key' in params:
             # A launch-only key re-supplied after a restart (`--resume <id> --api-key`).
-            self.authority.authorize(self.actor, ref, 'session:control')
+            await self.authority.authorize_async(self.actor, ref, 'session:control')
             from gateway.session_policy import rebind_launch_key
             rebind_launch_key(self.authority, ref, params['api_key'])
         # Read-only mount (#85303): an ended row stays ended until the first admitted turn
         # reopens it (``reopen_local_session`` in the drain), so opening a finished chat
         # never re-lights DB-derived liveness with no new activity.
-        self.authority.authorize(self.actor, ref, 'session:read')
+        await self.authority.authorize_async(self.actor, ref, 'session:read')
         mounted = self.authority.sessions[ref.session_id].source
         # Only a local route has a stored creation policy to refresh; a platform lane's turns read the profile.
         if 'session:control' in self.actor.capabilities and getattr(mounted, 'platform', None) == Platform.LOCAL:
@@ -833,7 +833,7 @@ class AuthorityConnection:
         return result
 
     async def events_since(self, ref, params):
-        self.authority.authorize(self.actor, ref, 'session:read')
+        await self.authority.authorize_async(self.actor, ref, 'session:read')
         sequence = params.get('last_sequence', params.get('last_seen', 0))
         epoch = params.get('replay_epoch')
         if type(sequence) is not int or sequence < 0 or (epoch is not None and not isinstance(epoch, str)):
@@ -852,7 +852,7 @@ class AuthorityConnection:
         return {**replay, 'open_requests': open_requests(stream, ref.session_id)}
 
     async def submit(self, ref, params):
-        if self._voice_stop_replay(ref, params) or await self._typed_voice_stop(ref, params):
+        if await self._voice_stop_replay(ref, params) or await self._typed_voice_stop(ref, params):
             self._record_voice_stop(ref, params)
             return {'voice_stopped': True}
         # The interactive WS is the one surface a restart's after-turn wait admits (#139041).
@@ -866,7 +866,7 @@ class AuthorityConnection:
             return None
         return (self.actor.subject, ref.profile_id, ref.session_id, request_id)
 
-    def _voice_stop_replay(self, ref, params):
+    async def _voice_stop_replay(self, ref, params):
         """A retry of a stop this owner already consumed (its reply was lost; Ink offers Alt+K on the
         same submission id). Voice is off by then, so the phrase check alone would admit ``stop`` as a
         turn: the request identity answers it again, as an admission's replay would."""
@@ -875,7 +875,7 @@ class AuthorityConnection:
             return False
         if ref.session_id not in self.subscriptions:
             return False  # submission() refuses it as permission_denied
-        self.authority.authorize(self.actor, ref, 'session:submit')
+        await self.authority.authorize_async(self.actor, ref, 'session:submit')
         return True
 
     def _record_voice_stop(self, ref, params):
@@ -900,7 +900,7 @@ class AuthorityConnection:
             return False
         if ref.session_id not in self.subscriptions:
             return False  # submission() refuses it as permission_denied
-        self.authority.authorize(self.actor, ref, 'session:submit')
+        await self.authority.authorize_async(self.actor, ref, 'session:submit')
         live = self.authority.sessions.get(ref.session_id)
         source = getattr(live, 'source', None)
         if source is None or source.platform != Platform.LOCAL:
@@ -968,7 +968,7 @@ class AuthorityConnection:
             # dict the in-process one-shot wrote from `run_conversation`.
             from gateway.session_results import admission_result
             saved = await asyncio.to_thread(admission_result, authority_persistence(self.authority), receipt.admission_id)
-            self.authority.authorize(self.actor, ref, 'session:submit')
+            await self.authority.authorize_async(self.actor, ref, 'session:submit')
             if saved is not None:
                 out['result'] = saved['result']
                 out['usage'] = saved.get('usage') or {}

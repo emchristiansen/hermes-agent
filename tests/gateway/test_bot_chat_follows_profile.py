@@ -181,8 +181,8 @@ async def test_adopted_legacy_bot_chat_keeps_following(home, marker):
             title='Bot Chat' if marker == 'title' else 'Renamed later')
     authority._native_legacy_transports = {owner.actor.transport_id: owner.actor}
     try:
-        tui = authority.sessions[resolve_local_target(authority, owner.actor, 'old-tui').session_id]
-        bot = authority.sessions[resolve_local_target(authority, owner.actor, 'old-bot').session_id]
+        tui = authority.sessions[(await resolve_local_target(authority, owner.actor, 'old-tui')).session_id]
+        bot = authority.sessions[(await resolve_local_target(authority, owner.actor, 'old-bot')).session_id]
         route = _route(runner, tui)
         reasoning = policy_for_source(runner, tui.source).current_reasoning_config(runner)
         assert (route[:2], reasoning.get('effort')) == (('saved-model', 'http://127.0.0.1:1/v1'), 'high')
@@ -215,7 +215,7 @@ async def test_adopted_desktop_chat_keeps_its_saved_route(home):
         'reasoning_config': {'enabled': True, 'effort': 'high'}})
     authority._native_legacy_transports = {owner.actor.transport_id: owner.actor}
     try:
-        live = authority.sessions[resolve_local_target(authority, owner.actor, 'old-desktop').session_id]
+        live = authority.sessions[(await resolve_local_target(authority, owner.actor, 'old-desktop')).session_id]
         reasoning = policy_for_source(runner, live.source).current_reasoning_config(runner)
         route = _route(runner, live)
         assert not _follows(runner, live)
@@ -248,12 +248,12 @@ async def test_adopting_a_bot_chat_with_no_profile_model_stays_openable(home, sh
             model_config={'provider': 'custom', 'base_url': 'http://127.0.0.1:9/v1'})
     authority._native_legacy_transports = {owner.actor.transport_id: owner.actor}
     try:
-        opened = resolve_local_target(authority, owner.actor, 'old-bot')
+        opened = await resolve_local_target(authority, owner.actor, 'old-bot')
         stored = authority.persistence.bindings.receipt(opened.session_id).policy['model']
         assert isinstance(stored, str) and stored.strip()
         _profile(home, 'added-model', 2, 'sk-added')
         authority.sessions.pop(opened.session_id, None)
-        again = resolve_local_target(authority, owner.actor, 'old-bot')
+        again = await resolve_local_target(authority, owner.actor, 'old-bot')
         live = authority.sessions[again.session_id]
         assert _follows(runner, live)
         assert _route(runner, live)[:2] == ('added-model', 'http://127.0.0.1:2/v1')
@@ -273,7 +273,7 @@ async def test_adopted_bot_chat_keeps_a_composer_pick_until_the_profile_moves(ho
         'composer_override_profile': {'model': 'profile-model', 'provider': 'custom'}})
     authority._native_legacy_transports = {owner.actor.transport_id: owner.actor}
     try:
-        bot = authority.sessions[resolve_local_target(authority, owner.actor, 'old-bot').session_id]
+        bot = authority.sessions[(await resolve_local_target(authority, owner.actor, 'old-bot')).session_id]
         assert _follows(runner, bot)
         assert _route(runner, bot)[:2] == ('picked-model', 'http://127.0.0.1:2/v1')
         assert _key(runner, authority, bot) == 'k2'
@@ -412,7 +412,7 @@ async def test_opening_a_frozen_adopted_bot_chat_holds_its_composer_pick_until_t
         with monkeypatch.context() as earlier:
             earlier.setattr(session_local_migration, 'legacy_bot_chat_launch',
                             lambda row, params, mode, config: (params, mode))
-            ref = resolve_local_target(authority, owner.actor, 'old-bot')
+            ref = await resolve_local_target(authority, owner.actor, 'old-bot')
         bot = authority.sessions[ref.session_id]
         assert not _follows(runner, bot)
         await _open(authority, ref)
@@ -469,7 +469,7 @@ async def test_a_held_pick_never_sends_its_named_entrys_new_key_to_the_old_endpo
             if path == 'open':
                 earlier.setattr(session_local_migration, 'legacy_bot_chat_launch',
                                 lambda row, params, mode, config: (params, mode))
-            ref = resolve_local_target(authority, owner.actor, 'old-bot')
+            ref = await resolve_local_target(authority, owner.actor, 'old-bot')
         if path == 'open':
             await _open(authority, ref)
         bot = authority.sessions[ref.session_id]

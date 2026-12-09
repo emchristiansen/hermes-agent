@@ -1,5 +1,7 @@
 """A local conversation keeps one admission owner across physical transcript boundaries."""
+import asyncio
 import json
+import threading
 from types import SimpleNamespace
 
 import pytest
@@ -90,7 +92,30 @@ async def test_local_lineage_transitions_preserve_owner_or_roll_back(tmp_path, m
     monkeypatch.setattr(holder, '_execute_write', write)
     assert db.bindings.receipt(ref.session_id) == before
     assert second.session_store._entries[live.route].session_id == 'compressed'
-    reset = second.session_store.reset_session(live.route)
+    with second.session_store._lock:
+        older_snapshot = second.session_store._snapshot_routing_locked()
+    # A local receipt reset commits before publishing its replacement to loop readers.
+    writing, looked_up = threading.Event(), threading.Event()
+    # Bound both rendezvous so a reader holding the wrong lock fails the test.
+    rendezvous_seconds = 10
+
+    def wait_for_lookup(callback, **kwargs):
+        writing.set()
+        assert looked_up.wait(rendezvous_seconds)
+        return write(callback, **kwargs)
+
+    with monkeypatch.context() as during_reset:
+        during_reset.setattr(holder, '_execute_write', wait_for_lookup)
+        pending = asyncio.create_task(asyncio.to_thread(second.session_store.reset_session, live.route))
+        try:
+            assert await asyncio.to_thread(writing.wait, rendezvous_seconds)
+            assert second.session_store.lookup_by_session_key(live.route).session_id == 'compressed'
+        finally:
+            looked_up.set()
+            reset = await pending
+    await asyncio.to_thread(second.session_store._persist_routing_data, *older_snapshot)
+    routing = db.routing.load_routing_entries(routing_scope=second.session_store._routing_scope())
+    assert json.loads(routing[live.route])['session_id'] == reset.session_id
     assert reset.session_id != 'compressed'
     assert session_row(db, reset.session_id)['cwd'] == params['cwd']
     assert session_row(db, reset.session_id)['model'] == params['model']

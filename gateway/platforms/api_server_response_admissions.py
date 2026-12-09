@@ -74,7 +74,12 @@ def _lookup_call(adapter, durable_key, request_id):
 async def find_admission(adapter, durable_key, request_id):
     """``_lookup_admission`` off the loop, then the session restore on it."""
     store, call = _lookup_call(adapter, durable_key, request_id)
-    return _restore_admitted(await store.off_loop(*call))
+    found = await store.off_loop(*call)
+    if found is None:
+        return None
+    from gateway.session_persistence import candidate_turn
+    async with candidate_turn(found[0].runner.session_store):
+        return _restore_admitted(found)
 
 
 def admitted_context(admitted, *, replay=False):

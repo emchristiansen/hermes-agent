@@ -309,12 +309,12 @@ class GatewaySessionCommandsMixin:
         self._evict_cached_agent(session_key)
         # Conversation boundary: ALL conversation-scoped per-session state + security state in one
         # funnel call (see _CONVERSATION_SCOPED_STATE in gateway/run.py).
-        self._clear_conversation_scope(session_key, reason="session_reset")
+        await self._clear_conversation_scope(session_key, reason="session_reset")
         # In-flight async delegations end WITH the conversation: once the id rotates their
         # completions have no live owner. Expire by durable id, routing key as legacy fallback.
         with contextlib.suppress(Exception):
-            from tools.async_delegation import interrupt_for_session
-            interrupt_for_session(session_key=session_key, reason="session_reset",
+            from tools.async_delegation import interrupt_gateway_session
+            await interrupt_gateway_session(session_key=session_key, reason="session_reset",
                                   parent_session_id=str(getattr(old_entry, "session_id", "") or ""))
         _reset_process_scoped_tool_state()
 
@@ -1272,7 +1272,7 @@ class GatewaySessionCommandsMixin:
         # Conversation boundary: clear ALL conversation-scoped per-session state (model/reasoning overrides
         # #10702, one-turn restores, model notes, last-resolved cache #58403, /queue overflow) + security
         # state in one funnel call. See _CONVERSATION_SCOPED_STATE in gateway/run.py.
-        self._clear_conversation_scope(session_key, reason="resume")
+        await self._clear_conversation_scope(session_key, reason="resume")
         # switch_session keeps the route's persisted /model pin (a re-pin is not a boundary,
         # #119864); /resume IS one, and the funnel above clears only in-memory state — without this
         # the next turn's _rehydrate_session_model_override resurrects the pin it just cleared.
@@ -1463,7 +1463,7 @@ class GatewaySessionCommandsMixin:
                 return str(refused)
         if not new_entry:
             return t("gateway.branch.switch_failed")
-        self._clear_session_boundary_security_state(dest_key)
+        await self._clear_session_boundary_security_state(dest_key)
         self._evict_cached_agent(dest_key)
         if in_place:
             await self._rename_telegram_topic_after_switch(dest_source, new_entry, branch_title)

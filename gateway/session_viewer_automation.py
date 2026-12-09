@@ -146,7 +146,7 @@ async def automation(connection, ref, params):
     if not isinstance(ref.session_id, str) or not ref.session_id:
         raise AuthorityRefusal("invalid_params")
     from gateway.session_busy_controls import authorize
-    authorize(connection, ref, params, "session:control")
+    await authorize(connection, ref, params, "session:control")
     authority = connection.authority
     live = authority.sessions[ref.session_id]
     from gateway.session_ancillary import physical_target

@@ -512,7 +512,7 @@ class GatewayTurnPersistenceMixin:
             # re-homed native rows: it survives the boundary the funnel below otherwise clears.
             queued = list(self._overflow_queue(session_key) or ())
             # Conversation boundary: the funnel clears every conversation-scoped per-session dict.
-            self._clear_conversation_scope(session_key, reason="compression_exhausted_reset")
+            await self._clear_conversation_scope(session_key, reason="compression_exhausted_reset")
             if queued:
                 self._session_state(session_key).conversation.queued_events.extend(queued)
             if new_entry is not None:

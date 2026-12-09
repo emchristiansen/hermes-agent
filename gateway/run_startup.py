@@ -916,6 +916,8 @@ class GatewayStartupMixin:
         except RuntimeError:
             self._gateway_loop = None
         if self._gateway_loop is not None:
+            from persistence.sqlite._state.write import register_gateway_loop
+            register_gateway_loop(self._gateway_loop)
             self._start_loop_liveness_guards(self._gateway_loop)
             # Loop live: the loop-liveness watchdog takes over from the startup watchdog. Disarm even
             # when loop guards are config-disabled; only inside this branch (no live loop = stay armed).
@@ -1221,7 +1223,7 @@ class GatewayStartupMixin:
         # Stuck-loop detection: a session active across 3+ consecutive restarts is auto-suspended.
         with _log_suppressed(logging.DEBUG, "Stuck-loop detection failed: %s"):
             # Auto-suspend it so the user gets a clean slate on the next message. See #7536.
-            stuck = self._suspend_stuck_loop_sessions()
+            stuck = await asyncio.to_thread(self._suspend_stuck_loop_sessions)
             if stuck:
                 logger.warning("Auto-suspended %d stuck-loop session(s)", stuck)
 
@@ -1334,7 +1336,7 @@ class GatewayStartupMixin:
                 )
                 continue
             if outcome == "ok":
-                self._publish_primary_adapter(platform, adapter)
+                await self._publish_primary_adapter(platform, adapter)
                 connected_count += 1
                 # connect() may return True on a degraded (unconfirmed) receive path; don't stamp "connected".
                 _degraded = adapter.send_path_degraded
@@ -1681,6 +1683,8 @@ class GatewayStartupMixin:
             return True
         if self._start_check_access_policy():
             return True
+        from gateway.session_persistence import initialize_routing
+        await initialize_routing(self.session_store)
         await self._start_recover_previous_run()
         # Serialize startup restore against inbound: adapters receive as soon as they connect, so inbound
         # queues until every synthetic resume turn has finished.

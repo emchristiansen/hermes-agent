@@ -6,7 +6,11 @@ observed row was persisted with a substituted time and logged ``Ignoring corrupt
 timestamp`` (one WARNING per observed message).
 """
 
+import asyncio
 import logging
+import threading
+
+import pytest
 import time
 from types import SimpleNamespace
 
@@ -14,9 +18,11 @@ from gateway.config import GatewayConfig, Platform
 from gateway.platforms.event import MessageEvent, MessageType
 from gateway.session import SessionSource, SessionStore
 from tests.fixtures.storage_read import transcript_rows
+from tests.waiting import DEFAULT_TIMEOUT
 
 
-def test_observed_group_message_is_persisted_with_its_own_timestamp(tmp_path, caplog):
+@pytest.mark.asyncio
+async def test_observed_group_message_is_persisted_with_its_own_timestamp(tmp_path, caplog):
     from plugins.platforms.telegram.adapter import TelegramAdapter
 
     store = SessionStore(tmp_path / "sessions", GatewayConfig())
@@ -30,10 +36,29 @@ def test_observed_group_message_is_persisted_with_its_own_timestamp(tmp_path, ca
     try:
         caplog.set_level(logging.WARNING, logger="hermes_cli.timefmt")
         before = time.time()
-        adapter._observe_unmentioned_group_message(
-            SimpleNamespace(chat=SimpleNamespace(id=-100)), MessageType.TEXT, event=event)
+        from gateway.session_persistence import initialize_routing
+        await initialize_routing(store)
+        # Hold the routing gate while the owner schedules observation and continues dispatching.
+        held, release = threading.Event(), threading.Event()
+        def hold_gate():
+            with store._candidate_gate:
+                held.set()
+                assert release.wait(DEFAULT_TIMEOUT)
+
+        holder = asyncio.create_task(asyncio.to_thread(hold_gate))
+        try:
+            assert await asyncio.to_thread(held.wait, DEFAULT_TIMEOUT)
+            observation = asyncio.create_task(adapter._observe_unmentioned_group_message(
+                SimpleNamespace(chat=SimpleNamespace(id=-100)), MessageType.TEXT, event=event))
+            await asyncio.sleep(0)
+            assert not observation.done()
+        finally:
+            release.set()
+            await holder
+        await observation
         after = time.time()
-        session_id = store.get_or_create_session(adapter._telegram_group_observe_shared_source(source)).session_id
+        session_id = (await asyncio.to_thread(
+            store.get_or_create_session, adapter._telegram_group_observe_shared_source(source))).session_id
         rows = [m for m in transcript_rows(db, session_id) if m.get("observed")]
     finally:
         store.close_all_db_handles()

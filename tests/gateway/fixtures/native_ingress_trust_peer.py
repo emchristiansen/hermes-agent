@@ -87,7 +87,7 @@ async def probe(mode, peer):
     event = MessageEvent(text='TRUST_CALLBACK_INPUT', source=source, message_id='trust-1')
     # Pre-provenance ordinary inputs were accepted via the normal unscoped callback.
     payload = snapshot_native(runner, event)
-    ref = authority.register(source)
+    ref = await authority.register_async(source)
     identity = json.dumps([source.profile, source.platform.value, source.chat_id,
                            source.thread_id, source.user_id], separators=(',', ':'))
     accepted = admission_row(authority.persistence.admissions.admit(
@@ -95,7 +95,7 @@ async def probe(mode, peer):
         request_id='trust-1', payload=payload)[0])
     await adapter.handle_message(event)
     await async_wait_until(lambda: not adapter._active_sessions, timeout=15, what='the trusted turn to finish')
-    entry = runner.session_store.get_or_create_session(source)
+    entry = await asyncio.to_thread(runner.session_store.get_or_create_session, source)
     rows = [admission_row(record) for record in authority.persistence.admissions.list(session_id=entry.session_id, pending_only=False)]
     assert rows and rows[0]['status'] == 'terminal' and rows[0]['outcome'] == 'completed', (rows, adapter.deliveries)
     assert len(rows) == 1 and rows[0]['admission_id'] == accepted['admission_id'], rows

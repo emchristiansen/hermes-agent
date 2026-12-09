@@ -636,8 +636,8 @@ def _local_automation_owner(authority, adapter, event, entry):
                 or authority.runner._adapter_for_source(found[1].source) is not adapter):
             raise AuthorityRefusal('permission_denied')
         return found
-    from gateway.session_local_recovery import restore_local_session
-    ref = restore_local_session(authority, event.source.chat_id)
+    from gateway.session_local_recovery import restore_loaded_local_session
+    ref = restore_loaded_local_session(authority, event.source.chat_id)
     live = authority.sessions[ref.session_id]
     if (live.source is not event.source or not adapter.authorize_source(event.source)
             or authority.runner._adapter_for_source(live.source) is not adapter):
@@ -722,7 +722,9 @@ async def admit_automation(authority, adapter, event, identity, replaces=None, f
     tick admission ids it may sit behind. ``replay``: an ``AdmissionReplay`` the write stamps with
     created-versus-existing."""
     authority._require_admission_open()
-    payload, entry = snapshot_automation(authority, adapter, event, identity)
+    from gateway.session_persistence import candidate_turn
+    async with candidate_turn(authority.runner.session_store):
+        payload, entry = snapshot_automation(authority, adapter, event, identity)
     from gateway.session_authority import LiveSession
     sid = (payload.get('local_automation_v1') or payload['native_text_v1']['automation'])['owner']
     ref = SessionRef(authority.profile_id, sid)
@@ -996,11 +998,11 @@ async def admit_route_wake(runner, adapter, source, text, producer, metadata=Non
     that names its own ``request_id`` (a plugin card's id) gets the admission's replay dedupe and
     reads created-versus-existing from the ``AdmissionReplay`` it passes as ``replay``."""
     from gateway.session_authorities import active_authority
-    from gateway.session_local_recovery import restore_completion_route
+    from gateway.session_local_recovery import restore_completion_route_async
     from gateway.session_detached import detached_live, detached_route_of, route_entry
     authority = active_authority(runner)
     key = runner._session_key_for_source(source)
-    restore_completion_route(runner, key)  # a closed local session boot left unrestored has no store entry yet
+    await restore_completion_route_async(runner, key)  # a closed local session boot left unrestored has no store entry yet
     entry = route_entry(authority, key) if authority is not None else None
     if authority is None or entry is None:
         return False

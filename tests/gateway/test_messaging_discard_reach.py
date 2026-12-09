@@ -57,9 +57,9 @@ async def test_discard_after_resume_into_a_cold_conversation_resolves_its_lost_t
     source = adapter.build_source(chat_id='42', chat_type='dm', user_id='42')
     first = await initialize_session_authority(runner, profile_id=str(tmp_path), instance_id='old')
     first._schedule = lambda ref: None
-    previous = first.register(source).session_id
+    previous = (await first.register_async(source)).session_id
     seed_messages(first.persistence, previous, {'role': 'user', 'content': 'older conversation'})
-    runner.session_store.get_or_create_session(source, force_new=True)
+    await asyncio.to_thread(runner.session_store.get_or_create_session, source, force_new=True)
     head = MessageEvent(text='lost human input', source=source, message_id='head')
     with native_callback(runner, head, get_hermes_home()):
         receipt = await first.admit_native(head)
@@ -116,7 +116,7 @@ async def test_a_lost_native_turn_that_ran_no_tool_is_queued_again_with_nothing_
     source = adapter.build_source(chat_id='42', chat_type='dm', user_id='42')
     first = await initialize_session_authority(runner, profile_id=str(tmp_path), instance_id='old')
     first._schedule = lambda ref: None
-    first.register(source)
+    await first.register_async(source)
     head = MessageEvent(text='lost human input', source=source, message_id='head')
     with native_callback(runner, head, get_hermes_home()):
         receipt = await first.admit_native(head)

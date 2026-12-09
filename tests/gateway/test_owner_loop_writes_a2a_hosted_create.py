@@ -101,3 +101,58 @@ def test_hosted_member_creation_commits_off_the_owner_loop(hosted_owner):
     assert created['session_id'] == member.ref.session_id
     assert session_row(authority.persistence, member.ref.session_id)['title'] == 'Group: room'
     assert gap < 0.5, f'the owner loop stalled {gap:.2f}s behind a held writer'
+
+
+def test_existing_hosted_create_repairs_cold_mirror_while_loop_serves_callbacks(hosted_owner, monkeypatch):
+    import json
+    from contextlib import closing
+    from gateway.session_hosted_rpc import HostedRoomAuthorityRPC
+    from gateway.session_persistence import GatewayLoopRoutingWrite
+
+    authority, loop, principal, _ = hosted_owner
+    member = HostedRoomAuthorityRPC(authority, loop, room_id='room', member_id='one', profile='default',
+                                    principal=principal, authorize=lambda *args: True)
+    coords = dict(profile='default', source='bot_room', title='Group: room')
+    original = member.create(**coords)
+    store = authority.runner.session_store
+    retired = 'agent:default:cli:retired'
+    store.fence_retired_routes(['gone'], namespace='default')
+    mirror = store.sessions_dir / 'sessions.json'
+    mirror.write_text(json.dumps({retired: {'session_id': 'gone'}}))
+
+    async def evict():
+        from gateway.session_local_recovery import restore_local_session
+        authority.runner._gateway_loop = asyncio.get_running_loop()
+        with pytest.raises(GatewayLoopRoutingWrite):
+            restore_local_session(authority, original['session_id'])
+        authority.sessions.pop(original['session_id'])
+        store._entries.clear()
+        store._loaded = False
+        with pytest.raises(GatewayLoopRoutingWrite):
+            restore_local_session(authority, original['session_id'])
+        with pytest.raises(GatewayLoopRoutingWrite):
+            store._save()
+
+    asyncio.run_coroutine_threadsafe(evict(), loop).result()
+    save = store._save
+    entered, callback = threading.Event(), threading.Event()
+
+    def repair():
+        entered.set()
+        return save()
+
+    monkeypatch.setattr(store, '_save', repair)
+    # Match the existing hosted writer probe's five-second timeout.
+    probe_timeout = 5
+    with closing(sqlite3.connect(store_location(authority.persistence.scope))) as writer:
+        writer.execute('BEGIN IMMEDIATE')
+        retry = asyncio.run_coroutine_threadsafe(member._dispatch('create', coords), loop)
+        try:
+            assert entered.wait(probe_timeout)
+            loop.call_soon_threadsafe(callback.set)
+            assert callback.wait(probe_timeout)
+            assert not retry.done()
+        finally:
+            writer.rollback()
+    assert retry.result(probe_timeout) == original
+    assert retired not in json.loads(mirror.read_text())

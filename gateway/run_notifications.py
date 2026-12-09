@@ -906,9 +906,9 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
         Not transactional: a crash after acceptance can replay (at-least-once).
         """
         from gateway.session_detached import follow_detached_pin
-        from gateway.session_local_recovery import restore_completion_route
+        from gateway.session_local_recovery import restore_completion_route_async
         from gateway.wake import WakeNotAccepted, adapter_supports_push, admit_internal_event
-        restore_completion_route(self, str(evt.get("session_key") or ""))  # watch notices and heartbeats too
+        await restore_completion_route_async(self, str(evt.get("session_key") or ""))  # watch notices and heartbeats too
         queued, evt = evt, await follow_detached_pin(self, evt)  # the drain reads its verdict off *queued*
         source = await owned_offload(self, self._build_process_event_source, evt)
         if not source:
@@ -1153,14 +1153,13 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
                 return False
         return True
 
-    async def _preflight_completion_delivery(self, evt: dict) -> _CompletionClaim:
+    async def _preflight_completion_delivery(self, evt: dict, claim: _CompletionClaim) -> _CompletionClaim:
         """Claim the durable row (async delegations) and verify the target before adapter acceptance.
 
         Adapter acceptance is not proof of delivery: the inner resolver can still fail closed inside
         the pipeline after acceptance, falsely acking the durable row. Verifying first gives drops an
         honest durable disposition.
         """
-        claim = self._CompletionClaim()
         evt_type = evt.get("type")
         if evt_type == "async_delegation" and not await self._completion_delivery_ready(evt):
             claim.proceed, claim.early_result = False, False
@@ -1173,7 +1172,16 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
                 try:
                     from tools.async_delegation import claim_completion_delivery
                     claim.claim_id = f"gateway:{id(self)}:{__import__('uuid').uuid4().hex}"
-                    if not claim_completion_delivery(claim.delegation_id, claim.claim_id):
+                    writing = asyncio.create_task(owned_offload(
+                        self, claim_completion_delivery, claim.delegation_id, claim.claim_id))
+                    try:
+                        acquired = await asyncio.shield(writing)
+                    except asyncio.CancelledError:
+                        # The finally block must settle after the claim commit, even on disconnect.
+                        await writing
+                        claim.defer = True
+                        raise
+                    if not acquired:
                         claim.proceed = False
                         return claim
                 except Exception as exc:
@@ -1201,7 +1209,7 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
                     claim.delegation_id or "<legacy>", parent_session_id,
                 )
                 if claim.claim_id:
-                    self._settle_durable_claim("drop", claim.delegation_id, claim.claim_id)
+                    await owned_offload(self, self._settle_durable_claim, "drop", claim.delegation_id, claim.claim_id)
             else:
                 logger.warning(
                     "Background process %s completion targets "
@@ -1274,19 +1282,19 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
     async def _deliver_completion_notification_scoped(
         self, synth_text: str, evt: dict, *, sibling_claims=(),
     ) -> Optional[bool]:
-        from gateway.session_local_recovery import restore_completion_route
+        from gateway.session_local_recovery import restore_completion_route_async
         from gateway.wake import WakeNotAccepted
         from tools.process_registry_notifications import should_surface_notification
         if not should_surface_notification(evt):
             return None  # Suppressed noise is terminal, not a consumed process result.
-        restore_completion_route(self, str(evt.get("session_key") or ""))
+        await restore_completion_route_async(self, str(evt.get("session_key") or ""))
         from gateway.session_detached import follow_detached_pin
         evt = await follow_detached_pin(self, evt)
         identity = self._completion_delivery_identity(evt)
         claim = self._CompletionClaim()
         accepted = identity_claimed = refused = False
         try:
-            claim = await self._preflight_completion_delivery(evt)
+            await self._preflight_completion_delivery(evt, claim)
             if not claim.proceed:
                 return claim.early_result
             if getattr(self, 'session_authority', None) is not None:
@@ -1325,11 +1333,15 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
                 with self._completion_delivery_lock:
                     self._completion_deliveries_inflight.discard(identity)
             operation = "complete" if accepted else "defer" if refused or claim.defer else "release"
-            if claim.claim_id:
-                self._settle_durable_claim(operation, claim.delegation_id, claim.claim_id)
-            for sibling, claim_id in sibling_claims:
-                if claim_id:
-                    self._settle_durable_claim(operation, sibling["delegation_id"], claim_id)
+            claims = [(claim.delegation_id, claim.claim_id)]
+            claims.extend((sibling["delegation_id"], token) for sibling, token in sibling_claims if token)
+            if any(token for _, token in claims):
+                def settle():
+                    for delegation_id, token in claims:
+                        if token:
+                            self._settle_durable_claim(operation, delegation_id, token)
+
+                await asyncio.shield(owned_offload(self, settle))
             if accepted and sibling_claims:
                 self._record_coalesced_completion_siblings([event for event, _claim_id in sibling_claims])
 
@@ -1543,9 +1555,9 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
 
     async def _deliver_async_delegation_group_scoped(self, group: list[dict]) -> Optional[bool]:
         from gateway.run import _format_gateway_process_notification
-        from gateway.session_local_recovery import restore_completion_route
+        from gateway.session_local_recovery import restore_completion_route_async
         from tools.process_registry import process_registry as _pr
-        restore_completion_route(self, str(group[0].get("session_key") or ""))
+        await restore_completion_route_async(self, str(group[0].get("session_key") or ""))
         # API delivery does not start a model turn, so there is nothing to coalesce.
         # Keep each unit's stable identity with its row across partial delivery/retry.
         if group and group[0].get("origin_session_id"):
@@ -1588,13 +1600,32 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
         primary_evt, primary_text = deliverable[0]
         blocks = [primary_text]
         siblings: list[tuple[dict, str]] = []
-        for evt, synth_text in deliverable[1:]:
-            claim_id = claim_event_delivery(evt, f"gateway-batch:{id(self)}")
-            if claim_id is None:
-                # Another consumer owns this row: keep it out of our text so it is never double-injected.
-                continue
-            siblings.append((evt, claim_id))
-            blocks.append(synth_text)
+        def claim_siblings():
+            claimed = []
+            try:
+                for event, text in deliverable[1:]:
+                    token = claim_event_delivery(event, f"gateway-batch:{id(self)}")
+                    if token is not None:
+                        claimed.append((event, token, text))
+            except BaseException:
+                refund(claimed)
+                raise
+            return claimed
+
+        def refund(claimed):
+            for event, token, _ in claimed:
+                if token:
+                    self._settle_durable_claim("defer", event["delegation_id"], token)
+
+        writing = asyncio.create_task(owned_offload(self, claim_siblings))
+        try:
+            claimed = await asyncio.shield(writing)
+        except asyncio.CancelledError:
+            await owned_offload(self, refund, await writing)
+            raise
+        for event, token, text in claimed:
+            siblings.append((event, token))
+            blocks.append(text)
         if not siblings:
             return await self._deliver_completion_notification(primary_text, primary_evt)
         header = (

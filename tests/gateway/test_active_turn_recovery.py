@@ -19,6 +19,7 @@ import pytest
 from gateway.config import GatewayConfig, Platform
 from gateway.run import GatewayRunner
 from gateway.session import SessionEntry, SessionSource, SessionStore
+from persistence.core.errors import StoreUnavailable
 
 
 ACTIVE_TURN_MAX_AGE_SECONDS = 60 * 60
@@ -140,7 +141,7 @@ def test_failed_mark_persistence_does_not_leak_marker_into_later_save(tmp_path):
     store._save_entry = real_save_entry
     with store._lock:
         store._entries[entry.session_key].updated_at = datetime.now()
-        store._save()
+    store._save()
 
     reloaded = _make_store(tmp_path)
     assert reloaded.recover_interrupted_turns() == 0
@@ -212,7 +213,7 @@ def test_state_db_commit_survives_legacy_mirror_failure(tmp_path, monkeypatch):
     routing_store = store._routing_persistence
     assert routing_store is not None
     monkeypatch.setattr(routing_store.routing, "upsert_routing_entry", MagicMock(
-        side_effect=OSError("fast upsert unavailable")
+        side_effect=StoreUnavailable("fast upsert unavailable")
     ))
     store._save_sessions_json = MagicMock(
         side_effect=OSError("legacy mirror unavailable")
@@ -238,7 +239,7 @@ def test_exact_old_active_turn_recovers_even_when_updated_at_is_stale(tmp_path):
         current = store._entries[entry.session_key]
         current.updated_at = datetime.now() - timedelta(hours=2)
         current.active_turn_started_at = datetime.now() - timedelta(minutes=10)
-        store._save()
+    store._save()
 
     # Prove the marker survives a fresh SessionStore and is not relying on the
     # in-memory object that wrote it.

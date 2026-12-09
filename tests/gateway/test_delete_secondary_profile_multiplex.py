@@ -1,4 +1,6 @@
 """A multiplexed secondary profile's delete retires routing under one owner (#138826)."""
+import threading
+import asyncio
 from datetime import UTC, datetime
 from types import SimpleNamespace
 
@@ -44,8 +46,7 @@ async def test_delete_of_secondary_profile_session_does_not_409(tmp_path, monkey
             store._entries['agent:main:telegram:111'] = SessionEntry(
                 session_key='agent:main:telegram:111', session_id=ref.session_id,
                 created_at=now, updated_at=now)
-            with store._lock:
-                store._save()
+            await asyncio.to_thread(store._save)
             result = await mutate_session(authority, actor, ref, dict(
                 session_id=ref.session_id, request_id='delete', expected_revision=0,
                 expected_generation=0, operation='delete', payload={}))
@@ -104,7 +105,7 @@ async def test_a_stale_routing_save_cannot_restore_a_deleted_secondary_route(tmp
             await mutate_session(authority, actor, ref, dict(
                 session_id=ref.session_id, request_id='delete', expected_revision=0,
                 expected_generation=0, operation='delete', payload={}))
-            store._persist_routing_data(*stale)
+            await asyncio.to_thread(store._persist_routing_data, *stale)
         routing_db = store._routing_persistence
         assert key not in routing_db.routing.load_routing_entries(routing_scope=store._routing_scope())
         assert session_row(authority.persistence, ref.session_id) is None
@@ -149,11 +150,12 @@ def test_a_failed_shared_fence_fails_the_canonical_delete_not_the_prune(monkeypa
 
     def broken(ids, **_):
         raise OSError('disk gone')
-    store = SimpleNamespace(retire_runtime_sessions=lambda ids: None, fence_retired_routes=broken,
+    store = SimpleNamespace(_candidate_gate=threading.RLock(), retire_runtime_sessions=lambda ids: None,
+                            fence_retired_routes=broken,
                             _routing_persistence=SimpleNamespace(scope='/launch'))
     authority = SimpleNamespace(runner=SimpleNamespace(session_store=store), profile_id='p',
                                 persistence=SimpleNamespace(scope='/secondary'), sessions={})
     with pytest.raises(AuthorityRefusal) as raised:
-        retire_live_sessions(authority, ['gone'], require_fence=True)
+        asyncio.run(retire_live_sessions(authority, ['gone'], require_fence=True))
     assert raised.value.reason == 'storage_unavailable'
-    retire_live_sessions(authority, ['gone'])
+    asyncio.run(retire_live_sessions(authority, ['gone']))

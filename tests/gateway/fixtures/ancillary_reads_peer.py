@@ -62,8 +62,8 @@ async def probe(mode):
                 loop = LoopState('OWNER_LOOP', status='paused', created_at=20, route={'token': 'PRIVATE_ROUTE'})
                 heartbeat = HeartbeatState('OWNER_HEARTBEAT', 600, status='paused', created_at=30)
                 for key, state in [('goal', goal), ('loop', loop), ('heartbeat', heartbeat)]:
-                    authority.persistence.state_meta.set(key + ':' + sid, state.to_json())
-                    authority.persistence.state_meta.set(key + ':' + live.route, state.to_json().replace('OWNER_', 'WRONG_ROUTE_'))
+                    await asyncio.to_thread(authority.persistence.state_meta.set, key + ':' + sid, state.to_json())
+                    await asyncio.to_thread(authority.persistence.state_meta.set, key + ':' + live.route, state.to_json().replace('OWNER_', 'WRONG_ROUTE_'))
                 before = raw_holder(authority.persistence)._conn.total_changes
                 responses = [await rpc(ws, 'session.control.read', session_id=sid) for _ in range(2)]
                 assert 'result' in responses[0], responses

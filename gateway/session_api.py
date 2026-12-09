@@ -6,7 +6,7 @@ import logging
 from gateway.config import Platform
 from gateway.session import SessionEntry, SessionSource, _is_path_unsafe
 from gateway.session_contract import SessionRef
-from gateway.session_persistence import authority_persistence
+from gateway.session_persistence import authority_persistence, candidate_turn
 from persistence.core.errors import AuthorityRefusal, StoreUnavailable
 
 
@@ -127,7 +127,8 @@ async def run_steps_off_loop(authority, steps, *, orphaned=None):
         result = error = None
         while True:
             try:
-                write = steps.throw(error) if error is not None else steps.send(result)
+                async with candidate_turn(authority.runner.session_store):
+                    write = steps.throw(error) if error is not None else steps.send(result)
             except StopIteration as done:
                 return done.value
             try:
@@ -288,7 +289,7 @@ def restore_api_session(authority, session_id):
     store = authority.runner.session_store
     target = authority.physical_target(SessionRef(authority.profile_id, session_id))
     entry.session_id = target
-    with store._lock:
+    with store._candidate_gate, store._lock:
         store._ensure_loaded_locked()
         current = store._entries.get(entry.session_key)
         if current is not None and current.session_id not in persistence.lineage.lineage(session_id):

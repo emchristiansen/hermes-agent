@@ -4,6 +4,7 @@ Execution means entering the gateway's agent runner after turn preparation,
 not reserving an adapter slot, successful model completion, or outbound delivery.
 The done callback retains the watch's profile ContextVars and manager claim.
 """
+import asyncio
 import logging
 
 logger = logging.getLogger("gateway.run")
@@ -39,6 +40,17 @@ def heartbeat_owner_is_current(runner, event, session_key):
     return current is not None and not current.suspended and current.session_id == expected
 
 
+async def claim_heartbeat(manager):
+    """A cancelled poll refunds any tick its in-flight worker claimed."""
+    claim = asyncio.create_task(asyncio.to_thread(manager.due_prompt))
+    try:
+        return await asyncio.shield(claim)
+    except asyncio.CancelledError:
+        if await claim is not None:
+            await asyncio.to_thread(manager.abandon_fire)
+        raise
+
+
 def settle_heartbeat_attempt(event, manager):
     if not getattr(event, "_heartbeat_execution_started", False):
         try:
@@ -68,7 +80,7 @@ async def admit_heartbeat(runner, adapter, source, session_id, route):
            or row.payload.get('local_automation_v1', {}).get('heartbeat') for row in pending):
         return
     manager = HeartbeatManager(session_id)
-    prompt = manager.due_prompt()
+    prompt = await claim_heartbeat(manager)
     if prompt is None:
         return
     state = manager.state
@@ -81,5 +93,5 @@ async def admit_heartbeat(runner, adapter, source, session_id, route):
     except BaseException:
         # Readiness is not a delivery attempt, and cancellation before commit is not ACK.
         if getattr(event, '_gateway_accepted', False) is not True:
-            manager.abandon_fire()
+            await asyncio.to_thread(manager.abandon_fire)
         raise

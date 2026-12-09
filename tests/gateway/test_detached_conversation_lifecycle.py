@@ -20,7 +20,7 @@ async def _moved_on(monkeypatch):
     runner, adapter, authority, source, sent, ran, gates = await _gateway(monkeypatch)
     lane = runner.session_store._generate_session_key(source)
     await _chat(adapter, source, sent, 'hello')
-    ref_a = authority.register(source)
+    ref_a = await authority.register_async(source)
     authority.persistence.sessions.set_title(ref_a.session_id, 'First chat')
     await _chat(adapter, source, sent, '/new')
     await _chat(adapter, source, sent, 'hello again')
@@ -35,7 +35,7 @@ async def test_the_chats_context_exhaustion_reset_moves_the_old_conversation_off
     runner, adapter, authority, source, sent, ran, _gates = await _gateway(monkeypatch)
     lane = runner.session_store._generate_session_key(source)
     await _chat(adapter, source, sent, 'hello')
-    ref_a = authority.register(source)
+    ref_a = await authority.register_async(source)
     prepare = runner._hmwa_prepare_turn
 
     async def exhausting(event, source, session_entry, session_key, *args):
@@ -64,7 +64,7 @@ async def test_what_the_old_conversation_schedules_for_here_names_the_app_not_th
     from cron.job_args import _origin_from_env
     runner, _adapter, authority, _source, _sent, _ran, _gates, _lane, ref_a = await _moved_on(monkeypatch)
     live = authority.sessions[ref_a.session_id]
-    entry = runner.session_store.get_or_create_session(live.source)
+    entry = await asyncio.to_thread(runner.session_store.get_or_create_session, live.source)
     with runner._session_env_scope(build_session_context(live.source, runner.config, entry)):
         env = {name: get_session_env(f'HERMES_SESSION_{name}') for name in ('PLATFORM', 'CHAT_ID', 'KEY')}
         origin = _origin_from_env()
@@ -128,12 +128,12 @@ async def test_the_chats_resume_drops_the_agent_the_app_cached_for_the_old_conve
     assert key not in runner._agent_cache
 
 
-def _process_event(runner, live, session_id, kind='completion', **fields):
+async def _process_event(runner, live, session_id, kind='completion', **fields):
     """A process event as the registry records it for a process the turn on *live* started."""
     import time
     from gateway.session import build_session_context
     from gateway.session_context import get_session_env
-    entry = runner.session_store.get_or_create_session(live.source)
+    entry = await asyncio.to_thread(runner.session_store.get_or_create_session, live.source)
     with runner._session_env_scope(build_session_context(live.source, runner.config, entry)):
         env = {name: get_session_env(f'HERMES_SESSION_{name}') for name in ('KEY', 'PLATFORM', 'CHAT_ID', 'CHAT_TYPE')}
     return {'type': kind, 'event_id': f'{kind}-1', 'session_id': 'proc_1', 'started_at': 1000.0,
@@ -158,7 +158,7 @@ async def test_a_background_result_of_the_old_conversation_reaches_the_app_not_t
     live = authority.sessions[ref_a.session_id]
     if viewer:
         await authority.attach(_app(), ref_a)
-    evt = _process_event(runner, live, ref_a.session_id, exit_code=0, output='done')
+    evt = await _process_event(runner, live, ref_a.session_id, exit_code=0, output='done')
     runner._session_sources.clear()
     chat_before, ran_before = len(sent), len(ran)
 
@@ -190,7 +190,7 @@ async def test_a_result_queued_on_the_old_conversation_still_runs_once_the_chat_
     gates['slow app turn'] = asyncio.Event()
     await authority.submit(_app(), Submission('slow', ref_a, {'text': 'slow app turn'}, 'queue'))
     await async_wait_until(lambda: ran and ran[-1][0] == 'slow app turn', what='the app turn to start')
-    evt = _process_event(runner, live, ref_a.session_id, exit_code=0, output='done')
+    evt = await _process_event(runner, live, ref_a.session_id, exit_code=0, output='done')
     assert await runner._inject_watch_notification('[process proc_1 finished]', evt) is True
     await _chat(adapter, source, sent, '/resume First chat')
     assert live.route == lane
@@ -215,10 +215,10 @@ async def test_the_old_conversations_finished_process_withdraws_its_waiting_hear
     gates['slow app turn'] = asyncio.Event()
     await authority.submit(_app(), Submission('slow', ref_a, {'text': 'slow app turn'}, 'queue'))
     await async_wait_until(lambda: ran and ran[-1][0] == 'slow app turn', what='the app turn to start')
-    tick = _process_event(runner, live, ref_a.session_id, 'heartbeat', seq=1, elapsed=60, interval=60,
+    tick = await _process_event(runner, live, ref_a.session_id, 'heartbeat', seq=1, elapsed=60, interval=60,
                           output='still building', omitted=0)
     assert await deliver_heartbeat(runner, tick) is True
-    completion = _process_event(runner, live, ref_a.session_id, exit_code=0, output='done')
+    completion = await _process_event(runner, live, ref_a.session_id, exit_code=0, output='done')
     assert await runner._inject_watch_notification('[process proc_1 finished]', completion) is True
     ticks = [row for row in _automation_rows(authority, ref_a.session_id, live.route)
              if row.request_id.startswith('["heartbeat"')]

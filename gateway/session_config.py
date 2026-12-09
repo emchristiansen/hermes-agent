@@ -13,7 +13,7 @@ def handlers(connection):
             'model.options': partial(model_options, connection)}
 
 
-def _authorize(connection, ref, params):
+async def _authorize(connection, ref, params):
     authority, actor = connection.authority, connection.actor
     if actor.profile_id != authority.profile_id:
         raise AuthorityRefusal('profile_mismatch')
@@ -27,7 +27,7 @@ def _authorize(connection, ref, params):
         if not profile_matches_home(params['profile'], Path(authority.profile_id)):
             raise AuthorityRefusal('profile_mismatch')
     if ref.session_id:
-        authority.authorize(actor, ref, 'session:read')
+        await authority.authorize_async(actor, ref, 'session:read')
         from gateway.session_policy import policy_for_source
         return policy_for_source(authority.runner, authority.sessions[ref.session_id].source)
     return None
@@ -71,7 +71,7 @@ async def config_get(connection, ref, params):
     if key in ('busy', 'verbose', 'yolo', 'show_reasoning'):
         from gateway.session_busy_controls import busy_config
         return await busy_config(connection, ref, params)
-    policy = _authorize(connection, ref, params)
+    policy = await _authorize(connection, ref, params)
     if 'cwd' in params and (key != 'project' or not isinstance(params['cwd'], str)):
         raise AuthorityRefusal('invalid_params')
     if key == 'voice':
@@ -226,7 +226,7 @@ async def model_options(connection, ref, params):
     if (set(params) - flags - {'profile', 'session_id'}
             or any(type(params[k]) is not bool for k in flags & params.keys())):
         raise AuthorityRefusal('invalid_params')
-    policy = _authorize(connection, ref, params)
+    policy = await _authorize(connection, ref, params)
     agent = connection.authority.agent(ref) if ref.session_id else None
     provider = getattr(agent, 'provider', None) or (policy.provider if policy else None)
     model = getattr(agent, 'model', None) or (policy.model if policy else None)

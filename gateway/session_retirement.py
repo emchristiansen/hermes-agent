@@ -97,8 +97,8 @@ def restore_retired(authority, session_id):
     if session_id in authority.sessions:
         return
     if session_id in authority.retired_local:
-        from gateway.session_local_recovery import restore_local_session
-        restore_local_session(authority, session_id)
+        from gateway.session_local_recovery import restore_loaded_local_session
+        restore_loaded_local_session(authority, session_id)
     else:
         from gateway.session_api import restore_api_session
         from persistence.core.errors import AuthorityRefusal
@@ -107,6 +107,19 @@ def restore_retired(authority, session_id):
         except AuthorityRefusal:
             return  # no binding: the caller's lookup fails exactly as it did before retirement
     touch_restored(authority, session_id)
+
+
+async def restore_retired_async(authority, session_id):
+    if session_id in authority.sessions:
+        return
+    if session_id in authority.retired_local:
+        from gateway.session_local_recovery import restore_local_session_async
+        await restore_local_session_async(authority, session_id)
+        touch_restored(authority, session_id)
+    else:
+        from gateway.session_persistence import candidate_turn
+        async with candidate_turn(authority.runner.session_store):
+            restore_retired(authority, session_id)
 
 
 def touch_restored(authority, session_id):

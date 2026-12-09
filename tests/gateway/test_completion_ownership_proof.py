@@ -32,7 +32,7 @@ async def test_admitted_completion_survives_a_transient_owner_read_after_compres
     db.lineage.publish_compression_child(sid, CompressionChild(session_id=child, source='discord'),
                                          [NewMessage.from_live({'role': 'user', 'content': 'summary'})],
                                          require_compression_lease=False)
-    assert runner.session_store.advance_compression_session(key, sid, child) is not None
+    assert await asyncio.to_thread(runner.session_store.advance_compression_session, key, sid, child) is not None
     resolved = []
 
     async def turn(ev):

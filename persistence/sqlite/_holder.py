@@ -12,6 +12,7 @@ import contextlib
 import errno
 import hashlib
 import logging
+import math
 import os
 import queue
 import random
@@ -48,7 +49,9 @@ from persistence.sqlite._state.readpool import (
 from persistence.sqlite._state import holders as _state_holders
 from persistence.sqlite._state import lockguard as _lockguard
 from persistence.sqlite._state.lockowners import log_write_lock_holders
-from persistence.sqlite._state.write import WriterMutexTimeout, write_site, writer_mutex_until
+from persistence.sqlite._state.write import (
+    WRITE_PROGRESS_LOG_S, WriterMutexTimeout, measured_writer_mutex, write_site, writer_connection_read,
+)
 from persistence.sqlite._state.dbfile import (
     _chmod_pinned_inode, _connect_tracked_db, _fd_is_truly_unlinked, _is_operator_store_link, _prepare_connection_retirement,
     _read_sqlite_application_id, _stat_sqlite_sidecar_identity,
@@ -284,10 +287,15 @@ class StoreHolder:
     # SQLite's deterministic busy handler convoys under many hermes processes: keep its
     # timeout short (1s) and retry with random jitter. Patience is TIME-based (a sibling
     # legitimately holds the lock for seconds: checkpoint at close, VACUUM, recovery, FTS
-    # optimize); attempt-counted budgets destroyed turns on a healthy store. Transcript
-    # writes (failure aborts the turn) get the long budget; observation-only activity
-    # writes sit on the response-critical path and get a sub-second one.
-    _WRITE_PATIENCE_S, _TRANSCRIPT_WRITE_PATIENCE_S, _ACTIVITY_WRITE_PATIENCE_S = 20.0, 60.0, 0.5
+    # optimize); attempt-counted budgets destroyed turns on a healthy store. A write that must
+    # land (routine and transcript writes) never fails on a timer (Eric's exactly-once rule:
+    # "nothing fails on a timer"): it waits until the lock is free, logging progress every
+    # WRITE_PROGRESS_LOG_S and naming the holder. On 2026-12-07 the 20 s budget refused
+    # kanban.run three times (19:03:02, 19:06:03, 19:09:56 PST) behind apply_worker_receipt
+    # transactions held 25-94 s on a 38 GB state.db; each refusal crashed a card attempt.
+    # Observation-only activity writes keep their sub-second budget: a skipped heartbeat is
+    # retried at the next window, not a failure.
+    _WRITE_PATIENCE_S, _TRANSCRIPT_WRITE_PATIENCE_S, _ACTIVITY_WRITE_PATIENCE_S = math.inf, math.inf, 0.5
     # A live compression lock gets a short wait (compression publishes in seconds), but the lease
     # is a correctness boundary: a writer still locked out afterwards is refused.
     # Observation-only activity heartbeat/label writes (#76354 review S1): these run on (or adjacent to) the
@@ -305,6 +313,9 @@ class StoreHolder:
     _WRITE_RETRY_SLOW_MIN_S, _WRITE_RETRY_SLOW_MAX_S = 0.250, 1.000
     # PASSIVE WAL checkpoint every N successful writes.
     _CHECKPOINT_EVERY_N_WRITES = 50
+    # A 30-second routing commit stalled the gateway on 2026-12-07.
+    # Attribute each hold of at least five seconds, before it reaches watchdog scale.
+    _SLOW_WRITE_LOG_S = 5.0
     # Bounded FTS ``'merge'`` (ms of lock each) instead of ``'optimize'`` (9-18s per index on a 10GB
     # DB, longer than a writer's patience); up to _COMMANDS_PER_PASS per index, stopping on no-progress.
     _FTS_MERGE_EVERY_N_WRITES, _FTS_MERGE_MAX_PAGES_PER_INDEX, _FTS_MERGE_COMMANDS_PER_PASS = 1000, 500, 4
@@ -614,7 +625,8 @@ class StoreHolder:
         # callers then disable persistence for the whole run ("database
         # is locked", #74478). The store is healthy; wait it out with the same jittered patience the write
         # path uses.
-        deadline = time.monotonic() + self._WRITE_PATIENCE_S
+        started = time.monotonic()
+        deadline = started + self._WRITE_PATIENCE_S
         while True:
             try:
                 self._connect_and_init()
@@ -627,6 +639,8 @@ class StoreHolder:
                 if now >= deadline:
                     log_write_lock_holders(self.db_path, self._WRITE_PATIENCE_S)
                     raise
+                if math.isinf(deadline):  # an open that must succeed: say who it waits on
+                    self._log_foreign_lock_progress(started, now)
                 jitter = random.uniform(self._WRITE_RETRY_SLOW_MIN_S, self._WRITE_RETRY_SLOW_MAX_S)
                 time.sleep(min(jitter, max(deadline - now, 0.001)))
 
@@ -731,7 +745,7 @@ class StoreHolder:
         if pooled_only:
             yield None
             return
-        with self._lock:
+        with writer_connection_read(self._lock, self):
             if self._conn is None:  # close() raced a still-unwinding reader
                 if not reopen:
                     raise sqlite3.ProgrammingError(f"SessionDB for {self.db_path} is closed")
@@ -869,8 +883,10 @@ class StoreHolder:
         self._log_reopen_notice("write")
         if patience_s is None:
             patience_s = self._WRITE_PATIENCE_S
-        deadline = time.monotonic() + patience_s
+        started = time.monotonic()
+        deadline = started + patience_s  # math.inf for a write that must land: it never refuses
         compression_deadline: Optional[float] = None  # set on the first compression-busy collision
+        compression_started: Optional[float] = None
         # One retry for SQLITE_IOERR raised by BEGIN IMMEDIATE itself (callback not run: nothing
         # replayed). Once fn has started, an IOERR leaves settlement unknown and must propagate.
         # The callback has not run at that point, so there is no durable effect to replay and the retry is
@@ -892,16 +908,20 @@ class StoreHolder:
             # stable post-close state (identity cleared → adopt / reopen path).
             fn_started = False
             try:
-                with writer_mutex_until(self._lock, deadline, db=self, site=write_site(fn)):
+                with measured_writer_mutex(self, deadline, write_site(fn)) as timing:
                     self._raise_if_db_replaced()
                     if self._conn is None:  # close() raced this writer
                         self._reopen_after_close_locked(context="write")
                     self._conn.execute("BEGIN IMMEDIATE")
                     try:
                         fn_started = True
+                        timing.began = time.monotonic()
                         result = fn(self._conn)
+                        timing.called = time.monotonic()
                         self._conn.commit()
+                        timing.committed = time.monotonic()
                     except BaseException:
+                        timing.rollback = time.monotonic()
                         try:
                             self._conn.rollback()
                         except Exception:  # health: allow BLE001 S110 -- a failed rollback must not hide the error re-raised
@@ -927,21 +947,20 @@ class StoreHolder:
                 # refused rather than left to land a stale turn once a long-running or wedged compression
                 # finally lets go.
                 if compression_deadline is None:
-                    compression_deadline = min(time.monotonic() + self._COMPRESSION_BUSY_WAIT_S, deadline)
-                if self._sleep_before_write_retry(
-                    compression_deadline, self._COMPRESSION_BUSY_WAIT_S
-                ):
+                    compression_started = time.monotonic()
+                    compression_deadline = min(compression_started + self._COMPRESSION_BUSY_WAIT_S, deadline)
+                if self._sleep_before_write_retry(compression_started, compression_deadline):
                     continue
                 raise
             except sqlite3.Error as exc:
                 # 'no more rows' is a transient engine error on contended WAL appends (some builds
                 # raise it as InterfaceError, a sibling of DatabaseError): retry like locked/busy.
-                if _is_no_more_rows(exc) and self._sleep_before_write_retry(deadline, patience_s):
+                if _is_no_more_rows(exc) and self._sleep_before_write_retry(started, deadline):
                     continue
                 err_msg = str(exc).lower()
                 if isinstance(exc, sqlite3.OperationalError):
                     if is_sqlite_lock_error(exc):
-                        if self._sleep_before_write_retry(deadline, patience_s):
+                        if self._sleep_before_write_retry(started, deadline):
                             continue
                         # Say what actually happened, not disk/permission damage. The holder goes to
                         # the log, not the message: classify_persistence_error() buckets by phrase and
@@ -956,7 +975,7 @@ class StoreHolder:
                         ) from exc
                     if (
                         _DISK_IO_ERROR_MARKER in err_msg and not fn_started and not ioerr_begin_retried
-                        and self._sleep_before_write_retry(deadline, patience_s)
+                        and self._sleep_before_write_retry(started, deadline)
                     ):
                         # Retry on the SAME connection: close()+reopen would cancel this process's
                         # POSIX locks for every sibling (howtocorrupt §2.2).
@@ -974,7 +993,7 @@ class StoreHolder:
                             self._raise_if_db_replaced()
                     # Corrupt FTS shadow tables fail every write via the sync triggers while canonical
                     # rows are intact: detach the derived indexes atomically and retry (never rebuild here).
-                    if _enter_fts_fail_open(self, exc, deadline=deadline, patience_s=patience_s):
+                    if _enter_fts_fail_open(self, exc, started=started, deadline=deadline):
                         continue
                     # What survives both checks is structural damage: quarantine.
                     if self._is_structural_corruption_error(exc):
@@ -1306,19 +1325,35 @@ class StoreHolder:
                 "database disk image is malformed (reported earlier in this process: "
                 f"{storage_corrupt_reason(self.db_path)})"))
 
-    def _sleep_before_write_retry(self, deadline: float, patience_s: float) -> bool:
+    def _sleep_before_write_retry(self, started: float, deadline: float) -> bool:
         """Sleep one jitter interval if the budget allows; True = retry, False = deadline passed. Small
-        jitter for the first _WRITE_RETRY_SLOW_AFTER_S, then slow; never overshoots the deadline."""
+        jitter for the first _WRITE_RETRY_SLOW_AFTER_S after *started*, then slow; never overshoots the
+        deadline. With no deadline (``math.inf``) it always retries and logs the lock holders every
+        ``WRITE_PROGRESS_LOG_S``."""
         now = time.monotonic()
         if now >= deadline:
             return False
-        slow = now - (deadline - patience_s) >= self._WRITE_RETRY_SLOW_AFTER_S
+        slow = now - started >= self._WRITE_RETRY_SLOW_AFTER_S
+        if math.isinf(deadline):
+            self._log_foreign_lock_progress(started, now)
         jitter = random.uniform(*(
             (self._WRITE_RETRY_SLOW_MIN_S, self._WRITE_RETRY_SLOW_MAX_S) if slow
             else (self._WRITE_RETRY_MIN_S, self._WRITE_RETRY_MAX_S)
         ))
         time.sleep(min(jitter, max(deadline - now, 0.001)))
         return True
+
+    def _log_foreign_lock_progress(self, started: float, now: float) -> None:
+        """For a write with no deadline that has met SQLite's write lock (another process holds it) for
+        ``WRITE_PROGRESS_LOG_S`` or more: one line per holder per ``WRITE_PROGRESS_LOG_S`` naming who
+        holds the lock now and how long this write has waited. Shorter waits log nothing."""
+        if now - started < WRITE_PROGRESS_LOG_S:
+            return
+        last = getattr(self, "_foreign_lock_logged_at", None)
+        if last is not None and now - last < WRITE_PROGRESS_LOG_S:
+            return
+        self._foreign_lock_logged_at = now
+        log_write_lock_holders(self.db_path, now - started)
 
     def _foreign_state_db_holders(self) -> list[tuple[int, str]]:
         """Foreign processes holding this DB or its WAL sidecars (see ``_state.holders``)."""

@@ -85,7 +85,7 @@ async def test_the_app_keeps_its_old_conversation_and_the_chat_gets_none_of_its_
     lane = runner.session_store._generate_session_key(source)
     await _chat(adapter, source, sent, 'hello')
     a = runner.session_store.peek_session_id(lane)
-    ref_a = authority.register(source)
+    ref_a = await authority.register_async(source)
     await _chat(adapter, source, sent, '/new')
     await _chat(adapter, source, sent, 'hello again')
     b = runner.session_store.peek_session_id(lane)
@@ -108,7 +108,7 @@ async def test_the_old_conversation_runs_beside_the_chats_turn_and_resume_brings
     lane = runner.session_store._generate_session_key(source)
     await _chat(adapter, source, sent, 'hello')
     a = runner.session_store.peek_session_id(lane)
-    ref_a = authority.register(source)
+    ref_a = await authority.register_async(source)
     authority.persistence.sessions.set_title(a, 'First chat')
     await _chat(adapter, source, sent, '/new')
 
@@ -140,7 +140,7 @@ async def test_the_old_conversation_never_drives_the_chats_topic_or_claims_a_res
     from gateway.session_identity import replace_source
     runner, adapter, authority, source, sent, _ran, _gates = await _gateway(monkeypatch)
     await _chat(adapter, source, sent, 'hello')
-    ref_a = authority.register(source)
+    ref_a = await authority.register_async(source)
     await _chat(adapter, source, sent, '/new')
     detached = authority.sessions[ref_a.session_id].source
     assert detached.detached_route  # /new detached A
@@ -154,7 +154,7 @@ async def test_the_old_conversation_never_drives_the_chats_topic_or_claims_a_res
     detach(authority, live, ref_a.session_id)
     assert not runner._is_telegram_topic_lane(live.source)
 
-    entry = runner.session_store.get_or_create_session(detached)
+    entry = await asyncio.to_thread(runner.session_store.get_or_create_session, detached)
     response, kept = await runner._hmwa_compression_exhaustion_reset(
         {'compression_exhausted': True}, 'too long', entry, entry.session_key, detached)
     # The app viewer is told how to go on (the guidance a failed overflow turn gives), never "reset".
@@ -173,7 +173,7 @@ async def test_an_app_prompt_queued_for_the_old_conversation_runs_after_a_restar
     from gateway.session_contract import Submission
     runner, adapter, authority, source, sent, _ran, _gates = await _gateway(monkeypatch)
     await _chat(adapter, source, sent, 'hello')
-    ref_a = authority.register(source)
+    ref_a = await authority.register_async(source)
     await _chat(adapter, source, sent, '/new')
     await _chat(adapter, source, sent, 'hello again')
     authority._schedule = lambda ref: None  # accepted, then the gateway stops before running it

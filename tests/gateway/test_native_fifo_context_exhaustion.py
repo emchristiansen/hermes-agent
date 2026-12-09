@@ -119,7 +119,10 @@ async def test_exhaustion_reset_is_ordered_with_redelivery_and_cleanup(native, m
         return entry
 
     monkeypatch.setattr(runner.session_store, "reset_session", reset_then_redeliver)
-    monkeypatch.setattr(runner, "_clear_conversation_scope", lambda *a, **k: events.append("clear"))
+    async def clear_scope(*args, **kwargs):
+        events.append("clear")
+
+    monkeypatch.setattr(runner, "_clear_conversation_scope", clear_scope)
     monkeypatch.setattr(runner, "_sync_telegram_topic_binding", lambda *a, **k: events.append("sync"))
     monkeypatch.setattr(SessionAuthority, "_schedule", lambda self, ref: events.append("schedule"))
     executed, fresh = [], {}

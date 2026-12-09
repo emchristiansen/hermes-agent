@@ -87,7 +87,7 @@ async def multiplex_probe(runner, authority, primary, state, mode, peer):
     event = MessageEvent(text='MULTIPLEX_NATIVE', source=source, message_id='mux-1')
     await adapter.handle_message(event)
     await async_wait_until(lambda: not adapter._active_sessions, timeout=15, what='the adapter to finish its session')
-    entry = runner.session_store.get_or_create_session(source)
+    entry = await asyncio.to_thread(runner.session_store.get_or_create_session, source)
     # The FIFO-drained turn's route records the receiving bot, so a restored session answers through it.
     assert entry.transport_profile == 'transport', entry
     committed = rows(entry.session_id)

@@ -92,7 +92,7 @@ async def worker_request(connection, ref, params, *, operation):
     if operation == 'register':
         # Only a worker-adoption ticket (what a launched worker carries): an interactive client
         # must not park a 'registered' row that nothing reaps (the FIFO would pause until restart).
-        authority.authorize(connection.actor, ref, 'worker:adopt')
+        await authority.authorize_async(connection.actor, ref, 'worker:adopt')
         if params['kind'] != 'compute':
             raise AuthorityRefusal('unsupported_producer')
         # The claim reads process identity and the store: off the loop, then recheck retirement.

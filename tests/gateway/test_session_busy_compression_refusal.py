@@ -4,6 +4,7 @@ Main's busy text told the user to wait for a running ``/compress`` instead of pr
 (``tui_gateway/user_messages.py::busy_message``); the shared owner's refusal keeps its ``session_busy``
 reason and names the lock in ``field`` so a client can pick that wording.
 """
+from unittest.mock import AsyncMock
 import pytest
 
 from tests.fixtures.storage_read import session_row, transcript_rows
@@ -62,16 +63,17 @@ async def test_rewind_with_an_admitted_turn_stays_a_plain_busy_refusal(tmp_path,
         store.close_all_db_handles()
 
 
-def test_authorize_reads_a_null_profile_as_this_owner():
+@pytest.mark.asyncio
+async def test_authorize_reads_a_null_profile_as_this_owner():
     from types import SimpleNamespace
     from gateway.session_busy_controls import authorize
     from persistence.core.errors import AuthorityRefusal
 
     seen = []
-    authority = SimpleNamespace(profile_id='/nonexistent/owner-home', authorize=lambda *a: seen.append(a))
+    authority = SimpleNamespace(profile_id='/nonexistent/owner-home', authorize_async=AsyncMock(side_effect=lambda *a: seen.append(a)))
     connection = SimpleNamespace(authority=authority, actor='actor')
-    authorize(connection, 'ref', {'profile': None}, 'session:read')
+    await authorize(connection, 'ref', {'profile': None}, 'session:read')
     assert seen == [('actor', 'ref', 'session:read')]
     with pytest.raises(AuthorityRefusal) as refused:
-        authorize(connection, 'ref', {'profile': 7}, 'session:read')
+        await authorize(connection, 'ref', {'profile': 7}, 'session:read')
     assert refused.value.reason == 'invalid_params'

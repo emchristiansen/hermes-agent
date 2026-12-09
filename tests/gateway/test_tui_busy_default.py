@@ -2,6 +2,7 @@
 surface (TUI, CLI, GUI) and whatever ``display.busy_input_mode`` a profile names, a session reports
 ``steer``, so typing while the agent works goes into the running turn. Upstream's TUI ``queue`` default
 and framework ``interrupt`` default (FINDINGS row 11) are not the fork's."""
+from unittest.mock import AsyncMock
 import json
 from types import SimpleNamespace
 
@@ -12,7 +13,7 @@ from gateway.session_contract import SessionRef
 
 def _connection(source, display):
     live = SimpleNamespace(source=SimpleNamespace(platform='local'), busy_input_mode=None)
-    authority = SimpleNamespace(sessions={'s': live}, authorize=lambda actor, ref, capability: None,
+    authority = SimpleNamespace(sessions={'s': live}, authorize_async=AsyncMock(),
                                 runner=SimpleNamespace(), profile_id='/nonexistent')
     policy = SimpleNamespace(source=source, config=lambda *a, **k: {'display': display} if display is not None else {})
     return SimpleNamespace(authority=authority, actor=None), policy
