@@ -6,7 +6,7 @@ the model.
 """
 
 import re
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from typing import Any, ClassVar, Dict, List, Optional, Tuple
 
 
@@ -60,6 +60,17 @@ class WriteResult:
         return {k: v for k, v in self.__dict__.items() if not k.startswith("_") and v is not None}
 
 
+@dataclass(frozen=True)
+class PatchMoveFailure:
+    source: str
+    destination: Optional[str]
+    detail: str
+
+    def __str__(self) -> str:
+        path = f"{self.source} -> {self.destination}" if self.destination else self.source
+        return f"{path}: {self.detail}"
+
+
 @dataclass
 class PatchResult:
     """Result from patching a file."""
@@ -74,6 +85,7 @@ class PatchResult:
     # Success-shaped no-op: the edit was already present, nothing written; ``note`` says why.
     no_change: bool = False
     note: Optional[str] = None
+    move_failures: list[PatchMoveFailure] = field(default_factory=list)
     # One ``(path, read_sha256, written_sha256)`` per file write, in order: the sha256 of the
     # bytes the edit read ("" when it created the file, None when unknown) and of the bytes it
     # wrote (None when unknown). patch_tool carries a task's full-file baseline across them.
@@ -95,6 +107,8 @@ class PatchResult:
             value = getattr(self, key)
             if value:
                 result[key] = value
+        if self.move_failures:
+            result["move_failures"] = [asdict(failure) for failure in self.move_failures]
         return result
 
 
