@@ -3122,6 +3122,186 @@ def edit_task(
     return True
 
 
+_WAITER_RUN_FENCE_RE = re.compile(r"--expected-(?:terminal-run|run-id|run)(?:=|\s+)(\d+)\b")
+_WAITER_CALLBACK_ACTION_RE = re.compile(r"\b(?:unblock|promote)\b")
+_WAITER_QUEUE_ACTION_RE = re.compile(r"\blanding-queue\b.*\bwait\b", re.DOTALL)
+_WAITER_SCRIPT_HINT_RE = re.compile(r"(?:wait|resume|callback|unblock|promote)", re.IGNORECASE)
+
+
+def _conn_db_path(conn: sqlite3.Connection) -> Optional[Path]:
+    """Resolved file path of *conn*'s main SQLite database, or None for ``:memory:``."""
+    try:
+        rows = conn.execute("PRAGMA database_list").fetchall()
+    except Exception:
+        return None
+    for row in rows:
+        if row[1] == "main" and row[2]:
+            try:
+                return Path(row[2]).resolve()
+            except OSError:
+                return Path(row[2])
+    return None
+
+
+def _waiter_matches_task_run(
+    *,
+    command: str,
+    guard_owner: Any,
+    task_id: str,
+    run_id: Optional[int],
+    board_db_path: Optional[Path],
+) -> bool:
+    """True when a persistent background process is a waiter or resume callback
+    fenced to ``(task_id, run_id)`` (and *board_db_path* when present)."""
+    fenced_runs = [int(m) for m in _WAITER_RUN_FENCE_RE.findall(command)]
+    if fenced_runs and run_id is not None and int(run_id) not in fenced_runs:
+        return False
+
+    if isinstance(guard_owner, dict):
+        owner_card = guard_owner.get("card")
+        if owner_card is not None and str(owner_card) != task_id:
+            return False
+        owner_board = guard_owner.get("board")
+        if owner_board and board_db_path is not None:
+            try:
+                if Path(str(owner_board)).resolve() != board_db_path:
+                    return False
+            except OSError:
+                if str(owner_board) != str(board_db_path):
+                    return False
+        owner_run = guard_owner.get("run")
+        if run_id is not None and owner_run is not None:
+            try:
+                if int(owner_run) != int(run_id):
+                    return False
+            except (TypeError, ValueError):
+                return False
+        if owner_card is not None and str(owner_card) == task_id:
+            return bool(
+                _WAITER_CALLBACK_ACTION_RE.search(command)
+                or _WAITER_QUEUE_ACTION_RE.search(command)
+                or _WAITER_SCRIPT_HINT_RE.search(command)
+            )
+
+    if not re.search(rf"(?<![A-Za-z0-9_]){re.escape(task_id)}(?![A-Za-z0-9_])", command):
+        return False
+    return bool(
+        _WAITER_CALLBACK_ACTION_RE.search(command)
+        or _WAITER_QUEUE_ACTION_RE.search(command)
+    )
+
+
+def _find_live_fenced_waiter(
+    conn: sqlite3.Connection,
+    task_id: str,
+    run_id: Optional[int],
+    *,
+    assignee: Optional[str] = None,
+) -> Optional[str]:
+    """Return the session ID of a live persistent waiter or fenced resume callback
+    for ``(task_id, run_id)``, or ``None``.
+
+    Fail-closed: exited processes, non-persistent jobs, stale run fences, and
+    unreadable checkpoints return ``None`` so true block loops still escalate to
+    ``triage``.
+    """
+    try:
+        from hermes_constants import get_hermes_home
+        from tools.process_registry import _checkpoint_path, process_registry
+        from tools.process_registry_output_log import _exit_path
+    except Exception:
+        return None
+
+    board_db_path = _conn_db_path(conn)
+
+    # 1. In-memory live persistent sessions in this process.
+    try:
+        with process_registry._lock:
+            running = list(process_registry._running.values())
+    except Exception:
+        running = []
+
+    for session in running:
+        try:
+            if not getattr(session, "persist_on_release", False) or getattr(session, "exited", True):
+                continue
+            proc = getattr(session, "process", None)
+            if proc is not None:
+                if proc.poll() is not None:
+                    continue
+            elif getattr(session, "pid", None) and getattr(session, "pid_scope", "host") == "host":
+                if process_registry._detached_host_fate(
+                    session.pid, getattr(session, "host_start_time", None)
+                ) != "running":
+                    continue
+            output_log = getattr(session, "output_log", "") or ""
+            if output_log and _exit_path(output_log).exists():
+                continue
+            if _waiter_matches_task_run(
+                command=getattr(session, "command", "") or "",
+                guard_owner=getattr(session, "guard_owner", None),
+                task_id=task_id,
+                run_id=run_id,
+                board_db_path=board_db_path,
+            ):
+                return str(getattr(session, "id", "") or "live_waiter")
+        except Exception:
+            continue
+
+    # 2. On-disk process checkpoints (cross-process CLI or profile worker).
+    candidates: list[Path] = []
+    seen: set[Path] = set()
+    for raw_path in (
+        _checkpoint_path(),
+        (get_hermes_home() / "profiles" / assignee / "processes.json") if assignee else None,
+    ):
+        if raw_path is None:
+            continue
+        try:
+            resolved = raw_path.resolve()
+        except OSError:
+            resolved = raw_path
+        if resolved not in seen:
+            seen.add(resolved)
+            candidates.append(raw_path)
+
+    for ckpt_path in candidates:
+        try:
+            if not ckpt_path.exists():
+                continue
+            entries = json.loads(ckpt_path.read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(entries, list):
+            continue
+        for entry in entries:
+            if not isinstance(entry, dict) or not entry.get("persist_on_release"):
+                continue
+            if entry.get("pid_scope", "host") != "host":
+                continue
+            pid = entry.get("pid")
+            if not pid:
+                continue
+            output_log = entry.get("output_log") or ""
+            if output_log and _exit_path(output_log).exists():
+                continue
+            try:
+                if process_registry._detached_host_fate(pid, entry.get("host_start_time")) != "running":
+                    continue
+            except Exception:
+                continue
+            if _waiter_matches_task_run(
+                command=str(entry.get("command") or ""),
+                guard_owner=entry.get("guard_owner"),
+                task_id=task_id,
+                run_id=run_id,
+                board_db_path=board_db_path,
+            ):
+                return str(entry.get("session_id") or "checkpoint_waiter")
+
+    return None
+
+
 def block_task(
     conn: sqlite3.Connection, task_id: str, *, reason: Optional[str] = None,
     kind: Optional[str] = None, expected_run_id: Optional[int] = None,
@@ -3130,8 +3310,9 @@ def block_task(
     :func:`_route_block`). ``kind='dependency'`` with no incomplete parent is
     re-kinded to ``needs_input`` (sticky) so ``recompute_ready`` cannot
     promote it into a context-free respawn. ``transient`` still counts
-    toward the loop breaker so a forever-flaky task escalates. True on any
-    transition.
+    toward the loop breaker so a forever-flaky task escalates, except when
+    the card's active run has a live persistent waiter or fenced resume
+    callback waiting on an open external event. True on any transition.
 
     An already-``blocked`` card that the failure breaker parked UNTYPED
     (``block_kind IS NULL``, no live run) is classified in place when *kind*
@@ -3144,7 +3325,9 @@ def block_task(
         raise ValueError(f"block kind must be one of {sorted(VALID_BLOCK_KINDS)} or None")
     with write_txn(conn):
         cur_row = conn.execute(
-            "SELECT status, block_kind, block_recurrences FROM tasks WHERE id = ?", (task_id,),
+            "SELECT status, block_kind, block_recurrences, current_run_id, assignee "
+            "FROM tasks WHERE id = ?",
+            (task_id,),
         ).fetchone()
         if cur_row is None:
             return False
@@ -3180,9 +3363,25 @@ def block_task(
         if kind == "dependency" and _parents_satisfied(conn, task_id):
             kind = "needs_input"
             rekind_reason = "no_open_parent"
+        active_run_id = (
+            int(expected_run_id)
+            if expected_run_id is not None
+            else (int(cur_row["current_run_id"]) if _row_get(cur_row, "current_run_id") is not None else None)
+        )
+        live_waiter = (
+            _find_live_fenced_waiter(
+                conn,
+                task_id,
+                active_run_id,
+                assignee=_row_get(cur_row, "assignee"),
+            )
+            if kind in (None, "transient") and cur_row["status"] in ("running", "ready")
+            else None
+        )
         new_status, event_kind, set_sql, params, payload = _route_block(
             kind, reason, source_status, prev_kind=_row_get(cur_row, "block_kind"),
             prev_recurrences=int(_row_get(cur_row, "block_recurrences") or 0),
+            live_waiter=live_waiter,
         )
         if rekind_reason:
             payload["requested_kind"] = requested_kind
@@ -3215,6 +3414,7 @@ def block_task(
 def _route_block(
     kind: Optional[str], reason: Optional[str], source_status: str, *,
     prev_kind: Optional[str], prev_recurrences: int,
+    live_waiter: Optional[str] = None,
 ) -> tuple[str, str, str, tuple, dict]:
     """``(new_status, event_kind, set_sql, params, payload)`` for :func:`block_task`.
 
@@ -3222,16 +3422,30 @@ def _route_block(
     ``todo`` for ``recompute_ready``, so a cron never sees a dependency-wait
     as something to "unblock". Callers that pass ``dependency`` with no
     incomplete parent are re-kinded to ``needs_input`` before this runs
-    (see :func:`block_task`). Every other kind counts unblock-loop
-    recurrences: block_task only fires from running/ready (AFTER an unblock
-    returned the task to the pool), so a stored ``block_kind`` equal to the
-    incoming one means blocked -> unblocked -> re-block for the same cause
-    (un-typed None compares equal to a prior un-typed block). At
-    ``BLOCK_RECURRENCE_LIMIT`` the task routes to ``triage`` for a human.
+    (see :func:`block_task`). A ``transient`` or un-typed block backed by a
+    live persistent waiter or fenced resume callback (``live_waiter``) parks
+    in ``blocked`` without incrementing ``block_recurrences`` or routing to
+    ``triage``. Every other kind counts unblock-loop recurrences: block_task
+    only fires from running/ready (AFTER an unblock returned the task to the
+    pool), so a stored ``block_kind`` equal to the incoming one means
+    blocked -> unblocked -> re-block for the same cause (un-typed None
+    compares equal to a prior un-typed block). At ``BLOCK_RECURRENCE_LIMIT``
+    the task routes to ``triage`` for a human.
     """
     payload = {"reason": reason, "kind": kind, "source_status": source_status}
     if kind == "dependency":
         return "todo", "dependency_wait", "block_kind    = ?", (kind,), payload
+    if live_waiter and kind in (None, "transient"):
+        recurrences = prev_recurrences if prev_kind == kind else 0
+        set_sql = "block_kind    = ?,\n                       block_recurrences = ?"
+        payload = {
+            "reason": reason,
+            "kind": kind,
+            "recurrences": recurrences,
+            "source_status": source_status,
+            "live_waiter": live_waiter,
+        }
+        return "blocked", "blocked", set_sql, (kind, recurrences), payload
     recurrences = prev_recurrences + 1 if prev_kind == kind else 1
     set_sql = "block_kind    = ?,\n                       block_recurrences = ?"
     payload = {"reason": reason, "kind": kind, "recurrences": recurrences, "source_status": source_status}
