@@ -3586,7 +3586,14 @@ def _landing_status_after_parents(conn: sqlite3.Connection, task_id: str) -> str
     return "ready" if _parents_satisfied(conn, task_id) else "todo"
 
 
-def unblock_task(conn: sqlite3.Connection, task_id: str, *, expected_terminal_run: Optional[int] = None) -> bool:
+def unblock_task(
+    conn: sqlite3.Connection,
+    task_id: str,
+    *,
+    expected_terminal_run: Optional[int] = None,
+    comment_body: Optional[str] = None,
+    comment_author: Optional[str] = None,
+) -> bool:
     """Restore the resumable phase; enrolled first-failure releases retain historical counters."""
     now = int(time.time())
     with write_txn(conn):
@@ -3616,6 +3623,8 @@ def unblock_task(conn: sqlite3.Connection, task_id: str, *, expected_terminal_ru
         )
         if cur.rowcount != 1:
             return False
+        if comment_body and comment_body.strip():
+            add_comment(conn, task_id, comment_author or "operator", comment_body)
         _append_event(
             conn, task_id, "unblocked",
             (
