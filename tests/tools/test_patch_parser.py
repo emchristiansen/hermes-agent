@@ -861,6 +861,60 @@ class TestMoveThenUpdateSameFile:
         assert "already exists" in (result.error or "")
 
 
+def test_move_to_without_content_delta_in_mixed_patch(tmp_path):
+    from tools.environments.local import LocalEnvironment
+    from tools.file_operations import ShellFileOperations
+
+    original = b"keep these bytes\r\nincluding the last line"
+    source = tmp_path / "source.txt"
+    destination = tmp_path / "renamed.txt"
+    edited = tmp_path / "edited.txt"
+    source.write_bytes(original)
+    edited.write_text("before\n", encoding="utf-8")
+    patch = (
+        "*** Begin Patch\n"
+        "*** Update File: source.txt\n"
+        "*** Move to: renamed.txt\n"
+        "@@\n"
+        " keep these bytes\n"
+        "*** Update File: edited.txt\n"
+        "@@\n"
+        "-before\n"
+        "+after\n"
+        "*** End Patch"
+    )
+
+    result = ShellFileOperations(LocalEnvironment(cwd=str(tmp_path))).patch_v4a(patch)
+
+    assert result.success, result.error
+    assert not source.exists()
+    assert destination.read_bytes() == original
+    assert edited.read_bytes() == b"after\n"
+    assert result.files_modified == ["source.txt -> renamed.txt", "edited.txt"]
+
+
+def test_lone_move_to_without_hunks(tmp_path):
+    from tools.environments.local import LocalEnvironment
+    from tools.file_operations import ShellFileOperations
+
+    source = tmp_path / "source.txt"
+    destination = tmp_path / "renamed.txt"
+    source.write_bytes(b"no trailing newline")
+    patch = (
+        "*** Begin Patch\n"
+        "*** Update File: source.txt\n"
+        "*** Move to: renamed.txt\n"
+        "*** End Patch"
+    )
+
+    result = ShellFileOperations(LocalEnvironment(cwd=str(tmp_path))).patch_v4a(patch)
+
+    assert result.success, result.error
+    assert not source.exists()
+    assert destination.read_bytes() == b"no trailing newline"
+    assert result.files_modified == ["source.txt -> renamed.txt"]
+
+
 class TestCrlfPatchBody:
     """A CRLF-encoded patch body must not inject stray carriage returns."""
 
