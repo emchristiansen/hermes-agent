@@ -302,6 +302,36 @@ def test_v4a_patch_applies_to_resolved_workspace_not_backend_cwd(
     assert (decoy / "target.py").read_text() == "DECOY_ORIGINAL\n"
 
 
+def test_v4a_move_to_uses_resolved_workspace_for_both_paths(_isolated_cwd, monkeypatch):
+    from tools.environments.local import LocalEnvironment
+    from tools.file_operations import ShellFileOperations
+
+    workspace, decoy = _isolated_cwd
+    task_id = "sess-v4a-move"
+    monkeypatch.setattr(terminal_tool, "_task_env_overrides", {})
+    terminal_tool.register_task_env_overrides(task_id, {"cwd": str(workspace)})
+    ops = ShellFileOperations(LocalEnvironment(cwd=str(decoy)))
+    monkeypatch.setattr(ft, "_get_file_ops", lambda _task_id: ops)
+    source = workspace / "target.py"
+    destination = workspace / "renamed.py"
+    original = source.read_bytes()
+    patch = (
+        "*** Begin Patch\r\n"
+        "*** Update File: target.py\r\n"
+        "*** Move to: renamed.py\r\n"
+        "*** End Patch"
+    )
+
+    result = json.loads(ft.patch_tool(mode="patch", patch=patch, task_id=task_id))
+
+    assert result["success"], result
+    assert result["files_modified"] == [str(source), str(destination)]
+    assert not source.exists()
+    assert destination.read_bytes() == original
+    assert (decoy / "target.py").read_text() == "DECOY_ORIGINAL\n"
+    assert not (decoy / "renamed.py").exists()
+
+
 @pytest.mark.platforms("posix")
 @pytest.mark.parametrize("header,safe_root,content,dest", [
     ("*** Delete File: local.yaml", False, "shared: true\n", None),
