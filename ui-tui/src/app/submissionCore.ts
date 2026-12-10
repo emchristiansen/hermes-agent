@@ -6,6 +6,7 @@ import type { QueueItem } from '../hooks/useQueue.js'
 import { t } from '../i18n/runtime.js'
 import { stageImagePath } from '../lib/imageAttachments.js'
 import { pendingInputOwner, savePendingInput } from '../lib/pendingInputs.js'
+import { markSessionPersisted } from '../lib/programResume.js'
 import type { Msg } from '../types.js'
 
 import { takePastes } from './pasteStore.js'
@@ -114,12 +115,6 @@ function prepareQueueItem(
   show: boolean
 ): void {
   item.preparedText ??= submitText
-
-  // Busy controls have no deduplication receipt: never replay after an ambiguous reply.
-  if (item.controlMethod) {
-    item.legacyAttempted = true
-  }
-
   item.attachments ??= opts.attachments?.map(attachment => ({ ...attachment }))
 
   if (opts.behindTurn) {
@@ -185,7 +180,24 @@ function settleControlReply(
     return true
   }
 
-  const control = r as PromptSubmitResponse & { delivered?: false; execution_generation?: number }
+  const control = r as PromptSubmitResponse & {
+    delivered?: false
+    execution_generation?: number
+    kept?: 'task_comment' | null
+  }
+
+  // Kept on the running card's task (``kept: 'task_comment'``): the task's next attempt reads it
+  // whatever became of this claim (ended, replaced). A fresh prompt would carry no claim binding,
+  // so it is settled as kept, never re-admitted.
+  if (control?.kept === 'task_comment') {
+    item.settle?.(true)
+
+    if (focused()) {
+      deps.sys(t('canonical.submit.correction', 'kept on its task'))
+    }
+
+    return true
+  }
 
   // Only a 'rejected' the owner marks undelivered (no live agent took it) becomes the next prompt. A
   // plain 'rejected' can follow delivery (a Codex steer whose ACK timed out): re-sending it would
@@ -285,12 +297,23 @@ function refreshExecutionStatus({ deps, focused, owner, sid }: AdmissionContext)
     })
 }
 
+// tui_gateway answers an inline turn's prompt.submit `streaming` only after it saved the session row
+// (methods_prompt.py _persist_session_row_for_submit): the TUI's proof that `--resume` finds it. Not proof:
+// an isolated compute-host turn (its child writes the row later), a queued prompt, a shared gateway's
+// admission receipt (no row attestation); those sessions report the bare launch until a resume shows history.
+function markSubmitPersisted(storedSid: null | string | undefined, r: null | PromptSubmitResponse | undefined): void {
+  if (r?.status === 'streaming' && !r.turn_isolation) {
+    markSessionPersisted(storedSid)
+  }
+}
+
 async function submitLegacy(
   item: QueueItem,
   sid: string,
   submitText: string,
   deps: SubmitPromptDeps,
-  focused: () => boolean
+  focused: () => boolean,
+  storedSid: null | string | undefined
 ): Promise<void> {
   if (focused()) {
     deps.sys(t('canonical.submit.legacyDelivery'))
@@ -311,6 +334,7 @@ async function submitLegacy(
     )
 
     item.settle?.(accepted)
+    markSubmitPersisted(storedSid, r)
 
     if (focused()) {
       if (r?.voice_stopped) {
@@ -360,8 +384,10 @@ export function submitPrompt(
     return deps.sys('session not ready yet')
   }
 
-  // An identityless write cannot be deduplicated, even after the owner upgrades.
-  if (opts.queueItem?.legacyAttempted) {
+  // An identityless prompt write cannot be deduplicated, even after the owner upgrades. A busy
+  // correction may be sent again (same generation, the owner still decides): at least once, a
+  // duplicate correction is acceptable, a stranded one is not.
+  if (opts.queueItem?.legacyAttempted && !opts.queueItem.controlMethod) {
     opts.queueItem.settle?.(false)
 
     if (focused()) {
@@ -457,6 +483,8 @@ export function submitPrompt(
           return
         }
 
+        markSubmitPersisted(destination.storedSid, r)
+
         if (item) {
           settleAdmissionReply(item, r, { deps, destination, focused, owner, sid })
         }
@@ -469,7 +497,7 @@ export function submitPrompt(
         const preAdmissionRefusal = e.code === 4094 || (e.code === 4000 && /submission_id/.test(e.message ?? ''))
 
         if (item && preAdmissionRefusal && !deps.gw.isCanonical && !item.attachments?.length) {
-          await submitLegacy(item, sid, submitText, deps, focused)
+          await submitLegacy(item, sid, submitText, deps, focused, destination.storedSid)
 
           return
         }

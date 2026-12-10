@@ -25,10 +25,18 @@ def external_worker_stderr_tail(path: Path) -> str:
     handed) only ever reported ``exit 1`` and the reporter had to guess the cause (#112729).
     Returns an empty string when nothing was captured.
     """
+    return worker_stderr_suffix(read_worker_stderr(path))
+
+
+def read_worker_stderr(path: Path) -> bytes:
     try:
-        text = path.read_text(encoding="utf-8-sig", errors="replace").strip()
+        return path.read_bytes()
     except OSError:
-        return ""
+        return b""
+
+
+def worker_stderr_suffix(stderr: bytes) -> str:
+    text = stderr.decode("utf-8-sig", errors="replace").strip()
     if not text:
         return ""
     tail = text[-_WORKER_STDERR_TAIL_CHARS:]

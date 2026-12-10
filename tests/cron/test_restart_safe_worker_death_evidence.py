@@ -52,9 +52,16 @@ def test_adopted_worker_failure_is_visible(tmp_path, monkeypatch, manual, death)
 
         monkeypatch.setattr(scheduler, "_wait_for_external_cron_worker_body", timeout_after_recovery)
     delivered = []
-    monkeypatch.setattr(
-        scheduler, "_deliver_result", lambda *a, **k: delivered.append(True)
-    )
+    # Fork (bc3494596d): the crash notice no longer calls _deliver_result (a queued notice goes through
+    # cron.delivery_queue.enqueue_result; a local lane sends nothing), so count the notice composer itself,
+    # the one door record_unknown_worker_outcome takes for every lane.
+    real_crash_notice = scheduler._deliver_crash_failure
+
+    def counted_crash_notice(*a, **k):
+        delivered.append(True)
+        return real_crash_notice(*a, **k)
+
+    monkeypatch.setattr(scheduler, "_deliver_crash_failure", counted_crash_notice)
     worker = tmp_path / "worker.py"
     worker.write_text(
         """

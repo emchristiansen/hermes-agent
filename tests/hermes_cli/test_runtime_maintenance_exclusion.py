@@ -50,8 +50,17 @@ def test_restore_refuses_live_authority_without_changing_data(tmp_path):
             await rpc(ws, 'prompt.submit', session_id=session, input_id='started', text='BLOCK_STARTED')
             assert await asyncio.to_thread(peer.blocked.wait, 25)
             await rpc(ws, 'prompt.submit', session_id=session, input_id='queued', text='FOLLOWER')
+            # The steering pass runs after the admission commits, so wait for the hand-off to land.
+            await async_wait_until(lambda: dict(rows()).get('queued') == 'terminal', timeout=30, interval=.05,
+                                   what='the follower to be handed to the running claim')
             before = rows()
-            assert dict(before) == {'warm': 'terminal', 'started': 'started', 'queued': 'queued'}
+            # Eric's rule (gateway/session_busy_ingress.py): every message to a busy session steers into its
+            # running turn, so the follower is already handed to the running claim (terminal, outcome
+            # ``steering``), not left ``queued`` behind it as upstream had it. It stays on disk, unsettled
+            # with its claim, which is what the exclusion must preserve.
+            assert dict(before) == {'warm': 'terminal', 'started': 'started', 'queued': 'terminal'}
+            with sqlite3.connect(f'file:{home / "state.db"}?mode=ro', uri=True) as db:
+                assert db.execute("SELECT outcome FROM session_admissions WHERE request_id='queued'").fetchone() == ('steering',)
             import hashlib
             bundle = [Path(str(home / 'state.db') + suffix) for suffix in ('', '-wal', '-shm')]
             hashes = {str(p): hashlib.sha256(p.read_bytes()).hexdigest() for p in bundle if p.exists()}
@@ -178,8 +187,8 @@ def test_recovery_output_exemption_excludes_canonical_activation(tmp_path):
     import pytest
     from gateway.runtime_ownership import ProfileOwnership
     from hermes_cli.session_recovery import recover_session_database, SessionRecoverySafetyError
-    from hermes_state import SessionDB
-    from hermes_state_runtime import begin_runtime_epoch, admit_session_input
+    from persistence_assembly import open_persistence, profile_scope
+    from tests.fixtures.storage_seed import seed_messages, seed_session
 
     source_home, target_home = tmp_path / 'source', tmp_path / 'target'
     source_home.mkdir()
@@ -188,12 +197,12 @@ def test_recovery_output_exemption_excludes_canonical_activation(tmp_path):
     owner = ProfileOwnership()
     owner.reserve([source_home, target_home])
     try:
-        with SessionDB(db_path=source) as db:
-            db.create_session('retained', 'cli')
-            db.append_message('retained', 'user', 'retained content')
-            epoch = begin_runtime_epoch(db, instance_id='source-owner')
-            admit_session_input(db, epoch=epoch, principal_id='fixture', session_id='retained',
-                                request_id='pending', payload={'text': 'must not execute in salvage'})
+        with open_persistence(profile_scope(home=source_home)) as store:
+            seed_session(store, 'retained', 'cli')
+            seed_messages(store, 'retained', {'role': 'user', 'content': 'retained content'})
+            epoch = store.runtime.begin_epoch(instance_id='source-owner')
+            store.admissions.admit(epoch=epoch, principal_id='fixture', session_id='retained',
+                                   request_id='pending', payload={'text': 'must not execute in salvage'})
         before = hashlib.sha256(source.read_bytes()).hexdigest()
         with pytest.raises(SessionRecoverySafetyError, match='maintenance refused'):
             recover_session_database(source, target_home / 'state.db')

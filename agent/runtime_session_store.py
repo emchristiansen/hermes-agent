@@ -16,7 +16,9 @@ from pathlib import Path
 import queue
 import sys
 import threading
+import time
 from hermes_dir_acl import make_user_dir
+from persistence.core.errors import StoreContention
 
 logger = logging.getLogger(__name__)
 
@@ -47,6 +49,22 @@ class WorkerPersistenceError(RuntimeError):
     pass
 
 
+class WorkerStoreContention(WorkerPersistenceError, StoreContention):
+    """The owner refused a ``worker.persist`` on writer contention (``error.data.cause == 'locked'``): its
+    write waited out the patience for the state.db writer (a storage stall, a long commit) and nothing was
+    written. A busy store, not a loss: ``is_lock_contention`` counts it, and the pending entry is resent
+    while the turn's lease authority lasts (``RuntimeSessionStore.bind_authority_deadline``)."""
+
+    def __init__(self, message):
+        StoreContention.__init__(self, message)
+
+
+# A pending entry the owner refused on writer contention is resent after this pause, doubling up to the
+# cap. Each resend already waits up to the owner's own write patience before it can be refused again,
+# so the pause only spaces refusals that come back quickly; the bound is the lease authority, not a count.
+_CONTENTION_RESEND_PAUSE_S, _CONTENTION_RESEND_PAUSE_MAX_S = 1.0, 8.0
+
+
 def _caller_summary(limit=8):
     """module:function:line of the frames above this store (its own frames skipped), never
     locals or argument values: best-effort callers swallow the guard's raise (#139029)."""
@@ -75,6 +93,39 @@ def call_off_event_loop(fn, *args, **kwargs):
     context = contextvars.copy_context()
     with ThreadPoolExecutor(max_workers=1, thread_name_prefix='worker-persist-off-loop') as pool:
         return pool.submit(context.run, fn, *args, **kwargs).result()
+
+
+# What the owner may spend answering a call beyond its receipt write's own lock patience: the claim
+# check, the executor hop and an event loop slowed by in-process compaction work.
+_OWNER_DISPATCH_MARGIN_S = 60.0
+
+
+def receipt_budget_s():
+    """How long a sent owner call waits for its reply before its outcome is unknown.
+
+    The owner answers ``worker.persist`` only after its receipt transaction, which may itself wait
+    ``StoreHolder._TRANSCRIPT_WRITE_PATIENCE_S`` for the write lock (``apply_worker_receipt``). A budget
+    inside that window abandons receipts the owner goes on to commit: the lost ACK becomes a sticky
+    ``worker_receipt_timeout`` and interrupts the turn even though every write landed.
+    """
+    # The patience moved with the legacy store's SessionDB to the SQLite holder (upstream v0.23.5).
+    from persistence.sqlite._holder import StoreHolder
+    return StoreHolder._TRANSCRIPT_WRITE_PATIENCE_S + _OWNER_DISPATCH_MARGIN_S
+
+
+# One dial's WebSocket upgrade deadline. A failed dial is retried within ``receipt_budget_s``.
+_OPEN_TIMEOUT_S = 5.0
+
+
+def _dial_failed_before_sending(exc):
+    """True for a dial failure that leaves the owner unreached or merely slow: an owner loop stalled
+    by in-process work answers discovery, identify and the upgrade late (a timeout), a restarting
+    owner refuses or drops the socket, and discovery may briefly find no ready owner. An owner's
+    explicit HTTP refusal (``InvalidStatus``) and a self-RPC are answers, not transport loss."""
+    from websockets.exceptions import InvalidMessage
+    if isinstance(exc, WorkerPersistenceError):
+        return str(exc) == 'owner_unavailable'
+    return isinstance(exc, (TimeoutError, OSError, InvalidMessage))
 
 
 class _OwnerLink:
@@ -155,9 +206,24 @@ class WorkerRPC:
         # The owner is loopback, like connect_gateway's peer: an inherited HTTPS_PROXY must not carry it.
         # No library keepalive: its pong deadline would run independently of (and could fail) a call
         # inside its receipt budget; that budget and the observed close are the liveness checks.
-        self.link = _OwnerLink(connect(url, subprotocols=protocols, open_timeout=5, close_timeout=1,
+        self.link = _OwnerLink(connect(url, subprotocols=protocols, open_timeout=_OPEN_TIMEOUT_S, close_timeout=1,
                                        max_size=8 * 1024 * 1024, proxy=None, ping_interval=None))
         return self.link
+
+    def _dial(self):
+        """``_connection``, redialed while the owner stays unreached. Nothing has been sent, so a
+        redial repeats no request; the patience matches a sent call's wait for its reply."""
+        deadline, pause = time.monotonic() + receipt_budget_s(), 0.25
+        while True:
+            try:
+                return self._connection()
+            except Exception as exc:  # health: allow BLE001 -- classified below; anything else re-raises
+                if not _dial_failed_before_sending(exc) or time.monotonic() + pause >= deadline:
+                    raise
+                logger.warning('owner unreachable before the request was sent (%s: %s); redialing',
+                               type(exc).__name__, exc)
+            time.sleep(pause)
+            pause = min(pause * 2, 2.0)
 
     def _drop(self):
         link, self.link = self.link, None
@@ -184,7 +250,7 @@ class WorkerRPC:
             request_id = self.request_id
             message = json.dumps({'jsonrpc': '2.0', 'id': request_id, 'method': method, 'params': params})
             try:
-                link = self._connection()
+                link = self._dial()
                 try:
                     link.send(request_id, message)
                 except ConnectionClosed:
@@ -192,15 +258,20 @@ class WorkerRPC:
                     # on entry, or the socket write failed): the owner closed the link after the idle
                     # check and never saw this request, so redial and send it once more.
                     self._drop()
-                    link = self._connection()
+                    link = self._dial()
                     link.send(request_id, message)
-                response = link.receive(20)
+                response = link.receive(receipt_budget_s())
             except BaseException:
                 # Outcome unknown once sent: surface the error and never resend; the next call redials.
                 self._drop()
                 raise
             if 'error' in response:
-                raise WorkerPersistenceError(response['error'].get('message', 'persistence_failed'))
+                error = response['error']
+                message = error.get('message', 'persistence_failed')
+                data = error.get('data')
+                if isinstance(data, dict) and data.get('cause') == 'locked':
+                    raise WorkerStoreContention(message)
+                raise WorkerPersistenceError(message)
             if method in ('worker.register', 'worker.adopt') and params.get('pid') == os.getpid():
                 global _worker_process
                 _worker_process = True
@@ -229,6 +300,11 @@ class RuntimeSessionStore(RuntimeSessionCompressionMixin, RuntimeSessionLifecycl
         self.max_bytes = max_bytes
         self.lock = threading.RLock()
         self.failure = None
+        # True while ``failure`` is the owner's writer-contention refusal of the pending entry.
+        self._failure_contended = False
+        # ``deadline()``: the last wall-clock instant a contended entry may be resent (the turn lease's
+        # authority), or None; unbound outside a turn, where contention fails the call as before.
+        self._authority_deadline = None
         self.path = Path(outbox_dir) / 'pending.json'
         make_user_dir(self.path.parent, mode=0o700, parents=True, exist_ok=True)
         if self.path.parent.is_symlink() or self.path.is_symlink():
@@ -302,7 +378,7 @@ class RuntimeSessionStore(RuntimeSessionCompressionMixin, RuntimeSessionLifecycl
             raise WorkerPersistenceError('outbox_closed')
         encoded = json.dumps(journal, ensure_ascii=True, allow_nan=False, separators=(',', ':')).encode()
         if len(encoded) > self.max_bytes:
-            self.failure = 'outbox_full'
+            self.failure, self._failure_contended = 'outbox_full', False
             raise WorkerPersistenceError(self.failure)
         from utils import atomic_write_bytes
         # Owner-only journal (the dir is 0700 too); the rename and its directory entry are durable.
@@ -312,8 +388,29 @@ class RuntimeSessionStore(RuntimeSessionCompressionMixin, RuntimeSessionLifecycl
         if session_id != self.scope['session_id']:
             raise WorkerPersistenceError('permission_denied')
 
+    def bind_authority_deadline(self, deadline):
+        """Bind ``deadline()`` (wall clock: the last instant a resend may start under the turn's lease) or
+        unbind it with None. While bound, a pending entry the owner refused on writer contention is resent,
+        not failed: nothing was written, and a resend of the same sequence resolves to one receipt."""
+        with self.lock:
+            self._authority_deadline = deadline
+
+    def release_authority_deadline(self, deadline):
+        """Unbind ``deadline`` if it is still the bound one (a later lease may have replaced it)."""
+        with self.lock:
+            if self._authority_deadline == deadline:
+                self._authority_deadline = None
+
+    def _may_resend_after(self, pause):
+        deadline = self._authority_deadline() if self._authority_deadline is not None else None
+        return deadline is not None and time.time() + pause < deadline
+
     def _apply(self, operation, payload):
         with self.lock:
+            if self.failure and self._failure_contended and self._repeats_pending(operation, payload):
+                # The caller retries the very request the owner refused on contention (the turn-lease
+                # wait, the lease refresh): resend that pending entry; its receipt is this call's answer.
+                return self.retry_pending()[0]
             if self.failure:
                 raise WorkerPersistenceError(self.failure)
             if self.journal['pending']:
@@ -325,18 +422,42 @@ class RuntimeSessionStore(RuntimeSessionCompressionMixin, RuntimeSessionLifecycl
             try:
                 self._save(candidate)
             except Exception as exc:
-                self.failure = str(exc)
+                self.failure, self._failure_contended = str(exc), False
                 raise
             self.journal = candidate
             return self.retry_pending()[0]
 
+    def _repeats_pending(self, operation, payload):
+        """True when the one pending entry is this exact request (as its journal copy was encoded)."""
+        pending = self.journal['pending']
+        if len(pending) != 1 or pending[0]['operation'] != operation:
+            return False
+        try:
+            return pending[0]['payload'] == json.loads(json.dumps(payload, allow_nan=False))
+        except (TypeError, ValueError):
+            return False
+
     def retry_pending(self):
+        """Send every pending entry in order. A refusal on writer contention is a busy owner, not a loss:
+        while the lease authority is bound and lasts, the same entry is resent after a pause (nothing was
+        written, and its sequence would resolve a second send to the first receipt anyway)."""
         with self.lock:
             results = []
+            pause = _CONTENTION_RESEND_PAUSE_S
             try:
                 while self.journal['pending']:
                     entry = self.journal['pending'][0]
-                    result = self.rpc('worker.persist', **self.scope, **entry)
+                    try:
+                        result = self.rpc('worker.persist', **self.scope, **entry)
+                    except WorkerStoreContention:
+                        if not self._may_resend_after(pause):
+                            raise
+                        logger.warning('worker.persist %s refused on owner writer contention; resending '
+                                       'within the turn lease in %.1fs', entry['operation'], pause)
+                        time.sleep(pause)
+                        pause = min(pause * 2, _CONTENTION_RESEND_PAUSE_MAX_S)
+                        continue
+                    pause = _CONTENTION_RESEND_PAUSE_S
                     candidate = dict(self.journal, pending=self.journal['pending'][1:])
                     candidate = self._compression_receipt_journal(candidate, result)
                     self._save(candidate)
@@ -344,9 +465,9 @@ class RuntimeSessionStore(RuntimeSessionCompressionMixin, RuntimeSessionLifecycl
                     self.journal = candidate
                     results.append(result)
             except Exception as exc:
-                self.failure = str(exc)
+                self.failure, self._failure_contended = str(exc), isinstance(exc, WorkerStoreContention)
                 raise
-            self.failure = None
+            self.failure, self._failure_contended = None, False
             return results
 
     def adopt(self, epoch):
@@ -356,7 +477,7 @@ class RuntimeSessionStore(RuntimeSessionCompressionMixin, RuntimeSessionLifecycl
             self._save(candidate)
             self.scope = candidate['scope']
             self.journal = candidate
-            self.failure = None
+            self.failure, self._failure_contended = None, False
 
     def append_messages_batch(self, session_id, messages, compression_lock_holder=None,
                               turn_lease_holder=None, chunk_rows=None, turn_lease_ttl_seconds=300.0):
@@ -378,10 +499,14 @@ class RuntimeSessionStore(RuntimeSessionCompressionMixin, RuntimeSessionLifecycl
             wait_seconds=1800.0, poll_interval_seconds=1.0, on_wait=None,
             wait_notice_interval_seconds=15.0, should_abort=None, acquire_patience_s=0.5,
             on_contended=None):
-        # Reuse only the local polling orchestrator, not the SQLite mixin surface. Same signature
+        # Reuse only the shared polling orchestrator over this store's RPC try. Same signature
         # as the owner's (``on_contended``: a busy-database notice; the RPC try never raises it).
-        from hermes_state_compression import SessionCompressionMixin
-        return SessionCompressionMixin.acquire_session_turn_lease(self, session_id, holder,
+        from types import SimpleNamespace
+        from persistence.authority.coordination import acquire_turn_lease_waiting
+        attempts = SimpleNamespace(try_acquire_turn_lease=lambda *, session_id, holder, ttl_seconds, patience_s:
+                                   self.try_acquire_session_turn_lease(session_id, holder, ttl_seconds=ttl_seconds,
+                                                                       patience_s=patience_s))
+        return acquire_turn_lease_waiting(attempts, session_id=session_id, holder=holder,
             ttl_seconds=ttl_seconds, wait_seconds=wait_seconds,
             poll_interval_seconds=poll_interval_seconds, on_wait=on_wait,
             wait_notice_interval_seconds=wait_notice_interval_seconds,
@@ -457,8 +582,8 @@ class RuntimeSessionStore(RuntimeSessionCompressionMixin, RuntimeSessionLifecycl
         return self._session_number(session_id, 'compression_recovery_deadline', float, 0.0)
 
     def get_session_model_config_value(self, session_id, key, default=None):
-        from hermes_state_sessions import _parse_model_config
-        return _parse_model_config(self.get_session(session_id).get('model_config')).get(key, default)
+        from persistence.conversation.sessions import parse_model_config
+        return parse_model_config(self.get_session(session_id).get('model_config')).get(key, default)
 
     def update_conversation_model_config_value(self, session_id, key, update):
         # A worker owns exactly its session row, so the read-modify-write is that row's; the owner applies

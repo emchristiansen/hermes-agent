@@ -15,7 +15,7 @@ import time
 WORKTREE = os.environ["HERMES_WORKTREE"]
 sys.path.insert(0, WORKTREE)
 import tools.process_registry as pr
-pr._SYSTEMD_SCOPE_AVAILABLE = False
+pr._systemd_run_user_scope_available = lambda env=None: False
 from tools.process_registry import process_registry
 import tools.async_delegation as ad
 from run_agent import AIAgent

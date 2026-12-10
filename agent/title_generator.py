@@ -20,7 +20,7 @@ from typing import Any, Callable, Optional
 from agent.auxiliary_client import call_llm
 from agent.context_compressor import LEGACY_SUMMARY_PREFIX
 from agent.delegation_context import is_dispatcher_owned_worker_context
-from agent.message_content import flatten_message_text
+from session_rules.turns import flatten_message_text
 
 logger = logging.getLogger(__name__)
 
@@ -28,6 +28,15 @@ logger = logging.getLogger(__name__)
 # so a process that reads the ledger right before exit (``-z --usage-file``) must be able to join
 # them (bounded) instead of racing the write (#112848).
 _UPGRADE_THREADS: weakref.WeakSet[threading.Thread] = weakref.WeakSet()
+# The store (SessionDB file) each upgrade writes, recorded when ``maybe_auto_title`` builds it: a profile that
+# unserves waits for the upgrades writing a store under ITS home, and only for those (A3-SH-TITLE-02).
+_UPGRADE_STORES: "weakref.WeakKeyDictionary[threading.Thread, str]" = weakref.WeakKeyDictionary()
+# Homes a profile retirement closed to new upgrades (A3-SH-TITLE-02). The retirement fences a home once it found no live upgrade
+# writing under it, then closes that home's stores and releases it. A deferred upgrade handed over afterwards (its turn was not
+# one the retirement joined) is then refused instead of started. Registration and the fence take the same lock, so an upgrade
+# is either seen by the retirement's read or refused.
+_FENCED_HOMES: set = set()
+_REGISTRATION_LOCK = threading.Lock()
 
 
 def wait_for_title_upgrades(timeout: float = 10.0) -> None:
@@ -35,6 +44,110 @@ def wait_for_title_upgrades(timeout: float = 10.0) -> None:
     deadline = time.monotonic() + timeout
     for thread in list(_UPGRADE_THREADS):
         thread.join(max(0.0, deadline - time.monotonic()))
+
+
+def join_title_upgrades(timeout: float) -> int:
+    """Bounded join of the started upgrade threads; returns how many are STILL alive (never raises).
+
+    A completed turn hands its model-title upgrade to one of these threads, which keeps that turn's
+    SessionDB and persists the title when its model call returns, after the turn itself retired. The
+    gateway's shutdown close gate counts the survivors as live writers (A3-SH-TITLE-01): closing the
+    store and releasing its profile under one lets the late title write reopen a store another process
+    owns. A registered thread not started yet (``start_title_upgrade`` adds before it starts) counts
+    as live and is not joined."""
+    deadline = time.monotonic() + max(0.0, timeout)
+    live = 0
+    for thread in list(_UPGRADE_THREADS):
+        if thread.ident is not None:
+            thread.join(max(0.0, deadline - time.monotonic()))
+        if thread.ident is None or thread.is_alive():
+            live += 1
+    return live
+
+
+def _registered_upgrades() -> list:
+    """Copy of ``_UPGRADE_THREADS``. A registration on another thread can change the set during the copy
+    (RuntimeError), so the copy is retried."""
+    for _ in range(50):
+        try:
+            return list(_UPGRADE_THREADS)
+        except RuntimeError:
+            time.sleep(0.001)
+    return list(_UPGRADE_THREADS)
+
+
+def _store_path(session_db, persistence: Any = None) -> Optional[str]:
+    """The store (``state.db``) an upgrade writes, or None. *persistence* (a ``persistence_assembly`` handle) names
+    it by its scope's profile folder; otherwise *session_db* does: a legacy SessionDB by ``db_path`` (the registry
+    hands out a handle that wraps it as ``_db``), the ``hermes_state.SessionDB`` stand-in by the profile scope it
+    opened (``_target``)."""
+    for holder in (persistence, getattr(session_db, "_db", session_db)):
+        if holder is None:
+            continue
+        path = getattr(holder, "db_path", None)
+        if path is not None:
+            return os.fspath(path)
+        profile_dir = getattr(getattr(holder, "scope", None) or getattr(holder, "_target", None), "profile_dir", None)
+        if profile_dir is not None:
+            return os.path.join(os.fspath(profile_dir), "state.db")
+    return None
+
+
+def _is_under(path: str, root: str) -> bool:
+    """True when *path* is *root* or lives inside it. Both are resolved and normcased, as ``close_all_under`` does."""
+    key = os.path.normcase(os.path.realpath(path))
+    return key == root or key.startswith(root + os.sep)
+
+
+def _holds(thread, root: str) -> bool:
+    """True when *thread* may write a store under *root*: its recorded store lives there, or none was recorded."""
+    store = _UPGRADE_STORES.get(thread)
+    return store is None or _is_under(store, root)
+
+
+def join_title_upgrades_under(home, timeout: float, *, fence: bool = False, still_current: Optional[Callable[[], bool]] = None) -> int:
+    """Per-home form of ``join_title_upgrades`` (A3-SH-TITLE-02): a bounded join of the registered upgrades that
+    write a store under *home*. Returns how many are STILL live.
+
+    A profile that unserves closes every store under its home (``close_all_under``) and releases its reservation.
+    An upgrade still writing one of those stores would then reopen it and write it under the next owner's lock, so
+    while it is live the profile keeps both. An upgrade writing another profile's store does not hold this home.
+    A registered upgrade whose store was not recorded cannot be excluded from any home, so it counts here too.
+    ``start_title_upgrade`` registers an upgrade just before starting it. Within the deadline, an upgrade that is
+    still unstarted is waited for until it starts and is then joined; if it does not start in time it counts as live.
+    The turn that hands an upgrade over registers it before the turn retires, so a read made after the home's
+    turns retired sees every upgrade they started. With ``fence``, a read of zero also fences the home, under the
+    registration lock, after re-reading there: from then on ``start_title_upgrade`` refuses an upgrade writing under it
+    (one handed over by a turn the caller did not join), until ``unfence_title_home``; a False ``still_current()`` withholds it."""
+    root = os.path.normcase(os.path.realpath(os.fspath(home)))
+    deadline = time.monotonic() + max(0.0, timeout)
+    live = 0
+    for thread in _registered_upgrades():
+        if not _holds(thread, root):
+            continue
+        while thread.ident is None and thread in _UPGRADE_THREADS and time.monotonic() < deadline:
+            time.sleep(0.005)
+        if thread not in _UPGRADE_THREADS and thread.ident is None:
+            continue  # its start failed and unregistered it: it never runs
+        if thread.ident is not None:
+            thread.join(max(0.0, deadline - time.monotonic()))
+        if thread.ident is None or thread.is_alive():
+            live += 1
+    if fence and live == 0:
+        with _REGISTRATION_LOCK:  # no registration runs meanwhile: this re-read is exact
+            pending = [t for t in _registered_upgrades() if _holds(t, root) and (t.ident is None or t.is_alive())]
+            if pending:
+                return len(pending)
+            if still_current is None or still_current():  # else a serve began a new generation meanwhile
+                _FENCED_HOMES.add(root)
+    return live
+
+
+def unfence_title_home(home) -> None:
+    """Lift the registration fence of *home* (it is served again): its new turns' upgrades start normally."""
+    root = os.path.normcase(os.path.realpath(os.fspath(home)))
+    with _REGISTRATION_LOCK:
+        _FENCED_HOMES.discard(root)
 
 # (task_name, exception) -> None; surfaces auxiliary failures so silent drops don't pile up as NULL titles.
 FailureCallback = Callable[[str, BaseException], None]
@@ -265,8 +378,18 @@ def start_title_upgrade(upgrade: Optional[threading.Thread]) -> None:
     """Start a (deferred) title upgrade thread; joinable via ``wait_for_title_upgrades`` only once started."""
     if upgrade is None or upgrade.ident is not None:
         return
-    _UPGRADE_THREADS.add(upgrade)
-    upgrade.start()
+    store = _UPGRADE_STORES.get(upgrade)
+    with _REGISTRATION_LOCK:
+        if store is not None and any(_is_under(store, root) for root in _FENCED_HOMES):
+            # Its profile retired and is closing or has released its store (A3-SH-TITLE-02): the instant title stands.
+            logger.debug("Auto-title upgrade not started: the profile of %s was retired", store)
+            return
+        _UPGRADE_THREADS.add(upgrade)
+    try:
+        upgrade.start()
+    except BaseException:
+        _UPGRADE_THREADS.discard(upgrade)  # it never runs, so it is no writer to wait for
+        raise
 
 
 def strip_control_wrappers(text: str) -> str:
@@ -322,7 +445,7 @@ def _summarize_user_message(user_message: str) -> str:
         return ""
     described = None
     try:
-        from agent.skill_commands import describe_skill_invocation
+        from session_rules.turns import describe_skill_invocation
         described = describe_skill_invocation(user_message)
     except Exception:
         logger.debug("Skill-scaffolding summary failed; titling raw", exc_info=True)
@@ -667,6 +790,10 @@ def generate_title(
         message = response.choices[0].message
         raw_title = _extract_title_text(message.content or "") or _title_from_reasoning(message)
         title = _clean_title(raw_title, user_snippet)
+        if title is None and getattr(response.choices[0], "finish_reason", None) == "length":
+            # e.g. thinking spent the output budget, or the cut left only text cleanup drops ("...");
+            # without this the derived title just stays, unlogged.
+            logger.warning("Title generation ended with finish_reason=length before returning a usable title")
         # Answer-shaped output guard: titling is a 3-7 word task, so a title with many words is a model that
         # ignored the task and answered the user's message instead ("I don't have context on X — that's not
         # something I recognize..."). Truncating would store half an assistant blob as the session title,
@@ -698,9 +825,12 @@ def generate_title(
         return None
 
 
-def _has_upgraded_title(session_db, session_id: str) -> bool:
+def _has_upgraded_title(session_db, session_id: str, *, persistence=None) -> bool:
     """True when the session already carries an ``llm``/``user`` title (or the check fails)."""
     try:
+        if persistence is not None:
+            from persistence.conversation.sessions import TitleSource
+            return persistence.sessions.get_title_source(session_id) not in (None, TitleSource.DERIVED)
         source_fn = getattr(session_db, "get_session_title_source", None)
         if source_fn is not None:
             return source_fn(session_id) not in (None, "derived")
@@ -709,7 +839,7 @@ def _has_upgraded_title(session_db, session_id: str) -> bool:
         return True
 
 
-def _persist_session_title(session_db, session_id, title, *, source, dedupe=True):
+def _persist_session_title(session_db, session_id, title, *, source, dedupe=True, persistence=None):
     """Persist at *source* authority via ``set_auto_title`` (precedence check + write in one
     transaction, so a manual ``/title`` is never overwritten); None when a higher authority held the row.
     ``ValueError`` = unique-title index collision → append ``#N`` via ``get_next_title_in_lineage``;
@@ -719,7 +849,13 @@ def _persist_session_title(session_db, session_id, title, *, source, dedupe=True
     ``ValueError`` means the name is taken by an unrelated session (the unique-title index); rather than
     leave the session untitled (#50537), append a ``#N`` suffix via ``get_next_title_in_lineage``.
     """
-    auto_fn = getattr(session_db, "set_auto_title", None)
+    if persistence is not None:
+        from persistence.conversation.sessions import TitleSource
+
+        def auto_fn(sid, candidate, *, source):
+            return persistence.sessions.set_auto_title(sid, candidate, source=TitleSource(source))
+    else:
+        auto_fn = getattr(session_db, "set_auto_title", None)
 
     def _set(candidate):
         if auto_fn is not None:
@@ -737,20 +873,23 @@ def _persist_session_title(session_db, session_id, title, *, source, dedupe=True
     try:
         return _set(title)
     except ValueError:
-        next_title_fn = getattr(session_db, "get_next_title_in_lineage", None)
+        next_title_fn = (persistence.sessions.next_title_in_lineage if persistence is not None
+                         else getattr(session_db, "get_next_title_in_lineage", None))
         deduped = next_title_fn(title) if dedupe and next_title_fn is not None else None
         if not deduped or deduped == title:
             raise
         return _set(deduped)
 
 
-def apply_subagent_title(session_db, session_id: str, goal: str) -> Optional[str]:
+def apply_subagent_title(session_db, session_id: str, goal: str, *, persistence=None) -> Optional[str]:
     """Title a delegate run ``Subagent: <goal's first line>`` at ``derived`` authority. No model call:
     runs fan out in bulk, and the prefix alone is what tells them apart from conversations wherever
     ``sessions.show_subagents`` lists them (#97202). Collisions get ``#N``. Never raises."""
     try:
         derived = derive_title(goal) if is_titleable_user_message(goal) else None
-        return _persist_session_title(session_db, session_id, f"Subagent: {derived}", source="derived") if derived else None
+        return _persist_session_title(
+            session_db, session_id, f"Subagent: {derived}", source="derived", persistence=persistence,
+        ) if derived else None
     except Exception:
         logger.debug("Subagent title failed for %s", session_id, exc_info=True)
         return None
@@ -758,7 +897,7 @@ def apply_subagent_title(session_db, session_id: str, goal: str) -> Optional[str
 
 def apply_instant_title(
     session_db, session_id: str, user_message: str, title_callback: Optional[TitleCallback] = None,
-    title_preview: str | None = None,
+    title_preview: str | None = None, *, persistence=None,
 ) -> Optional[str]:
     """Write the derived title inline. Returns it, or None (no usable text, or a ``derived``+ title exists). Never raises.
 
@@ -768,7 +907,9 @@ def apply_instant_title(
         return None
     try:
         title = derive_title(user_message, title_preview) if is_titleable_user_message(user_message) else None
-        persisted = _persist_session_title(session_db, session_id, title, source="derived", dedupe=False) if title else None
+        persisted = _persist_session_title(
+            session_db, session_id, title, source="derived", dedupe=False, persistence=persistence,
+        ) if title else None
         if persisted:
             _notify_title(title_callback, persisted, "derived", "Instant-title")
         return persisted
@@ -786,13 +927,15 @@ def auto_title_session(
     title_callback: Optional[TitleCallback] = None,
     runtime_validator: Optional[RuntimeValidator] = None,
     title_preview: str | None = None,
+    *,
+    persistence=None,
 ) -> None:
     """Generate and store the model title (daemon-thread target); skips sessions already carrying an
     ``llm``/``user`` title (a ``derived`` one is expected — upgrading it is the point). Never lets an
     exception escape (the threading excepthook would spray a traceback into the terminal); the canonical
     trigger is the post-``hermes update`` window where lazy imports read NEW source against OLD modules."""
     try:
-        if not session_db or not session_id or _has_upgraded_title(session_db, session_id):
+        if not session_db or not session_id or _has_upgraded_title(session_db, session_id, persistence=persistence):
             return
         # This thread starts AFTER the turn's ambient context was reset; republish it so the call carries
         # the same Portal ``conversation=`` tag (root-of-lineage) and bills usage to this session.
@@ -800,11 +943,12 @@ def auto_title_session(
         from agent.portal_tags import set_conversation_context
         conversation_id = session_id
         with suppress(Exception):
-            conversation_id = session_db.get_conversation_root(session_id) or session_id
+            conversation_id = (persistence.lineage.conversation_root(session_id) if persistence is not None
+                               else session_db.get_conversation_root(session_id)) or session_id
         set_conversation_context(conversation_id)
         # Same for the accounting context, so the title call's token usage is recorded against this session
         # (task='title_generation', #23270).
-        set_accounting_context(session_db, session_id)
+        set_accounting_context(session_db, session_id, persistence=persistence)
         title, source = generate_title(
             user_message, failure_callback=failure_callback, main_runtime=main_runtime,
             runtime_validator=runtime_validator, title_preview=title_preview,
@@ -816,7 +960,7 @@ def auto_title_session(
         if not title:
             return
         try:
-            persisted = _persist_session_title(session_db, session_id, title, source=source)
+            persisted = _persist_session_title(session_db, session_id, title, source=source, persistence=persistence)
         except Exception as e:
             logger.debug("Failed to set auto-generated title: %s", e)
             return
@@ -830,6 +974,14 @@ def auto_title_session(
         _report_failure(failure_callback, e, "Auto-title")
 
 
+def _upgrade_holding_store(hold, *args, **kwargs) -> None:
+    """``auto_title_session`` while ``hold``, the thread's own reference on the store it writes, keeps it open."""
+    try:
+        auto_title_session(*args, **kwargs)
+    finally:
+        hold.close()
+
+
 def _is_real_user_turn(message: Any) -> bool:
     """A question a person actually asked (Hermes persists machinery under ``role="user"``)."""
     if not isinstance(message, dict) or message.get("role") != "user":
@@ -838,9 +990,9 @@ def _is_real_user_turn(message: Any) -> bool:
     return is_titleable_user_message(content if isinstance(content, str) else flatten_message_text(content))
 
 
-def _session_is_untitled(session_db, session_id: str) -> bool:
+def _session_is_untitled(session_db, session_id: str, *, persistence=None) -> bool:
     """No title of any provenance; False when it can't tell (no model call per turn for an unreadable title)."""
-    getter = getattr(session_db, "get_session_title", None)
+    getter = persistence.sessions.get_title if persistence is not None else getattr(session_db, "get_session_title", None)
     try:
         return callable(getter) and not str(getter(session_id) or "").strip()
     except Exception:
@@ -856,13 +1008,13 @@ def _kanban_task_title() -> Optional[str]:
         return None
     try:
         from hermes_cli import kanban_db, kanban_db_connect
-        from hermes_state import SessionDB
+        from persistence.conversation.sessions import MAX_TITLE_LENGTH
         with kanban_db_connect.connect_closing() as conn:
             task = kanban_db.get_task(conn, task_id)
         title = " ".join((task.title or "").split()) if task is not None else ""
         # Cards have no length cap; the title store rejects past MAX_TITLE_LENGTH (and the ``#N``
         # retry suffix needs room), which would leave the worker nameless.
-        cap = SessionDB.MAX_TITLE_LENGTH - 4
+        cap = MAX_TITLE_LENGTH - 4
         if len(title) > cap:
             title = title[: cap - 1].rstrip() + "…"
     except Exception:
@@ -881,6 +1033,8 @@ def maybe_auto_title(
     title_callback: Optional[TitleCallback] = None,
     runtime_validator: Optional[RuntimeValidator] = None,
     title_preview: str | None = None,
+    *,
+    persistence=None,
 ) -> Optional[threading.Thread]:
     """Instant inline title, then a daemon-thread upgrade. Call at the START of a turn, before the model.
 
@@ -895,8 +1049,8 @@ def maybe_auto_title(
     # placeholder gets turns 2-3, so a failing title model costs at most three calls, not one per turn.
     user_msg_count = sum(1 for m in (conversation_history or []) if _is_real_user_turn(m))
     if user_msg_count > 1 and (
-        _has_upgraded_title(session_db, session_id)
-        or (user_msg_count > 3 and not _session_is_untitled(session_db, session_id))
+        _has_upgraded_title(session_db, session_id, persistence=persistence)
+        or (user_msg_count > 3 and not _session_is_untitled(session_db, session_id, persistence=persistence))
     ):
         return None
     kanban_title = _kanban_task_title()
@@ -905,7 +1059,7 @@ def maybe_auto_title(
         # only competes with the worker for capacity (#111166). Final (``llm``) authority: nothing
         # upgrades it later, and a manual ``/title`` still wins inside ``set_auto_title``.
         with suppress(Exception):
-            persisted = _persist_session_title(session_db, session_id, kanban_title, source="llm")
+            persisted = _persist_session_title(session_db, session_id, kanban_title, source="llm", persistence=persistence)
             if persisted:
                 _notify_title(title_callback, persisted, "llm", "Kanban task title")
         return None
@@ -914,7 +1068,8 @@ def maybe_auto_title(
     if not _auto_title_enabled():  # config read after the cheap guards so the file isn't touched every turn
         logger.debug("Auto-title skipped: auxiliary.title_generation.enabled=false")
         return None
-    apply_instant_title(session_db, session_id, user_message, title_callback, title_preview=title_preview)
+    apply_instant_title(session_db, session_id, user_message, title_callback, title_preview=title_preview,
+                        persistence=persistence)
     if not _model_title_upgrade_enabled():
         logger.debug("Instant title persisted; model upgrade disabled by auxiliary.title_generation.model_upgrade_enabled=false")
         return None
@@ -926,11 +1081,21 @@ def maybe_auto_title(
                           runtime_validator=runtime_validator)
     if isinstance(title_preview, str) and title_preview.strip():
         upgrade_kwargs["title_preview"] = title_preview
-    upgrade = spawn_context_thread(
-        auto_title_session, name="auto-title",
-        args=(session_db, session_id, user_message),
-        kwargs=upgrade_kwargs,
-    )
+    target, args = auto_title_session, (session_db, session_id, user_message)
+    if persistence is not None:
+        # The caller may close its handle while the model is still answering: the thread writes through its own
+        # reference, which keeps the profile's store open until the title is written (released when the thread ends,
+        # or when a thread that never started is collected).
+        from persistence_assembly import open_persistence
+        hold = open_persistence(persistence.scope)
+        upgrade_kwargs["persistence"] = hold
+        target, args = _upgrade_holding_store, (hold, *args)
+    upgrade = spawn_context_thread(target, name="auto-title", args=args, kwargs=upgrade_kwargs)
+    if persistence is not None:
+        weakref.finalize(upgrade, hold.close)
+    store = _store_path(session_db, persistence)
+    if store is not None:
+        _UPGRADE_STORES[upgrade] = store  # before any registration, deferred or not
     if title_upgrade_must_wait_for_turn(main_runtime):
         logger.debug("Auto-title upgrade deferred past the turn: shares the self-hosted endpoint with the main request")
         return upgrade

@@ -87,14 +87,14 @@ async def _followup_while_running(monkeypatch, event, marker, *, fail_admit=Fals
     await async_wait_until(agent_ready.is_set, what="the running agent")
     if fail_admit:
         async def deny(authority, event):
-            from hermes_state_runtime import RuntimeStoreError
-            raise RuntimeStoreError("admission_conflict")
+            from persistence.core.errors import AuthorityRefusal
+            raise AuthorityRefusal("admission_conflict")
 
         monkeypatch.setattr("gateway.session_ingress.admit_message", deny)
-    from hermes_state_runtime import RuntimeStoreError
+    from persistence.core.errors import AuthorityRefusal
     try:
         await adapter.handle_message(event)
-    except RuntimeStoreError as exc:  # the refusal surfaces to the caller, as on main
+    except AuthorityRefusal as exc:  # the refusal surfaces to the caller, as on main
         if not fail_admit:
             raise
         sent.append(exc.reason)
@@ -130,7 +130,8 @@ async def test_send_during_a_running_turn_is_admitted_once(monkeypatch, tmp_path
     event, marker, interrupt_text = make(tmp_path)
     followups, interrupt, _ = await _followup_while_running(monkeypatch, event, marker)
     assert len(followups) == 1 and marker in followups[0], followups
-    assert interrupt == interrupt_text
+    # Every message steers (Eric, 2026-11-04): a send to a busy session never interrupts its turn.
+    assert interrupt is None
 
 
 @pytest.mark.asyncio

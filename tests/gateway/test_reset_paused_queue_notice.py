@@ -1,9 +1,11 @@
-"""/new on a chat paused on a lost turn says what it leaves behind, and the way back works (#145177).
+"""/new after a gateway restart mid-turn leaves nothing behind (upstream #145177 in the fork).
 
-A gateway restart mid-turn fences the turn ``unknown`` and pauses the chat's queue; messages sent
-while paused stay saved behind it. ``/new`` moves the chat to a fresh conversation and keeps those
-messages saved on the old one (test_native_pause_notice pins that), so the reset reply has to say
-how many were left and how to run them: ``/resume`` the old conversation, then ``/discard``.
+Upstream fences the lost turn ``unknown`` and pauses the chat's queue, and ``/new`` names the messages
+saved behind it. The fork never pauses this chat: the lost turn reached no tool step, so the next owner
+queues it again and runs it (lost-turn redelivery, "msg-retry"; gateway/session_message_redelivery.py),
+and later messages are claimed past any ``unknown`` head (persistence/sqlite/authority/_admission_store
+claim_session_input; test_native_pause_notice pins both). So nothing is saved behind, and the reset
+reply says nothing extra.
 """
 from contextlib import closing
 from http.server import ThreadingHTTPServer
@@ -26,7 +28,7 @@ LEFT_MARKER = 'still saved on the previous conversation'
 @pytest.mark.skipif(importlib.machinery.PathFinder.find_spec("telegram") is None,
                     reason="python-telegram-bot not installed (on-demand extra)")
 @pytest.mark.platforms("linux")
-def test_new_on_a_paused_chat_names_the_saved_messages_and_resume_discard_runs_them(tmp_path):
+def test_new_after_a_restart_mid_turn_leaves_nothing_saved_behind(tmp_path):
     root = Path(__file__).resolve().parents[2]
     home, user = tmp_path / 'state', tmp_path / 'user'
     home.mkdir(mode=0o700)
@@ -87,30 +89,11 @@ def test_new_on_a_paused_chat_names_the_saved_messages_and_resume_discard_runs_t
             assert proc.wait(timeout=10) == -9
         model.release.set()
         with daemon(root, home, env, barrier=False) as (proc, _desc):
-            wait_for(lambda: rows()['BLOCK_STARTED']['status'] == 'unknown', diagnostic)
-            paused = rows()['BLOCK_STARTED']['session']
-            send('AFTER_CRASH_ONE', 'queued')
-            send('AFTER_CRASH_TWO', 'queued')
-            before = len(bot.sent)
-            push('/new')
-            wait_for(lambda: any('Confirm /new' in t for t in sent_texts()[before:]), diagnostic)
-            push('/approve')
-            wait_for(lambda: any('Session reset' in t or 'New session' in t for t in sent_texts()[before:]),
-                     diagnostic)
-            reset_reply = next(t for t in sent_texts()[before:] if 'Session reset' in t or 'New session' in t)
-            # The reset reply names what it left behind and the way back.
-            assert LEFT_MARKER in reset_reply and '2 message' in reset_reply, reset_reply
-            assert f'/resume {paused}' in reset_reply and '/discard' in reset_reply, reset_reply
-            assert rows()['AFTER_CRASH_ONE']['status'] == 'queued'
-            # Control: the fresh conversation answers, and a /new with nothing paused says nothing extra.
-            send('AFTER_RESET', 'terminal')
-            # The way back the reply names works from the chat: resume, discard, and the saved run.
-            push(f'/resume {paused}')
-            wait_for(lambda: any('Resumed' in t or 'resumed' in t for t in sent_texts()), diagnostic)
-            push('/discard')
-            wait_for(lambda: rows()['AFTER_CRASH_TWO']['status'] == 'terminal', diagnostic)
+            wait_for(lambda: rows()['BLOCK_STARTED']['status'] == 'terminal', diagnostic)
+            wait_for(lambda: any('RECOVERY_ACK_BLOCK_STARTED' in t for t in sent_texts()), diagnostic)
+            send('AFTER_CRASH_ONE', 'terminal')
+            send('AFTER_CRASH_TWO', 'terminal')
             wait_for(lambda: any('RECOVERY_ACK_AFTER_CRASH_TWO' in t for t in sent_texts()), diagnostic)
-            assert rows()['BLOCK_STARTED']['status'] != 'unknown'
             before = len(bot.sent)
             push('/new')
             wait_for(lambda: any('Confirm /new' in t or 'Session reset' in t or 'New session' in t
@@ -120,6 +103,10 @@ def test_new_on_a_paused_chat_names_the_saved_messages_and_resume_discard_runs_t
             wait_for(lambda: any('Session reset' in t or 'New session' in t for t in sent_texts()[before:]),
                      diagnostic)
             assert not any(LEFT_MARKER in t for t in sent_texts()[before:]), sent_texts()[before:]
+            # The fresh conversation answers.
+            send('AFTER_RESET', 'terminal')
+            wait_for(lambda: any('RECOVERY_ACK_AFTER_RESET' in t for t in sent_texts()), diagnostic)
+            assert rows()['AFTER_RESET']['session'] != rows()['AFTER_CRASH_TWO']['session']
     finally:
         model.release.set()
         for peer in (model, bot):

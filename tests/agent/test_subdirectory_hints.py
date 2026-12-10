@@ -172,14 +172,16 @@ class TestSubdirectoryHintTracker:
         pb_mod = sys.modules[sh_mod._read_text_with_timeout.__module__]
         monkeypatch.setattr(pb_mod, "_get_context_file_read_timeout", lambda: 0.05)
 
-        original_read_text = Path.read_text
+        # The reader opens the file with ``Path.open`` (it passes ``newline``, which ``read_text`` takes only
+        # from Python 3.13; fork f58ed1f7e0, home guidance), so the slow read is the open.
+        original_open = Path.open
 
-        def slow_read_text(self, *args, **kwargs):
+        def slow_open(self, *args, **kwargs):
             if self.name.lower() == "agents.md" and self.parent == backend:
                 time.sleep(0.6)
-            return original_read_text(self, *args, **kwargs)
+            return original_open(self, *args, **kwargs)
 
-        monkeypatch.setattr(Path, "read_text", slow_read_text)
+        monkeypatch.setattr(Path, "open", slow_open)
 
         tracker = SubdirectoryHintTracker(working_dir=str(project))
         start = time.monotonic()

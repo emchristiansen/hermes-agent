@@ -12,6 +12,7 @@ import threading
 
 import pytest
 
+from agent.runtime_session_store import receipt_budget_s
 from tests.gateway.fixtures.local_recovery_probe import daemon, rpc, websocket
 from tests.gateway.test_worker_agent_execution import Model
 
@@ -41,9 +42,9 @@ def test_rotated_agent_survives_owner_kill_and_explicit_adoption(tmp_path):
             assert 'result' in response, response
             return response['result']['session_id']
     worker = None
-    def wait_file(path):
+    def wait_file(path, patience=40):
         import time
-        deadline = time.monotonic() + 40
+        deadline = time.monotonic() + patience
         while not path.exists():
             assert worker.poll() is None, 'worker exited before publishing receipt'
             assert time.monotonic() < deadline, 'worker receipt deadline'
@@ -67,7 +68,9 @@ def test_rotated_agent_survives_owner_kill_and_explicit_adoption(tmp_path):
                 owner.kill()
                 owner.wait(timeout=10)
                 send('outage')
-                wait_file(outage)
+                # Fork 9a365ad716 (runs 440-446): the worker redials the unreachable owner, before sending,
+                # for receipt_budget_s(); only then does the outage mutation fail and stay journalled.
+                wait_file(outage, patience=receipt_budget_s() + 40)
             with daemon(root, home, env, barrier=False):
                 send('adopt')
                 worker.wait(timeout=60)

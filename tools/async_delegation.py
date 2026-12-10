@@ -11,21 +11,24 @@ from __future__ import annotations
 
 import collections
 import contextvars
-import json
 import logging
 import os
-import sqlite3
 import threading
 import time
 import uuid
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor, wait as wait_futures
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
 from hermes_constants import get_hermes_home, hermes_home_key
+from persistence.authority.coordination import (
+    DELEGATION_CLAIM_STALE_SECONDS, DELEGATION_MAX_DELIVERY_ATTEMPTS, DELEGATION_ORPHAN_STALE_SECONDS,
+    DELEGATION_REPLAY_MAX_AGE_SECONDS, OwnerStamp,
+)
 from tools.daemon_pool import DaemonThreadPoolExecutor
 from tools.thread_context import propagate_context_to_thread
 from tools.async_delegation_worker import worker_ledger, require_ledger_owner
+from tools.delegate_tool_progress import SUBAGENT_FAILURE_STATUSES
 from tools.delegation_redaction import redact_child_result, redact_completion_event
 
 logger = logging.getLogger(__name__)
@@ -45,25 +48,25 @@ _records: dict[str, dict[str, Any]] = {}
 _refused: dict[Any, frozenset] = {}
 _refused_by: dict[tuple, set] = {}
 _FENCED_FIELDS = ("session_key", "parent_session_id")
+# Process shutdown (``shutdown_all``): every new dispatch is refused for the rest of the process.
+_shutdown_fenced = False
+# Each admitted unit's writer lifetime, from the lock hold that publishes its record (the one the
+# shutdown fence is checked under) until its worker future completes: its runner AND its finalizer
+# have returned, so every write the unit makes is done. A record can turn terminal (a forced stall)
+# while its worker still runs, so this, not the record status, is what a closing SessionDB waits for.
+_worker_futures: set[Future] = set()
 
 _DEFAULT_MAX_ASYNC_CHILDREN = 3
 # Completed records retained (in memory and in the ledger) for status queries.
 _MAX_RETAINED_COMPLETED = 50
-_DURABLE_RETENTION_SECONDS = 7 * 24 * 60 * 60
-_MAX_DURABLE_PENDING = 1000
 # Cap retried deliveries so an unroutable row converges to terminal 'dropped'.
-_MAX_DELIVERY_ATTEMPTS = 8
+_MAX_DELIVERY_ATTEMPTS = DELEGATION_MAX_DELIVERY_ATTEMPTS
 # Pending completions older than this are dropped on restart replay instead of
 # re-run as a full-context turn; 48h keeps weekend results deliverable.
-_MAX_COMPLETION_REPLAY_AGE_S = 48 * 3600.0
+_MAX_COMPLETION_REPLAY_AGE_S = DELEGATION_REPLAY_MAX_AGE_SECONDS
 # A delivery claim older than this is abandoned and may be re-claimed.
-_CLAIM_LEASE_S = 300.0
+_CLAIM_LEASE_S = DELEGATION_CLAIM_STALE_SECONDS
 _DB_LOCK = threading.Lock()
-# Database path -> ((device, inode), schema_version) last reconciled by this process.
-# Per connection the replay ran ~30 PRAGMA table_info plus the DDL on every ledger call,
-# three times per 30 s orphan sweep (after #135351).
-_SCHEMA_READY: dict[str, tuple[tuple[int, int], int]] = {}
-_SCHEMA_READY_LOCK = threading.Lock()
 
 # ── Orphaned-completion sweep ────────────────────────────────────────────────
 # Startup replay runs once per process, so a completion whose owner died while THIS process was
@@ -71,7 +74,7 @@ _SCHEMA_READY_LOCK = threading.Lock()
 # watcher, TUI poller) sweep each home they serve at most once per interval.
 ORPHAN_SWEEP_INTERVAL_S = 30.0
 # Idle time before a dead owner's pending row is re-offered; keeps the sweep off a row just touched.
-_ORPHAN_STALE_S = 60.0
+_ORPHAN_STALE_S = DELEGATION_ORPHAN_STALE_SECONDS
 _orphan_lock = threading.Lock()
 # (home key, delegation_id) put on this process's queue by replay or sweep and not re-offered while
 # that copy is alive. A consumer that discards its copy with the row still pending hands it back
@@ -118,87 +121,31 @@ _STALL_FIELD_MAP = (("_stall_quiet_seconds", "stalled_after_quiet_seconds"),
                     ("_stall_threshold_seconds", "stall_threshold_seconds"), ("_stall_in_tool", "stall_in_tool"))
 
 
-# ── Durable ledger (state.db / async_delegations) ───────────────────────────
-def _db_path():
-    return get_hermes_home() / "state.db"
+# ── Durable ledger (the profile store's async_delegations) ──────────────────
+def _scope():
+    from persistence_assembly import profile_scope
+    return profile_scope()
 
 
-def _connect() -> sqlite3.Connection:
+def _ledger_exists():
+    """Whether the ledger's store exists yet; a read or a sweep never creates it."""
+    from persistence_assembly import store_exists
+    return store_exists(_scope())
+
+
+def _ledger():
+    """A handle on the ledger's store through the profile's registered writer; the caller closes it."""
     from agent.runtime_session_store import WorkerPersistenceError, is_worker_process
     if is_worker_process():
         raise WorkerPersistenceError('worker_delegation_ledger_unavailable')
-    return open_state_db(_db_path(), "state.db (async_delegation)")
+    from persistence_assembly import open_persistence
+    return open_persistence(_scope())
 
 
-def open_state_db(path: Path, db_label: str) -> sqlite3.Connection:
-    """A short-lived writer connection to a profile's ``state.db`` that never resurrects a removed named profile
-    (#123265) and keeps the file and its sidecars owner-only (0600, as ``hermes_state.SessionDB`` does)."""
-    from hermes_cli.sqlite_util import open_db
-    from hermes_constants import mkdir_under_hermes_home
-    from hermes_state import _secure_state_db_files
-
-    mkdir_under_hermes_home(path.parent)
-    _secure_state_db_files(path, create_main=True)
-    identity = _db_identity(path)
-    # wal=False: SessionDB owns state.db's journal mode (_initialize_schema applies the barriers).
-    conn = open_db(path, db_label=db_label, busy_timeout_ms=10_000,
-                   wal=False, row_factory=None,
-                   initialize=lambda conn: _initialize_schema(conn, identity=identity))
-    try:
-        _secure_state_db_files(path)
-    except BaseException:
-        conn.close()
-        raise
-    return conn
-
-
-def _db_identity(path) -> tuple[int, int] | None:
-    """Stat only: opening/closing another fd would release SQLite's POSIX locks."""
-    try:
-        st = os.stat(path)
-    except OSError:
-        return None
-    return (st.st_dev, st.st_ino) if st.st_ino else None
-
-
-def _initialize_schema(conn: sqlite3.Connection, *, identity: tuple[int, int] | None = None) -> None:
-    from hermes_state_repair import apply_durability_barriers
-    from hermes_state_schema import reconcile_state_schema
-    # Preserve the journal mode SessionDB configured on state.db: forcing WAL from
-    # every short-lived connection collides with live transcript/FTS writers.
-    apply_durability_barriers(conn)
-    # schema_version is a per-file DDL counter, not an identity: different files can share it.
-    # Pair it with the inode to detect replacements, retaining the version for recycled empty
-    # files and same-file migrations. In-place restores must be done offline with a process
-    # restart: neither an inode nor a DDL counter identifies arbitrary overwritten bytes.
-    row = conn.execute("PRAGMA database_list").fetchone()
-    key = os.path.normcase(os.path.abspath(row[2])) if row and row[2] else None
-    # Match a stat taken BEFORE open to one after it; never associate an old connection's
-    # schema with a replacement path. Unnamed, unstatable or unverified connections don't cache.
-    if key is None or identity is None or _db_identity(key) != identity:
-        reconcile_state_schema(conn)
-        return
-    version = conn.execute("PRAGMA schema_version").fetchone()[0]
-    with _SCHEMA_READY_LOCK:
-        if _SCHEMA_READY.get(key) == (identity, version):
-            return
-    # Single durable-shape authority: the canonical SCHEMA_SQL drives both
-    # table creation and column backfill (reconcile_state_schema replays the
-    # canonical DDL and reuses SessionDB's declarative reconciliation). This
-    # module previously carried its own CREATE TABLE + ALTER column list,
-    # which drifted from SCHEMA_SQL — same-name columns with different
-    # nullability/defaults depending on which authority touched the database
-    # first (#94691).
-    reconcile_state_schema(conn)
-    if _db_identity(key) == identity:
-        with _SCHEMA_READY_LOCK:  # version AFTER replay; don't mark a replacement as reconciled
-            _SCHEMA_READY[key] = (identity, conn.execute("PRAGMA schema_version").fetchone()[0])
-
-
-def _transaction():
-    from hermes_cli.sqlite_util import transaction
-
-    return transaction(_connect())
+def _ledger_reader():
+    """A read-only handle on the ledger's store, which opens no store writer; the caller closes it."""
+    from persistence_assembly import open_persistence_reader
+    return open_persistence_reader(_scope().profile_dir)
 
 
 def _capture_routing_origin() -> dict[str, Any]:
@@ -215,7 +162,6 @@ def _capture_routing_origin() -> dict[str, Any]:
 def _persist_dispatch(record: dict[str, Any]) -> None:
     if remote := worker_ledger():
         return remote.dispatch(record)
-    now = time.time()
     try:
         from gateway.status import get_process_start_time
         owner_started_at = get_process_start_time(os.getpid())
@@ -229,44 +175,21 @@ def _persist_dispatch(record: dict[str, Any]) -> None:
         task_payload["owner_cwd"] = os.getcwd()
     except OSError:
         pass
-    with _DB_LOCK, _transaction() as conn:
-        conn.execute("""INSERT OR REPLACE INTO async_delegations
-               (delegation_id, origin_session, origin_ui_session_id,
-                parent_session_id, state, dispatched_at, updated_at,
-                delivery_state, delivery_attempts, owner_pid,
-                owner_started_at, task_json, origin_session_id)
-               VALUES (?, ?, ?, ?, 'running', ?, ?, 'pending', 0, ?, ?, ?, ?)""",
-            (record["delegation_id"], record.get("session_key", ""), record.get("origin_ui_session_id", ""),
-             record.get("parent_session_id"), record["dispatched_at"], now, os.getpid(), owner_started_at,
-             json.dumps(task_payload), record.get("origin_session_id", "")))
+    with _DB_LOCK, _ledger() as store:
+        store.coordination.record_delegation_dispatch(
+            delegation_id=record["delegation_id"], origin_session=record.get("session_key", ""),
+            origin_ui_session_id=record.get("origin_ui_session_id", ""),
+            parent_session_id=record.get("parent_session_id"), dispatched_at=record["dispatched_at"],
+            owner=OwnerStamp(pid=os.getpid(), started_at=owner_started_at), task=task_payload,
+            origin_session_id=record.get("origin_session_id", ""))
     _prune_durable_records()
 
 
 def _prune_durable_records() -> None:
     """Bound terminal history, preferring delivered records for deletion."""
     require_ledger_owner()
-    from tools.delegate_tool_auto_resume import KEEP_WAITING_UNITS_SQL as keep
-    cutoff = time.time() - _DURABLE_RETENTION_SECONDS
-    with _DB_LOCK, _transaction() as conn:
-        conn.execute(
-            "DELETE FROM async_delegations WHERE delivery_state='delivered' AND updated_at < ?" + keep, (cutoff,))
-        terminal_count = conn.execute(
-            "SELECT COUNT(*) FROM async_delegations WHERE state NOT IN ('running','finalizing')" + keep).fetchone()[0]
-        if terminal_count > _MAX_RETAINED_COMPLETED:
-            conn.execute(f"""DELETE FROM async_delegations WHERE delegation_id IN (
-                     SELECT delegation_id FROM async_delegations
-                     WHERE state NOT IN ('running','finalizing'){keep}
-                     ORDER BY CASE delivery_state WHEN 'delivered' THEN 0 ELSE 1 END,
-                              updated_at ASC LIMIT ?
-                   )""", (terminal_count - _MAX_RETAINED_COMPLETED,))
-        pending_count = conn.execute("""SELECT COUNT(*) FROM async_delegations
-               WHERE state NOT IN ('running','finalizing') AND delivery_state='pending'""").fetchone()[0]
-        if pending_count > _MAX_DURABLE_PENDING:
-            conn.execute("""DELETE FROM async_delegations WHERE delegation_id IN (
-                     SELECT delegation_id FROM async_delegations
-                     WHERE state NOT IN ('running','finalizing') AND delivery_state='pending'
-                     ORDER BY updated_at ASC LIMIT ?
-                   )""", (pending_count - _MAX_DURABLE_PENDING,))
+    with _DB_LOCK, _ledger() as store:
+        store.coordination.prune_delegation_ledger()
 
 
 def _persist_completion(event: dict[str, Any], result: dict[str, Any], *, delivery: str = "pending") -> None:
@@ -275,13 +198,10 @@ def _persist_completion(event: dict[str, Any], result: dict[str, Any], *, delive
     event, result = redact_completion_event(event), redact_child_result(result)
     if remote := worker_ledger():
         return remote.complete(event, result, delivery)
-    now = time.time()
-    with _DB_LOCK, _transaction() as conn:
-        conn.execute("""UPDATE async_delegations SET state=?, completed_at=?, updated_at=?,
-               event_json=?, result_json=?, delivery_state=?
-               WHERE delegation_id=?""",
-            (event.get("status", "completed"), event.get("completed_at", now), now,
-             json.dumps(event), json.dumps(result), delivery, event["delegation_id"]))
+    with _DB_LOCK, _ledger() as store:
+        store.coordination.record_delegation_completion(
+            delegation_id=event["delegation_id"], state=event.get("status", "completed"),
+            completed_at=event.get("completed_at", time.time()), event=event, result=result, delivery=delivery)
 
 
 def record_unit_child(delegation_id: str, entry: dict[str, Any]) -> None:
@@ -297,23 +217,15 @@ def record_unit_child(delegation_id: str, entry: dict[str, Any]) -> None:
     if remote := worker_ledger():
         return remote.child(delegation_id, entry)
     try:
-        with _DB_LOCK, _transaction() as conn:
-            row = conn.execute("SELECT result_json FROM async_delegations WHERE delegation_id=? AND state='running'",
-                               (delegation_id,)).fetchone()
-            if row is None:
-                return
-            partial = redact_child_result(json.loads(row[0] or "{}") or {})
-            results = [r for r in partial.get("results") or [] if r.get("task_index") != entry.get("task_index")]
-            results.append(entry)
-            conn.execute("UPDATE async_delegations SET result_json=?, updated_at=? WHERE delegation_id=? AND state='running'",
-                         (json.dumps({"results": results, "partial": True}), time.time(), delegation_id))
+        with _DB_LOCK, _ledger() as store:
+            store.coordination.record_unit_child(delegation_id=delegation_id, entry=entry)
     except Exception:
         logger.warning("Async delegation %s: could not record finished child %s", delegation_id, entry.get("task_index"), exc_info=True)
 
 
-def _recovered_results(task: dict[str, Any], result_json: Optional[str], error: str) -> Optional[list[dict[str, Any]]]:
+def _recovered_results(task: dict[str, Any], stored: Any, error: str) -> Optional[list[dict[str, Any]]]:
     """Per-task results for an abandoned unit: recorded children as they finished, the rest ``unknown``."""
-    partial = json.loads(result_json or "{}") or {}
+    partial = stored if isinstance(stored, dict) else {}
     if not (task.get("is_batch") and partial.get("partial") and partial.get("results")):
         return None
     recorded = {r["task_index"]: r for r in partial["results"] if isinstance(r.get("task_index"), int)}
@@ -342,67 +254,81 @@ def recover_abandoned_delegations() -> int:
     alive = _owner_liveness()
     if alive is None:
         return 0
-    now, recovered = time.time(), 0
-    from tools.delegate_tool_resumable import continuable_of, plan_recovery, recover_abandoned
-    plan = plan_recovery(_db_path(), alive)  # its git probes run before the write lock below
-    recovered_records: dict[str, dict[str, Any]] = {}
-    with _DB_LOCK, _transaction() as conn:
-        recover_abandoned(conn, plan, recovered_records)
-        rows = conn.execute("""SELECT delegation_id, origin_session, origin_ui_session_id,
-                      parent_session_id, dispatched_at, owner_pid,
-                      owner_started_at, task_json, origin_session_id, result_json, state
-               FROM async_delegations WHERE state IN ('running','finalizing')""").fetchall()
-        for row in rows:
-            delegation_id, session_key, origin_ui, parent_id, dispatched_at, pid, started, task_json, origin_sid, result_json, last_state = row
-            if alive(pid, started):
-                continue
-            task = json.loads(task_json or "{}")
-            error = "Delegation owner exited before recording a terminal result; outcome unknown."
-            recovered_results = _recovered_results(task, result_json, error)
-            if recovered_results:
-                done = sum(1 for r in recovered_results if r.get("status") != "unknown")
-                error = (f"Delegation owner exited before the unit finished; {done}/{len(recovered_results)} child "
-                         "results were recorded and are included below, the rest are unknown.")
-            diagnostics = {"last_known_status": last_state, "task_transcripts": task.get("task_transcripts") or {}}
-            # Verbatim transcript tails + a git snapshot of the owner's cwd, so the parent can
-            # continue or re-dispatch from the event alone instead of opening files (#116000).
-            from tools.async_delegation_recovery_hints import git_state_hint, transcript_tails
-            if tails := transcript_tails(diagnostics["task_transcripts"]):
-                diagnostics["transcript_tails"] = tails
-            if hint := git_state_hint(task.get("owner_cwd")):
-                diagnostics["git_state_hint"] = hint
-            silent = False
-            if continuable := continuable_of(conn, delegation_id):
-                diagnostics["resumable_subagent_ids"] = continuable
-                from tools.delegate_tool_auto_resume import boot_notice
-                notice, promised = boot_notice(conn, continuable, recovered_records)
-                error += notice or (
-                    " Its subagents can be continued on their own conversation and worktree: "
-                    "delegate_task(action='continue', subagent_id=..., message=...); check git state and the "
-                    "last tool before re-running side effects.")
-                n_tasks = len(task.get("task_indexes") or task.get("goals") or [0])
-                finished = any(r.get("status") != "unknown" for r in recovered_results or ())
-                silent = len(promised) >= n_tasks and not finished  # the scheduler reports each child: no wake
-                diagnostics.update({"waiting_to_resume": promised} if silent else {})
-            event = {
-                "type": "async_delegation", "delegation_id": delegation_id, "session_key": session_key,
-                "origin_ui_session_id": origin_ui, "origin_session_id": origin_sid or "",
-                "parent_session_id": parent_id, "goal": task.get("goal", ""), "goals": task.get("goals"),
-                "context": task.get("context"), "toolsets": task.get("toolsets"), "role": task.get("role"),
-                "model": task.get("model"), "is_batch": bool(task.get("is_batch")),
-                "status": "unknown", "summary": None, "error": error, **diagnostics,
-                **({"results": recovered_results} if recovered_results else {}),
-                "dispatched_at": dispatched_at, "completed_at": now,
-                **{k: task[k] for k in _ROUTING_KEYS if task.get(k)}}
-            result = {"status": "unknown", "summary": None, "error": event["error"], **diagnostics,
-                      **({"results": recovered_results} if recovered_results else {})}
-            event, result = redact_completion_event(event), redact_child_result(result)
-            conn.execute("""UPDATE async_delegations SET state='unknown', completed_at=?,
-                   updated_at=?, event_json=?, result_json=?, delivery_state=?
-                   WHERE delegation_id=?""", (now, now, json.dumps(event), json.dumps(result),
-                                              "delivered" if silent else "pending", delegation_id))
-            recovered += 1
-    return recovered
+    if not _ledger_exists():
+        return 0  # nothing to recover; a recovery must not create the ledger
+    from tools.delegate_tool_resumable import _limits, recovered_records, recovery_plan, subagent_recoveries
+    # Everything is read and built before the one recovery write (the plan's git probes first, holding no lock); a
+    # ledger with nothing abandoned is never opened for writing. The write lands each record and row only while it
+    # is still the one read here.
+    with _ledger_reader() as reader:
+        recovered = recovered_records(recovery_plan(reader.coordination.list_inflight_subagents(), alive))
+        recoveries, promised = _recoveries(reader.coordination, alive, recovered)
+    if not (recoveries or recovered):
+        return 0
+    with _DB_LOCK, _ledger() as store:
+        return store.coordination.recover_abandoned_delegations(
+            recoveries=recoveries, subagent_recoveries=subagent_recoveries(recovered, promised), limits=_limits())
+
+
+def _recoveries(ledger, alive: Callable[[Any, Any], bool], recovered: dict[str, Any]) -> tuple[list[Any], set[str]]:
+    """``(recoveries, promised ids)``: the ``unknown`` outcome of every ``running`` unit whose owner
+    is gone, and the subagents among *recovered* the scheduler will report on (``boot_notice``)."""
+    from persistence import DelegationId
+    from persistence.authority.coordination import DelegationRecovery
+    from tools.delegate_tool_resumable import continuable_of
+    now = time.time()
+    records = {sid: record for sid, (record, _stopped) in recovered.items()}
+    recoveries, promised_ids = [], set()
+    for row in ledger.list_inflight_delegations():
+        if alive(row.owner_pid, row.owner_started_at):
+            continue
+        delegation_id, last_state = row.delegation_id, row.state
+        task = row.task if isinstance(row.task, dict) else {}
+        error = "Delegation owner exited before recording a terminal result; outcome unknown."
+        recovered_results = _recovered_results(task, row.result, error)
+        if recovered_results:
+            done = sum(1 for r in recovered_results if r.get("status") != "unknown")
+            error = (f"Delegation owner exited before the unit finished; {done}/{len(recovered_results)} child "
+                     "results were recorded and are included below, the rest are unknown.")
+        diagnostics = {"last_known_status": last_state, "task_transcripts": task.get("task_transcripts") or {}}
+        # Verbatim transcript tails + a git snapshot of the owner's cwd, so the parent can
+        # continue or re-dispatch from the event alone instead of opening files (#116000).
+        from tools.async_delegation_recovery_hints import git_state_hint, transcript_tails
+        if tails := transcript_tails(diagnostics["task_transcripts"]):
+            diagnostics["transcript_tails"] = tails
+        if hint := git_state_hint(task.get("owner_cwd")):
+            diagnostics["git_state_hint"] = hint
+        silent = False
+        if continuable := continuable_of(ledger, delegation_id, recovered):
+            diagnostics["resumable_subagent_ids"] = continuable
+            from tools.delegate_tool_auto_resume import boot_notice
+            notice, promised = boot_notice(continuable, records)
+            promised_ids.update(promised)
+            error += notice or (
+                " Its subagents can be continued on their own conversation and worktree: "
+                "delegate_task(action='continue', subagent_id=..., message=...); check git state and the "
+                "last tool before re-running side effects.")
+            n_tasks = len(task.get("task_indexes") or task.get("goals") or [0])
+            finished = any(r.get("status") != "unknown" for r in recovered_results or ())
+            silent = len(promised) >= n_tasks and not finished  # the scheduler reports each child: no wake
+            diagnostics.update({"waiting_to_resume": promised} if silent else {})
+        event = {
+            "type": "async_delegation", "delegation_id": delegation_id, "session_key": row.origin_session,
+            "origin_ui_session_id": row.origin_ui_session_id, "origin_session_id": row.origin_session_id or "",
+            "parent_session_id": row.parent_session_id, "goal": task.get("goal", ""), "goals": task.get("goals"),
+            "context": task.get("context"), "toolsets": task.get("toolsets"), "role": task.get("role"),
+            "model": task.get("model"), "is_batch": bool(task.get("is_batch")),
+            "status": "unknown", "summary": None, "error": error, **diagnostics,
+            **({"results": recovered_results} if recovered_results else {}),
+            "dispatched_at": row.dispatched_at, "completed_at": now,
+            **{k: task[k] for k in _ROUTING_KEYS if task.get(k)}}
+        result = {"status": "unknown", "summary": None, "error": event["error"], **diagnostics,
+                  **({"results": recovered_results} if recovered_results else {})}
+        event, result = redact_completion_event(event), redact_child_result(result)
+        recoveries.append(DelegationRecovery(
+            delegation_id=DelegationId(delegation_id), expected_state=last_state, expected_updated_at=row.updated_at,
+            completed_at=now, event=event, result=result, delivery="delivered" if silent else "pending"))
+    return recoveries, promised_ids
 
 
 def restore_undelivered_completions(target_queue) -> int:
@@ -424,40 +350,29 @@ def restore_undelivered_completions(target_queue) -> int:
         # The ordinary owner restores delivery-only results; a compute import
         # must neither reap that owner's ledger nor steal its delivery queue.
         return 0
-    if not _db_path().exists():
+    if not _ledger_exists():
         return 0  # nothing to replay; a replay must not create (or migrate) the ledger (#123265)
     recover_abandoned_delegations()
-    now = time.time()
-    with _DB_LOCK, _transaction() as conn:
-        rows = conn.execute("""SELECT delegation_id, event_json, completed_at, dispatched_at
-               FROM async_delegations
-               WHERE state != 'running' AND delivery_state='pending' AND event_json IS NOT NULL
-               ORDER BY completed_at, delegation_id""").fetchall()
-        return _replay_pending(conn, rows, target_queue, now, startup=True)
+    with _ledger_reader() as reader:
+        if not reader.coordination.has_replayable_completions():
+            return 0
+    with _DB_LOCK, _ledger() as store:
+        return _offer_pending(store.coordination.take_replayable_completions(), target_queue, startup=True)
 
 
-def _replay_pending(conn, rows, target_queue, now: float, *, startup: bool = False) -> int:
-    """Put each pending ``(delegation_id, event_json, completed_at, dispatched_at)`` row on ``target_queue``
-    stamped ``restored``, or terminally drop it past ``_MAX_COMPLETION_REPLAY_AGE_S``. Records the offer so
-    the orphan sweep skips the row until the copy is handed back (``return_completion_offer``)."""
+def _offer_pending(completions, target_queue, *, startup: bool = False) -> int:
+    """Put each pending completion's event on ``target_queue`` stamped ``restored`` (the store already dropped
+    rows past ``_MAX_COMPLETION_REPLAY_AGE_S``). Records the offer so the orphan sweep skips the row until the
+    copy is handed back (``return_completion_offer``)."""
     home, restored = hermes_home_key(get_hermes_home()), 0
-    for delegation_id, payload, completed_at, dispatched_at in rows:
-        age_basis = completed_at or dispatched_at
-        if age_basis and (now - age_basis) > _MAX_COMPLETION_REPLAY_AGE_S:
-            conn.execute("""UPDATE async_delegations SET delivery_state='dropped',
-                          delivery_claim=NULL, delivery_claimed_at=NULL,
-                          updated_at=?
-                   WHERE delegation_id=? AND delivery_state='pending'""", (now, delegation_id))
-            logger.warning("Async delegation %s: pending completion is %.1fh old "
-                           "(cap %.1fh); terminally dropping the replay (result remains queryable).",
-                           delegation_id, (now - age_basis) / 3600.0, _MAX_COMPLETION_REPLAY_AGE_S / 3600.0)
-            continue
+    for completion in completions:
+        delegation_id = completion.delegation_id
         with _orphan_lock:
             if (home, delegation_id) in _offered:
                 # The owner's explicit startup replay and the first-consume replay
                 # (process_registry.restore_completions) may both run: offer once.
                 continue
-        evt = json.loads(payload)
+        evt = completion.event
         if isinstance(evt, dict):
             evt = redact_completion_event(evt)
         with _orphan_lock:
@@ -572,7 +487,7 @@ def sweep_orphaned_completions(target_queue, *, now: Optional[float] = None) -> 
     deliver twice. Rows past the delivery budget or the replay age converge to ``dropped``. Reads the
     current profile's ledger: callers bind the owning profile first."""
     alive = _owner_liveness()
-    if alive is None or not _db_path().exists():
+    if alive is None or not _ledger_exists():
         return 0  # never create a ledger just to sweep it
     recover_abandoned_delegations()
     now = time.time() if now is None else now
@@ -580,36 +495,25 @@ def sweep_orphaned_completions(target_queue, *, now: Optional[float] = None) -> 
     from tools.process_registry import process_registry
     live = _queued_completion_ids(target_queue, process_registry.completion_queue)
     with _orphan_lock:
-        offered = {delegation_id for key, delegation_id in _offered if key == home}
-    with _DB_LOCK, _transaction() as conn:
-        rows = conn.execute("""SELECT delegation_id, event_json, completed_at, dispatched_at,
-                      owner_pid, owner_started_at, delivery_attempts, updated_at
-               FROM async_delegations
-               WHERE state NOT IN ('running','finalizing') AND delivery_state='pending'
-                 AND event_json IS NOT NULL AND updated_at < ?
-                 AND (delivery_claim IS NULL OR delivery_claimed_at < ?)
-               ORDER BY completed_at, delegation_id""", (now - _ORPHAN_STALE_S, now - _CLAIM_LEASE_S)).fetchall()
-        orphans, lost = [], []
-        for delegation_id, payload, completed_at, dispatched_at, pid, started, attempts, updated_at in rows:
-            copy_lost = alive(pid, started) or delegation_id in offered
-            if copy_lost and (live is None or _copy_may_be_live(delegation_id, pid, updated_at, live, home,
-                                                                  offered, now)):
-                continue
-            if (attempts or 0) >= _MAX_DELIVERY_ATTEMPTS:
-                # Its last claimant died holding the final attempt; converge like release_completion_delivery.
-                conn.execute("""UPDATE async_delegations SET delivery_state='dropped',
-                              delivery_claim=NULL, delivery_claimed_at=NULL, updated_at=?
-                       WHERE delegation_id=? AND delivery_state='pending'""", (now, delegation_id))
-                logger.warning("Async delegation %s exhausted its %d delivery attempts; "
-                               "marking terminally dropped (result remains queryable).",
-                               delegation_id, _MAX_DELIVERY_ATTEMPTS)
-                continue
-            orphans.append((delegation_id, payload, completed_at, dispatched_at))
-            if copy_lost:
-                lost.append(delegation_id)
-        if lost:
-            _note_reoffers(home, lost, now)
-        return _replay_pending(conn, orphans, target_queue, now)
+        offered = frozenset(delegation_id for key, delegation_id in _offered if key == home)
+    with _DB_LOCK, _ledger() as store:
+        # Owners are probed and lost copies judged between the candidate read and the sweep's write; the store
+        # drops rows past the delivery budget or the replay age. The offers go out before that write commits,
+        # so a crash between them leaves every candidate pending.
+        candidates = store.coordination.list_orphan_completions(now=now)
+        dead = frozenset(item.owner for item in candidates if not alive(item.owner.pid, item.owner.started_at))
+        lost = frozenset(item.delegation_id for item in candidates
+                         if (item.owner not in dead or item.delegation_id in offered) and live is not None
+                         and not _copy_may_be_live(item.delegation_id, item.owner.pid, item.updated_at, live, home,
+                                                   offered, now))
+        sweep = dict(now=now, exclude_ids=offered, dead_owners=dead, lost_ids=lost)
+        orphans = store.coordination.list_orphan_completion_offers(**sweep)
+        reoffered = [item.delegation_id for item in orphans if item.delegation_id in lost]
+        if reoffered:
+            _note_reoffers(home, reoffered, now)
+        restored = _offer_pending(orphans, target_queue)
+        store.coordination.sweep_orphaned_completions(**sweep)
+        return restored
 
 
 def maybe_sweep_orphaned_completions(target_queue, *, now: Optional[float] = None) -> int:
@@ -629,37 +533,12 @@ def maybe_sweep_orphaned_completions(target_queue, *, now: Optional[float] = Non
         return 0
 
 
-def _update_delivery(sql: str, params: tuple) -> bool:
-    """Run one UPDATE on the ledger; True iff exactly one row changed."""
-    with _DB_LOCK, _transaction() as conn:
-        return conn.execute(sql, params).rowcount == 1
-
-
-def mark_completion_delivered(delegation_id: str) -> bool:
-    """Atomically acknowledge successful injection of a durable completion."""
-    require_ledger_owner()
-    now = time.time()
-    return _update_delivery(
-        """UPDATE async_delegations SET delivery_state='delivered', delivered_at=?, updated_at=?
-           WHERE delegation_id=? AND delivery_state!='delivered'""", (now, now, delegation_id))
-
-
 def claim_completion_delivery(delegation_id: str, claim_id: str) -> bool:
     """Claim one pending completion across competing consumers/processes."""
     if remote := worker_ledger():
         return remote.claim(delegation_id, claim_id)
-    now = time.time()
-    with _DB_LOCK, _transaction() as conn:
-        row = conn.execute(
-            "SELECT delivery_state FROM async_delegations WHERE delegation_id=?", (delegation_id,)).fetchone()
-        if row is None:
-            return True  # legacy event created before durable dispatch
-        cur = conn.execute("""UPDATE async_delegations SET delivery_claim=?, delivery_claimed_at=?,
-                      delivery_attempts=delivery_attempts+1, updated_at=?
-               WHERE delegation_id=? AND delivery_state='pending'
-                 AND (delivery_claim IS NULL OR delivery_claimed_at < ?)""",
-            (claim_id, now, now, delegation_id, now - _CLAIM_LEASE_S))
-        return cur.rowcount == 1
+    with _DB_LOCK, _ledger() as store:
+        return store.coordination.claim_delivery(delegation_id=delegation_id, claim_id=claim_id)
 
 
 def is_interim_delegation_event(evt: dict[str, Any]) -> bool:
@@ -686,34 +565,16 @@ def release_completion_delivery(delegation_id: str, claim_id: str) -> bool:
     terminal ``dropped`` (only pending rows replay on restart)."""
     if remote := worker_ledger():
         return remote.release(delegation_id, claim_id)
-    now = time.time()
-    with _DB_LOCK, _transaction() as conn:
-        capped = conn.execute("""UPDATE async_delegations SET delivery_state='dropped',
-                      delivery_claim=NULL, delivery_claimed_at=NULL, updated_at=?
-               WHERE delegation_id=? AND delivery_state='pending'
-                 AND delivery_claim=? AND delivery_attempts>=?""",
-            (now, delegation_id, claim_id, _MAX_DELIVERY_ATTEMPTS))
-        if capped.rowcount == 1:
-            logger.warning("Async delegation %s exhausted its %d delivery attempts; "
-                           "marking terminally dropped (result remains queryable).",
-                           delegation_id, _MAX_DELIVERY_ATTEMPTS)
-            return True
-        cur = conn.execute("""UPDATE async_delegations SET delivery_claim=NULL,
-                      delivery_claimed_at=NULL, updated_at=?
-               WHERE delegation_id=? AND delivery_state='pending'
-                 AND delivery_claim=?""", (now, delegation_id, claim_id))
-        return cur.rowcount == 1
+    with _DB_LOCK, _ledger() as store:
+        return store.coordination.release_delivery(delegation_id=delegation_id, claim_id=claim_id)
 
 
 def defer_completion_delivery(delegation_id: str, claim_id: str) -> bool:
     """Return an unadmitted completion to pending without spending a delivery attempt."""
     if remote := worker_ledger():
         return remote.defer(delegation_id, claim_id)
-    return _update_delivery("""UPDATE async_delegations SET delivery_claim=NULL,
-                  delivery_claimed_at=NULL, delivery_attempts=MAX(0, delivery_attempts-1),
-                  updated_at=?
-           WHERE delegation_id=? AND delivery_state='pending' AND delivery_claim=?""",
-        (time.time(), delegation_id, claim_id))
+    with _DB_LOCK, _ledger() as store:
+        return store.coordination.defer_delivery(delegation_id=delegation_id, claim_id=claim_id)
 
 
 def drop_completion_delivery(delegation_id: str, claim_id: str) -> bool:
@@ -723,23 +584,16 @@ def drop_completion_delivery(delegation_id: str, claim_id: str) -> bool:
     restart recovery from replaying it into a fail-closed drop forever."""
     if remote := worker_ledger():
         return remote.drop(delegation_id, claim_id)
-    return _update_delivery("""UPDATE async_delegations SET delivery_state='dropped',
-                  updated_at=?, delivery_claim=NULL,
-                  delivery_claimed_at=NULL
-           WHERE delegation_id=? AND delivery_state='pending'
-             AND delivery_claim=?""", (time.time(), delegation_id, claim_id))
+    with _DB_LOCK, _ledger() as store:
+        return store.coordination.drop_delivery(delegation_id=delegation_id, claim_id=claim_id)
 
 
 def complete_completion_delivery(delegation_id: str, claim_id: str) -> bool:
     """Acknowledge acceptance for the consumer holding this claim."""
     if remote := worker_ledger():
         return remote.ack(delegation_id, claim_id)
-    now = time.time()
-    return _update_delivery("""UPDATE async_delegations SET delivery_state='delivered',
-                  delivered_at=?, updated_at=?, delivery_claim=NULL,
-                  delivery_claimed_at=NULL
-           WHERE delegation_id=? AND delivery_state='pending'
-             AND delivery_claim=?""", (now, now, delegation_id, claim_id))
+    with _DB_LOCK, _ledger() as store:
+        return store.coordination.complete_delivery(delegation_id=delegation_id, claim_id=claim_id)
 
 
 def requeue_admitted_completion(delegation_id: str, target_queue) -> bool:
@@ -748,27 +602,17 @@ def requeue_admitted_completion(delegation_id: str, target_queue) -> bool:
     The row returns to pending and its event goes back on ``target_queue``, so the next delivery
     re-runs the pre-flight. A row past the delivery budget converges to ``dropped`` instead, which
     bounds the loop; a row without a stored event is left as it is."""
-    now = time.time()
-    with _DB_LOCK, _transaction() as conn:
-        exhausted = conn.execute("""UPDATE async_delegations SET delivery_state='dropped', updated_at=?
-               WHERE delegation_id=? AND delivery_state='delivered' AND delivery_attempts>=?""",
-            (now, delegation_id, _MAX_DELIVERY_ATTEMPTS))
-        if exhausted.rowcount == 1:
-            logger.warning("Async delegation %s exhausted its %d delivery attempts; "
-                           "marking terminally dropped (result remains queryable).",
-                           delegation_id, _MAX_DELIVERY_ATTEMPTS)
-            return False
-        reopened = conn.execute("""UPDATE async_delegations SET delivery_state='pending',
-                      delivered_at=NULL, updated_at=?
-               WHERE delegation_id=? AND delivery_state='delivered' AND event_json IS NOT NULL""",
-            (now, delegation_id))
-        if reopened.rowcount != 1:
-            return False
-        rows = conn.execute("""SELECT delegation_id, event_json, completed_at, dispatched_at
-               FROM async_delegations WHERE delegation_id=?""", (delegation_id,)).fetchall()
-        with _orphan_lock:  # an admitted copy already had its consumer: requeue keeps live routing
-            _startup_replayed.discard(delegation_id)
-        return _replay_pending(conn, rows, target_queue, now) == 1
+    with _DB_LOCK, _ledger() as store:
+        # The copy is offered before the reopen commits, so a crash between them leaves the row delivered; a
+        # consumer's claim waits on ``_DB_LOCK`` until the row is pending.
+        admitted = store.coordination.get_admitted_completion(delegation_id=delegation_id)
+        offered = 0
+        if admitted is not None:
+            with _orphan_lock:  # an admitted copy already had its consumer: requeue keeps live routing
+                _startup_replayed.discard(delegation_id)
+            offered = _offer_pending((admitted,), target_queue)
+        reopened = store.coordination.reopen_admitted_completion(delegation_id=delegation_id)
+        return reopened is not None and offered == 1
 
 
 def complete_event_delivery(evt: dict[str, Any], claim_id: str) -> None:
@@ -805,27 +649,17 @@ def get_durable_delegation(delegation_id: str) -> Optional[dict[str, Any]]:
         if saved is not None and saved.get("result") is not None:
             return {**saved, "result": redact_child_result(saved["result"])}
         return saved
-    with _DB_LOCK, _transaction() as conn:
-        row = conn.execute("""SELECT origin_session, state, dispatched_at, completed_at,
-                      result_json, delivery_state, delivery_attempts,
-                      origin_session_id
-               FROM async_delegations WHERE delegation_id=?""", (delegation_id,)).fetchone()
-    return None if row is None else {
-        "delegation_id": delegation_id, "origin_session": row[0], "state": row[1], "dispatched_at": row[2],
-        "completed_at": row[3], "result": redact_child_result(json.loads(row[4])) if row[4] else None, "delivery_state": row[5],
-        "delivery_attempts": row[6], "origin_session_id": row[7] or ""}
+    with _DB_LOCK, _ledger() as store:
+        record = store.coordination.get_delegation(delegation_id=delegation_id)
+    return None if record is None else {
+        "delegation_id": delegation_id, "origin_session": record.origin_session, "state": record.state,
+        "dispatched_at": record.dispatched_at, "completed_at": record.completed_at,
+        "result": redact_child_result(record.result) if record.result is not None else None,
+        "delivery_state": record.delivery_state.value, "delivery_attempts": record.delivery_attempts,
+        "origin_session_id": record.origin_session_id}
 
 
-_FAILED_TASK_STATES = frozenset({"error", "failed", "failure", "timeout", "stalled", "unknown", "interrupted"})
-_FAILURE_SURFACE_WINDOW_S = 24 * 3600.0
-
-
-def _json_object(raw: Optional[str]) -> dict[str, Any]:
-    try:
-        value = json.loads(raw) if raw else {}
-    except ValueError:
-        return {}
-    return value if isinstance(value, dict) else {}
+_FAILED_TASK_STATES = SUBAGENT_FAILURE_STATUSES | {"stalled", "unknown", "interrupted"}
 
 
 def failed_delegations_for_session(
@@ -838,21 +672,15 @@ def failed_delegations_for_session(
     task (a batch unit that "completed" can still carry failed tasks) with ``delegation_id``,
     ``task_index``, ``goal``, ``status``, ``error``, ``dispatched_at`` and ``completed_at``. Either selector claims a row:
     the UI session id at dispatch, or the spawner's durable session id (survives a reload re-mint)."""
-    selectors = [(col, val) for col, val in (
-        ("origin_ui_session_id", origin_ui_session_id), ("parent_session_id", parent_session_id)) if val]
-    if not selectors:
+    if not (origin_ui_session_id or parent_session_id):
         return []
-    cutoff = (now if now is not None else time.time()) - _FAILURE_SURFACE_WINDOW_S
-    owner_sql = " OR ".join(f"{col}=?" for col, _ in selectors)
-    with _DB_LOCK, _transaction() as conn:
-        rows = conn.execute(
-            f"""SELECT delegation_id, state, dispatched_at, completed_at, task_json, result_json FROM async_delegations
-                WHERE ({owner_sql}) AND state NOT IN ('running','finalizing') AND completed_at >= ?
-                ORDER BY completed_at DESC LIMIT ?""",
-            (*(val for _, val in selectors), cutoff, limit)).fetchall()
+    with _DB_LOCK, _ledger() as store:
+        rows = store.coordination.list_finished_delegations(
+            origin_ui_session_id=origin_ui_session_id, parent_session_id=parent_session_id, limit=limit, now=now)
     failed: list[dict[str, Any]] = []
-    for delegation_id, state, dispatched_at, completed_at, task_json, result_json in rows:
-        task, result = _json_object(task_json), redact_child_result(_json_object(result_json))
+    for row in rows:
+        delegation_id, state, dispatched_at, completed_at = row.delegation_id, row.state, row.dispatched_at, row.completed_at
+        task, result = row.task, redact_child_result(row.result)
         goals = task.get("goals") if isinstance(task.get("goals"), list) and task["goals"] else [task.get("goal") or ""]
         tasks = result["results"] if isinstance(result.get("results"), list) else [] if task.get("is_batch") else [result]
         from tools.delegate_tool_auto_resume import waiting_on_resume
@@ -969,8 +797,7 @@ def _batch_crash(error: str, duration: float) -> dict[str, Any]:
 def _batch_status(combined: dict[str, Any]) -> str:
     """Batch status: completed unless every child errored/was interrupted."""
     child_results = combined.get("results") or []
-    ok = ("completed", "success")
-    return "error" if child_results and all(r.get("status") not in ok for r in child_results) else "completed"
+    return "error" if child_results and all(r.get("status") != "completed" for r in child_results) else "completed"
 
 
 def _dispatch(**kwargs) -> dict[str, Any]:
@@ -1022,12 +849,15 @@ def _dispatch_admitted(
         "_progress_token": None, "_progress_ts": dispatched_at, "_interrupted_at": None,
         "_home": hermes_home_key(get_hermes_home())}  # the profile that dispatched it (``active_count(home=...)``)
     with _records_lock:
+        if _shutdown_fenced:
+            return {"status": "rejected", "error": "The gateway is shutting down: no new background work."}
         if any((field, record[field]) in _refused_by for field in _FENCED_FIELDS):
             return {"status": "rejected", "error": "This session was closed (exit or /new): no new background work."}
         active_slots = {r.get("slot_key") or r["delegation_id"] for r in _records.values() if r.get("status") in _ACTIVE_STATES}
         if record["slot_key"] not in active_slots and len(active_slots) >= max_async_children:
             return {"status": "rejected", "error": capacity_error}
         _records[delegation_id] = record
+        admission = _admit_worker_locked()  # a writer from publication on, before persist and submit
         live_units = sum(1 for r in _records.values() if r.get("status") in _LIVE_STATES)
     _persist_dispatch(record)
     # Units of one call share a slot, so live units can exceed slots: size the pool by units or a
@@ -1051,8 +881,9 @@ def _dispatch_admitted(
             result = run_with_notify_lease(lease, runner) or {}
             status = classify(result)
         except Exception as exc:
+            from storage_user_copy import error_type_name
             logger.exception(f"Async delegation{label} %s crashed", delegation_id)
-            result = crash_result(f"{type(exc).__name__}: {exc}", round(time.time() - dispatched_at, 2))
+            result = crash_result(f"{error_type_name(exc)}: {exc}", round(time.time() - dispatched_at, 2))
         finally:
             _finalize(delegation_id, result, status)
 
@@ -1061,31 +892,106 @@ def _dispatch_admitted(
     # The outer dispatch reservation prevents a freeze during this handoff. Retain a worker
     # reservation too: the stall monitor may finalize its registry record before it really exits.
     retirement.acquire()
+    claim = _RunClaim()
+
+    def _claimed_worker() -> None:
+        # A submit that raises AFTER enqueueing (a failed worker-thread start) leaves the item to a
+        # surviving worker: it runs only if the dispatcher has not revoked it, and then owns its release.
+        if not claim.start():
+            return
+        try:
+            _worker()
+        finally:
+            retirement.release()
+            _settle_admission(admission)
+
     try:
-        future = executor.submit(propagate_context_to_thread(_worker))
+        future = executor.submit(propagate_context_to_thread(_claimed_worker))
+
         def worker_done(completed):
-            try:
-                lease.release()
-                if completed.cancelled():
+            # The approval-notify lease ends with the worker. A pool item cancelled before it started
+            # never ran ``_claimed_worker``: finalize it, and release what that worker would have.
+            lease.release()
+            if completed.cancelled() and claim.revoke():
+                try:
                     _finalize(delegation_id, crash_result("Worker cancelled before start", 0), "interrupted")
-            finally:
-                retirement.release()
+                finally:
+                    retirement.release()
+                    _settle_admission(admission)
 
         future.add_done_callback(worker_done)
     except Exception as exc:  # pragma: no cover — pool submit failure is rare
+        if not claim.revoke():  # a surviving worker already started it: dispatched, and still counted
+            logger.warning("Async delegation%s %s started despite a submit error: %s", label, delegation_id, exc)
+            if progress_fn is not None:
+                _ensure_stale_monitor()
+            return {"status": "dispatched", "delegation_id": delegation_id}
         retirement.release()
+        _settle_admission(admission)
         lease.release()
         with _records_lock:
             _records.pop(delegation_id, None)
         if remote := worker_ledger():
             remote.unscheduled(delegation_id)
         else:
-            with _DB_LOCK, _transaction() as conn:
-                conn.execute("DELETE FROM async_delegations WHERE delegation_id=?", (delegation_id,))
+            with _DB_LOCK, _ledger() as store:
+                store.coordination.delete_unscheduled_delegation(delegation_id=delegation_id)
         return {"status": "rejected", "error": f"Failed to schedule async delegation{label}: {exc}"}
     if progress_fn is not None:
         _ensure_stale_monitor()
     return {"status": "dispatched", "delegation_id": delegation_id}
+
+
+class _RunClaim:
+    """One-shot race between a queued unit starting and its dispatcher revoking it: the first wins."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._state: Optional[str] = None
+
+    def _take(self, state: str) -> bool:
+        with self._lock:
+            if self._state is None:
+                self._state = state
+            return self._state == state
+
+    def start(self) -> bool:
+        return self._take("started")
+
+    def revoke(self) -> bool:
+        return self._take("revoked")
+
+
+def _admit_worker_locked() -> Future:
+    """The admitted unit's writer lifetime; caller holds ``_records_lock``. Resolved when its worker
+    returns (or its submit fails and the unit is revoked before any worker started it). An exception
+    before submit leaves it pending: conservative, the SessionDB close is then skipped for the rest of
+    the process."""
+    admission: Future = Future()
+    _worker_futures.add(admission)
+    admission.add_done_callback(_untrack_worker)
+    return admission
+
+
+def _settle_admission(admission: Future) -> None:
+    if not admission.done():
+        admission.set_result(None)
+
+
+def _untrack_worker(future: Future) -> None:
+    with _records_lock:
+        _worker_futures.discard(future)
+
+
+def join_workers(timeout: float) -> int:
+    """Wait up to ``timeout`` seconds for every admitted unit's worker to finish (runner and
+    finalizer, so all of its writes); returns how many are still being dispatched, queued or
+    running (#101093)."""
+    with _records_lock:
+        pending = set(_worker_futures)
+    if pending and timeout > 0:
+        wait_futures(pending, timeout=timeout)
+    return sum(1 for future in pending if not future.done())
 
 
 def dispatch_async_delegation(
@@ -1169,7 +1075,12 @@ def _finalize(delegation_id: str, result: Any, status: str) -> None:
     ``result`` is a dict or a callable receiving the record snapshot (stall path). The record
     stays active ("finalizing") until durable persistence and queue publication finish; otherwise
     process shutdown can kill this daemon worker after status flips but before SQLite commits.
-    A second call for the same id (late runner return after a forced stall) is a no-op."""
+    A second call for the same id (late runner return after a forced stall) is a no-op.
+
+    The claiming actor is a physical writer until persistence and publication finish (V3-ASYNC-01): the claim
+    admits it in ``_worker_futures`` (the same accounting ``join_workers`` gives the close gate), so a stale
+    monitor that finalizes a record whose worker has already returned and settled its own admission still keeps
+    SessionDB open, or is waited for within the quiesce's bound, until its completion write is done."""
     with _records_lock:
         record = _records.get(delegation_id)
         if record is None or record.get("status") not in _ACTIVE_STATES:
@@ -1181,19 +1092,23 @@ def _finalize(delegation_id: str, result: Any, status: str) -> None:
         record["interrupt_fn"] = None  # drop the closure; child is done
         record["progress_fn"] = None  # stop stale-monitor sampling
         snapshot = dict(record)
-    lease = snapshot.get("_approval_lease")
-    if lease is not None:
-        lease.release()
-    final = result(snapshot) if callable(result) else result
-    _push_completion_event(snapshot, _keep_finished_children(snapshot, final, status), status)
-    with _records_lock:
-        if delegation_id in _records:
-            _records[delegation_id]["status"] = status
-            # Only an active record is ever force-finalized under its dispatcher's Context; a
-            # retained completed one would otherwise pin that turn's agent and history.
-            _records[delegation_id].pop("_context", None)
-            _records[delegation_id].pop("_finished_children", None)
-        _prune_completed_locked()
+        finalizer = _admit_worker_locked()
+    try:
+        lease = snapshot.get("_approval_lease")
+        if lease is not None:
+            lease.release()
+        final = result(snapshot) if callable(result) else result
+        _push_completion_event(snapshot, _keep_finished_children(snapshot, final, status), status)
+        with _records_lock:
+            if delegation_id in _records:
+                _records[delegation_id]["status"] = status
+                # Only an active record is ever force-finalized under its dispatcher's Context; a
+                # retained completed one would otherwise pin that turn's agent and history.
+                _records[delegation_id].pop("_context", None)
+                _records[delegation_id].pop("_finished_children", None)
+            _prune_completed_locked()
+    finally:
+        _settle_admission(finalizer)
 
 
 def completion_event(record: dict[str, Any], result: dict[str, Any], status: str) -> tuple[dict, dict, bool]:
@@ -1525,6 +1440,18 @@ def interrupt_all(reason: str = "shutdown", *, resumable: bool = False) -> int:
     return _interrupt_records(targets, "interrupt_all", reason, "Interrupted %d async delegation(s) (%s)")
 
 
+def shutdown_all(reason: str = "shutdown", *, resumable: bool = False) -> int:
+    """Process shutdown: refuse every new dispatch from now on, then ``interrupt_all``. Fenced first,
+    so a dispatch admitted before it is interrupted and a later one refused. ``join_workers`` then
+    tells the closing SessionDB whether the interrupted units have really finished writing.
+    ``resumable`` passes through to ``interrupt_all`` (a gateway shutdown is a restart, not a person
+    stopping the children, so each keeps its resumable record)."""
+    global _shutdown_fenced
+    with _records_lock:
+        _shutdown_fenced = True
+    return interrupt_all(reason, resumable=resumable)
+
+
 def interrupt_for_session(
     session_key: str = "", origin_ui_session_id: str = "", parent_session_id: str = "", reason: str = "session_end",
 ) -> int:
@@ -1577,7 +1504,7 @@ def _unfence(token: Any) -> None:
 
 def _reset_for_tests() -> None:
     """Test-only: clear all state and tear down the executor + monitor."""
-    global _executor, _executor_max_workers, _monitor_thread
+    global _executor, _executor_max_workers, _monitor_thread, _shutdown_fenced
     with _executor_lock:
         if _executor is not None:
             _executor.shutdown(wait=False)
@@ -1592,6 +1519,8 @@ def _reset_for_tests() -> None:
         _records.clear()
         _refused.clear()
         _refused_by.clear()
+        _worker_futures.clear()
+        _shutdown_fenced = False
     with _orphan_lock:
         _offered.clear()
         _startup_replayed.clear()
@@ -1599,5 +1528,3 @@ def _reset_for_tests() -> None:
         _reoffered_at.clear()
     with _held_lock:
         _held_copies.clear()
-    with _SCHEMA_READY_LOCK:
-        _SCHEMA_READY.clear()

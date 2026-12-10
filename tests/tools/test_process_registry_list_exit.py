@@ -38,7 +38,8 @@ def test_list_leaves_live_reader_as_completion_owner():
 
     listed = registry.list_sessions(session_key="owner-session")
 
-    assert listed[0]["status"] == "exited"
+    # The reader still owns the outcome: pending, never listed as final (MEMCG-R7-12).
+    assert listed[0]["status"] == "settling" and "exit_code" not in listed[0]
     assert session._reader_finish_requested.is_set()
     assert session.id in registry._running
     assert registry.completion_queue.empty()
@@ -52,14 +53,14 @@ def test_list_leaves_live_reader_as_completion_owner():
 
 
 @pytest.mark.platforms("posix")
-def test_poll_during_the_readers_final_drain_keeps_the_whole_output(tmp_path):
+def test_poll_during_the_readers_final_drain_keeps_the_whole_output(tmp_path, monkeypatch):
     """A child that ends on a burst exits with its tail still in the pipe. A poll landing while the reader
     is behind must report, and leave in the completion, the whole output — not the chunk read so far."""
     import threading
 
     import tools.process_registry as module
 
-    module._SYSTEMD_SCOPE_AVAILABLE = False
+    monkeypatch.setattr(module, "_systemd_run_user_scope_available", lambda env=None: False)
     registry = module.ProcessRegistry()
     stalled, release = threading.Event(), threading.Event()
 
@@ -105,7 +106,7 @@ def _probe(root):
     import tools.process_registry as module
 
     assert ctypes.CDLL(None).prctl(36, 1, 0, 0, 0) == 0  # PR_SET_CHILD_SUBREAPER
-    module._SYSTEMD_SCOPE_AVAILABLE = False  # Own the test process tree, not a host service.
+    module._systemd_run_user_scope_available = lambda env=None: False  # Own the test process tree, not a host service.
     # This process is the subreaper whose final wait collects every descendant; an idle owner-death
     # supervisor would hold that wait for its 30 s grace.
     from hermes_cli import process_identity

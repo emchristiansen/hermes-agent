@@ -91,8 +91,10 @@ def test_telegram_fifo_unknown_and_current_authorization_survive_sigkill(tmp_pat
            'platforms': {'telegram': {'enabled': True, 'extra': {
                'base_url': f'http://127.0.0.1:{bot.server_port}/bot', 'dm_policy': 'allowlist'}}},
            'auxiliary': {'title_generation': {'enabled': False}},
-           # The default `interrupt` mode redirects a follow-up into the running turn instead of
-           # admitting it; the FIFO contract under test needs follow-ups queued behind the head.
+           # Upstream needs ``queue`` here for follow-ups to be admitted behind the head. In the fork every
+           # message steers whatever this names (Eric, 2026-11-04; gateway/run_config_loaders.py
+           # _effective_busy_input_mode): messaging-platform text to a busy chat steers through the
+           # messaging busy path, before admission (gateway/session_busy_ingress.py).
            'display': {'busy_input_mode': 'queue'},
            'platform_toolsets': {'telegram': []}, 'terminal': {'cwd': str(home)}}
     (home / 'config.yaml').write_text(json.dumps(cfg))
@@ -112,13 +114,16 @@ def test_telegram_fifo_unknown_and_current_authorization_survive_sigkill(tmp_pat
 
     update_id = 0
 
-    def send(uid, text, status):
+    def push(uid, text):
         nonlocal update_id
         update_id += 1
         bot.updates.put({'update_id': update_id, 'message': {
             'message_id': update_id, 'date': int(time.time()),
             'chat': {'id': uid, 'type': 'private', 'first_name': 'Owned'},
             'from': {'id': uid, 'is_bot': False, 'first_name': 'Owned'}, 'text': text}})
+
+    def send(uid, text, status):
+        push(uid, text)
         wait_for(lambda: rows().get(text, {}).get('status') == status, diagnostic)
 
     boots = []
@@ -128,14 +133,17 @@ def test_telegram_fifo_unknown_and_current_authorization_survive_sigkill(tmp_pat
             send(202, 'WARM_HISTORY', 'terminal')
             send(202, 'BLOCK_STARTED', 'started')
             assert model.blocked.wait(20), diagnostic()
-            send(202, 'NEVER_REPLAY', 'queued')
+            # Steered into the running turn (its steer ack is the reply), never admitted as a FIFO row.
+            push(202, 'NEVER_REPLAY')
+            wait_for(lambda: any('Steered into current run' in m.get('text', '').replace('\\', '') for m in bot.sent),
+                     diagnostic)
+            assert 'NEVER_REPLAY' not in rows()
             send(101, 'SAFE_FIRST', 'queued')
             send(101, 'SAFE_SECOND', 'queued')
             send(303, 'REVOKED_FIRST', 'queued')
             send(303, 'REVOKED_SECOND', 'queued')
             before = rows()
             assert before['SAFE_FIRST']['session'] == before['SAFE_SECOND']['session']
-            assert before['BLOCK_STARTED']['session'] == before['NEVER_REPLAY']['session']
             boots.append({'pid': proc.pid, 'epoch': desc['authority_epoch']})
             proc.kill()
             assert proc.wait(timeout=10) == -9
@@ -144,10 +152,12 @@ def test_telegram_fifo_unknown_and_current_authorization_survive_sigkill(tmp_pat
         for _ in range(2):
             with daemon(root, home, env, barrier=False) as (proc, desc):
                 wait_for(lambda: rows()['SAFE_SECOND']['status'] == 'terminal', diagnostic)
+                # The head lost before any tool step is queued again at the first restart and runs
+                # once (lost-turn redelivery, "msg-retry"; gateway/session_message_redelivery.py).
+                wait_for(lambda: rows()['BLOCK_STARTED']['status'] == 'terminal', diagnostic)
                 after = rows()
                 assert after['SAFE_FIRST']['status'] == 'terminal'
-                assert after['BLOCK_STARTED']['status'] == 'unknown'
-                assert after['NEVER_REPLAY']['status'] == 'queued'
+                assert 'NEVER_REPLAY' not in after
                 assert after['REVOKED_FIRST'] == before['REVOKED_FIRST']
                 assert after['REVOKED_SECOND'] == before['REVOKED_SECOND']
                 for text in before:
@@ -159,12 +169,17 @@ def test_telegram_fifo_unknown_and_current_authorization_survive_sigkill(tmp_pat
         with daemon(root, home, env, barrier=False) as (proc, desc):
             wait_for(lambda: rows()['REVOKED_SECOND']['status'] == 'terminal', diagnostic)
             assert rows()['REVOKED_FIRST']['status'] == 'terminal'
-            assert rows()['NEVER_REPLAY']['status'] == 'queued'
+            assert 'NEVER_REPLAY' not in rows()
             boots.append({'pid': proc.pid, 'epoch': desc['authority_epoch']})
         texts = [next(m['content'] for m in reversed(r['messages']) if m['role'] == 'user') for r in model.requests]
         markers = ['WARM_HISTORY', 'BLOCK_STARTED', 'SAFE_FIRST', 'SAFE_SECOND', 'REVOKED_FIRST', 'REVOKED_SECOND']
-        observed = [next((marker for marker in markers if marker in text), text) for text in texts]
-        assert observed == markers, observed
+        # The steered NEVER_REPLAY lived only in the killed owner's running turn (not this test's subject).
+        observed = [next((marker for marker in markers if marker in text), text) for text in texts
+                    if 'NEVER_REPLAY' not in text]
+        # The lost attempt, then its one redelivery at the first restart.
+        assert sorted(observed) == sorted([*markers, 'BLOCK_STARTED']), observed
+        assert observed[:2] == ['WARM_HISTORY', 'BLOCK_STARTED'] and observed[-2:] == ['REVOKED_FIRST', 'REVOKED_SECOND'], observed
+        assert observed.index('SAFE_FIRST') < observed.index('SAFE_SECOND'), observed
         assert len(set(b['pid'] for b in boots)) == len(boots)
         assert all(b['epoch'] > a['epoch'] for a, b in itertools.pairwise(boots))
         assert 'getUpdates' in bot.calls and bot.sent

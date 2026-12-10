@@ -231,12 +231,17 @@ def test_messaging_tool_events_carry_no_diff_or_todo_frame():
 
 @pytest.mark.parametrize('platform', [Platform.LOCAL, Platform.TELEGRAM])
 def test_prompts_carry_the_gateway_wait_window_only_for_local_viewers(monkeypatch, platform):
+    from gateway.session_events import SessionEvents
     from gateway.session_pending_controls import PendingControls
-    import threading
     monkeypatch.setattr('tools.approval_context._get_approval_timeout', lambda: 90)
     monkeypatch.setattr('tools.clarify_gateway.get_clarify_timeout', lambda: 600)
-    published = []
-    events = SimpleNamespace(lock=threading.RLock(), publish=lambda sid, prompt, event_type: published.append((event_type, prompt)))
+    # The real stream, stamped as SessionAuthority._stamp_claim stamps a claimed turn: registration
+    # captures that owning stamp and each request frame carries it (MR-SCOPE28).
+    events = SessionEvents()
+    claim = {'authority_epoch': 'epoch-1', 'execution_generation': 1, 'admission_id': 'admission-1'}
+    events.execution = dict(claim)
+    frames = []
+    events.observers.add(frames.append)
     controls = PendingControls(events)
     authority = SimpleNamespace(
         check_approval_generation=lambda *a: None,
@@ -250,7 +255,14 @@ def test_prompts_carry_the_gateway_wait_window_only_for_local_viewers(monkeypatc
     entry = SimpleNamespace(clarify_id='c1', question='Which?', choices=['x'], multi_select=False)
     from gateway import local_viewer_events
     authority.register_clarify('s', 1, entry, timeout_s=local_viewer_events.prompt_timeout_s(turn, 'clarify'))
-    approval, clarify = published[0][1], published[1][1]
+    assert [frame['params']['type'] for frame in frames] == ['approval.request', 'clarify.request']
+    for frame in frames:
+        assert frame['params']['session_id'] == 's'
+        assert {key: frame['params'][key] for key in claim} == claim
+    assert events.execution == claim  # registration copies the stamp; it never rewrites the stream's
+    approval, clarify = (frame['params']['payload'] for frame in frames)
+    assert (approval['prompt_id'], clarify['prompt_id']) == ('a1', 'c1')
+    assert approval['execution_generation'] == clarify['execution_generation'] == 1
     if platform == Platform.LOCAL:
         assert (approval['timeout_s'], clarify['timeout_s']) == (90, 600)
         from tui_gateway.contracts.canonical_sessions import CanonicalPendingPrompt
@@ -591,7 +603,7 @@ def test_subagent_roster_retains_running_child_after_fallback_evicts_parent():
         # After a replacement parent is built, and through _owner_objects when no resident parent is cached, only the matching (db_a, route-a) fallback child is returned.
         assert [r['subagent_id'] for r in subagent_records(replacement)] == ['fallback-child']
         authority_a = SimpleNamespace(
-            db=db_a, runner=SimpleNamespace(), agent=lambda ref: None,
+            persistence=db_a, runner=SimpleNamespace(), agent=lambda ref: None,
             store=SimpleNamespace(_entries={'route-a': SimpleNamespace(session_id='same-parent')}),
             sessions={'same-parent': SimpleNamespace(route='route-a', source=SimpleNamespace(platform=Platform.TELEGRAM))})
         ref = SimpleNamespace(profile_id='p', session_id='same-parent')
@@ -614,18 +626,16 @@ def test_subagent_roster_retains_running_child_after_fallback_evicts_parent():
         # Ancestry is walked backward from the live session on the real store, so an orphaned closed sibling under a compressed parent never hides the evicted parent's children.
         import tempfile
         from pathlib import Path
-        from hermes_state import SessionDB
+        from persistence_assembly import open_persistence, profile_scope
+        from tests.fixtures.storage_seed import seed_session
         with tempfile.TemporaryDirectory() as tmp:
-            real_db = SessionDB(db_path=Path(tmp) / 'state.db')
+            real_db = open_persistence(profile_scope(home=Path(tmp)))
             with real_db:
-                real_db.create_session('same-parent', source='cli')
-                real_db.end_session('same-parent', 'compression')
-                real_db.create_session('orphan', source='cli', parent_session_id='same-parent')
-                real_db.end_session('orphan', 'ws_orphan_reap')
-                real_db.create_session('live', source='cli', parent_session_id='same-parent')
-                real_db.end_session('live', 'compression')
-                real_db.create_session('tip', source='cli', parent_session_id='live')
-                real_db.create_session('elsewhere', source='cli')
+                seed_session(real_db, 'same-parent', 'cli', end_reason='compression')
+                seed_session(real_db, 'orphan', 'cli', parent_session_id='same-parent', end_reason='ws_orphan_reap')
+                seed_session(real_db, 'live', 'cli', parent_session_id='same-parent', end_reason='compression')
+                seed_session(real_db, 'tip', 'cli', parent_session_id='live')
+                seed_session(real_db, 'elsewhere', 'cli')
                 original._session_db = real_db
                 assert [r['subagent_id'] for r in subagent_records(None, session_id='tip', session_db=real_db, route='route-a')] == ['fallback-child']
                 assert subagent_records(None, session_id='elsewhere', session_db=real_db, route='route-a') == []

@@ -338,7 +338,12 @@ def test_native_gateway_runtime_live(harness):
             assert await asyncio.to_thread(peer.blocked.wait, 30)
             tail = await ok(second, 'prompt.submit', session_id=sid, input_id='fifo-tail', text='FIFO_TAIL')
             assert tail['status'] == 'queued', tail
-            assert admissions(home)['fifo-head'] == 'started' and admissions(home)['fifo-tail'] == 'queued', admissions(home)
+            # Every message steers (Eric, 2026-11-04; gateway/session_busy_ingress.py admitted): the tail
+            # admitted behind the running head is handed to it (terminal, outcome ``steering``); not
+            # consumed by that turn, it still runs as its own turn after it, in order (below).
+            await asyncio.to_thread(wait_status, home, 'fifo-tail', 'terminal', 20)
+            handed = dict(query(home, 'SELECT request_id, outcome FROM session_admissions'))
+            assert admissions(home)['fifo-head'] == 'started' and handed['fifo-tail'] == 'steering', (admissions(home), handed)
             peer.release.set()
             completed = []
             async with asyncio.timeout(60):
@@ -427,7 +432,13 @@ def test_native_gateway_runtime_live(harness):
 
 def test_native_owner_hard_kill_recovers_queued_admission_once(harness):
     """Kill the owner (terminate_pid, never SIGKILL) with a committed queued admission held
-    behind execution scheduling; every ordinary restart executes it exactly once."""
+    behind execution scheduling; every ordinary restart executes it exactly once.
+
+    The fork's contracts replace upstream's paused ``unknown`` head here: the head lost mid-run reached
+    no tool step, so the next owner queues it again (lost-turn redelivery, "msg-retry"); the follower
+    admitted behind it was handed to that claim (every message steers, Eric 2026-11-04) and, its steer
+    never confirmed, is queued again and runs after the head (followers claimed past an unknown head).
+    Each runs once at the first restart and never again at the second."""
     home, env, peer = harness['home'], harness['env'], harness['peer']
     pids, epochs, sessions = [], [], {}
 
@@ -448,14 +459,18 @@ def test_native_owner_hard_kill_recovers_queued_admission_once(harness):
 
     async def after_restart(desc):
         await asyncio.to_thread(wait_status, home, 'queued', 'terminal', 60)
-        rows = admissions(home)
-        assert rows['started'] == 'unknown' and rows['follower'] == 'queued', rows
+        await asyncio.to_thread(wait_status, home, 'started', 'terminal', 60)
+        await asyncio.to_thread(wait_status, home, 'follower', 'terminal', 60)
+        outcomes = dict(query(home, 'SELECT request_id, outcome FROM session_admissions'))
+        assert outcomes['started'] == outcomes['follower'] == 'completed', outcomes
         async with websocket(home, desc) as ws:
             resumed = await ok(ws, 'session.resume', session_id=sessions['safe'])
             history = json.dumps(resumed['messages'])
             assert 'NATIVE_ACK_WARM' in history and 'NATIVE_ACK_SAFE_QUEUE' in history, resumed
-            paused = await ok(ws, 'session.resume', session_id=sessions['blocked'])
-            assert any(p['status'] == 'unknown' for p in paused['pending']), paused
+            redelivered = await ok(ws, 'session.resume', session_id=sessions['blocked'])
+            assert not redelivered['pending'], redelivered
+            history = json.dumps(redelivered['messages'])
+            assert 'NATIVE_ACK_BLOCK_STARTED' in history and 'NATIVE_ACK_NEVER_REPLAY' in history, redelivered
 
     with daemon(home, env, 'first.log', fixture='api_recovery_daemon.py') as (owner, desc, _):
         pids.append(owner.pid); epochs.append(desc['authority_epoch'])
@@ -469,8 +484,9 @@ def test_native_owner_hard_kill_recovers_queued_admission_once(harness):
             asyncio.run(after_restart(desc))
             assert planned_stop(home, owner, desc) == 0
     texts = [r['text'] for r in peer.requests]
-    assert texts.count('SAFE_QUEUE') == 1 and texts.count('BLOCK_STARTED') == 1, texts
-    assert 'NEVER_REPLAY' not in texts, texts
+    # The lost attempt and its one redelivery; the follower once, after the redelivered head.
+    assert texts.count('SAFE_QUEUE') == 1 and texts.count('BLOCK_STARTED') == 2, texts
+    assert texts.count('NEVER_REPLAY') == 1 and texts.index('NEVER_REPLAY') > max(i for i, t in enumerate(texts) if t == 'BLOCK_STARTED'), texts
     assert epochs == sorted(set(epochs)) and len(set(pids)) == 3, (pids, epochs)
     print(json.dumps({'pids': pids, 'epochs': epochs, 'inference_texts': texts, 'rows': admissions(home)}))
 

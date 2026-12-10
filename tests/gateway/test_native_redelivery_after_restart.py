@@ -71,7 +71,6 @@ async def _admitted_before_crash(runner, adapter, *, started, **event_fields):
     from gateway.session_authority import initialize_session_authority
     from gateway.session_ingress_context import native_callback
     from hermes_constants import get_hermes_home
-    from hermes_state_runtime import claim_session_input
     source = adapter.build_source(chat_id='42', chat_type='dm', user_id='42', thread_id='T1')
     first = await initialize_session_authority(runner, profile_id=str(get_hermes_home()), instance_id='before-crash')
     first._schedule = lambda ref: None  # the crash: its drain never ran
@@ -80,7 +79,7 @@ async def _admitted_before_crash(runner, adapter, *, started, **event_fields):
     with native_callback(runner, original, get_hermes_home()):
         receipt = await first.admit_native(original)
     if started:
-        claim_session_input(first.db, epoch=first.epoch, session_id=receipt.ref.session_id)
+        first.persistence.admissions.claim(epoch=first.epoch, session_id=receipt.ref.session_id)
     return source, receipt
 
 
@@ -98,7 +97,7 @@ async def _restart(runner):
 @pytest.mark.parametrize('rehydrated', [False, True], ids=['arrival-time', 'arrival-time-and-thread-context'])
 async def test_redelivery_after_restart_is_answered_once_not_refused(tmp_path, monkeypatch, rehydrated):
     from gateway.platforms.event import MessageEvent
-    from hermes_state_runtime import list_session_admissions
+    from gateway.session_authority import admission_row
     runner, adapter, sent, calls = await _gateway(tmp_path, monkeypatch)
     source, receipt = await _admitted_before_crash(runner, adapter, started=False)
     try:
@@ -109,7 +108,8 @@ async def test_redelivery_after_restart_is_answered_once_not_refused(tmp_path, m
             text='hello', source=source, message_id=MESSAGE_ID,
             channel_context='[thread history fetched after the restart]' if rehydrated else None))
         await _settled(adapter, sent, calls, want=lambda: 'the answer' in sent)
-        rows = list_session_admissions(second.db, session_id=receipt.ref.session_id, pending_only=False)
+        rows = [admission_row(row) for row in second.persistence.admissions.list(
+            session_id=receipt.ref.session_id, pending_only=False)]
     finally:
         runner.session_store.close_all_db_handles()
     replies = [text for text in sent if 'home channel' not in text]  # the first-contact /sethome tip is not a reply
@@ -119,23 +119,27 @@ async def test_redelivery_after_restart_is_answered_once_not_refused(tmp_path, m
 
 
 @pytest.mark.asyncio
-async def test_redelivery_of_a_turn_lost_mid_run_tells_the_chat_it_is_paused(tmp_path, monkeypatch):
-    """Killed mid-turn: the turn is ``unknown`` and never replayed (GW-10). The redelivery is that
-    admission, so the chat gets the pause notice naming the way out, not a generic refusal."""
+async def test_redelivery_of_a_turn_lost_mid_run_before_any_tool_runs_it_once(tmp_path, monkeypatch):
+    """Killed mid-turn before any tool step: the fork's lost-turn redelivery ("msg-retry", Eric: every
+    message is delivered at least once; gateway/session_message_redelivery.py) queues the turn again at
+    the next owner instead of upstream's paused ``unknown`` (GW-10). The provider's redelivery is that
+    same admission, so the message runs once more, is answered once, and no pause notice is sent."""
     from gateway.platforms.event import MessageEvent
-    from hermes_state_runtime import list_session_admissions
+    from gateway.session_authority import admission_row
     runner, adapter, sent, calls = await _gateway(tmp_path, monkeypatch)
     source, receipt = await _admitted_before_crash(runner, adapter, started=True)
     try:
         second = await _restart(runner)
         await adapter.handle_message(MessageEvent(text='hello', source=source, message_id=MESSAGE_ID))
         await _settled(adapter, sent, calls, want=lambda: bool(sent))
-        rows = list_session_admissions(second.db, session_id=receipt.ref.session_id, pending_only=False)
+        rows = [admission_row(row) for row in second.persistence.admissions.list(
+            session_id=receipt.ref.session_id, pending_only=False)]
     finally:
         runner.session_store.close_all_db_handles()
-    assert calls == [], 'a turn lost mid-run is never replayed'
-    assert [row['status'] for row in rows] == ['unknown']
-    assert len(sent) == 1 and 'paused' in sent[0] and '/discard' in sent[0], sent
+    assert calls == ['hello'], 'a turn lost before any tool runs again, once'
+    assert [(row['status'], row['outcome']) for row in rows] == [('terminal', 'completed')], rows
+    replies = [text for text in sent if 'home channel' not in text]  # the first-contact /sethome tip is not a reply
+    assert replies == ['the answer'], sent
 
 
 @pytest.mark.asyncio
@@ -143,7 +147,7 @@ async def test_changed_content_under_an_admitted_id_still_conflicts_and_says_so(
     """Exactly-once is unchanged: other user content under the same provider id is not this
     admission. It is still refused, and the chat is told why instead of a generic turn error."""
     from gateway.platforms.event import MessageEvent
-    from hermes_state_runtime import list_session_admissions
+    from gateway.session_authority import admission_row
     runner, adapter, sent, calls = await _gateway(tmp_path, monkeypatch)
     source, receipt = await _admitted_before_crash(runner, adapter, started=False)
     try:
@@ -151,7 +155,8 @@ async def test_changed_content_under_an_admitted_id_still_conflicts_and_says_so(
         await _settled(adapter, sent, calls, want=lambda: 'the answer' in sent)  # the committed row runs
         await adapter.handle_message(MessageEvent(text='a different message', source=source, message_id=MESSAGE_ID))
         await _settled(adapter, sent, calls, want=lambda: len(sent) >= 2)
-        rows = list_session_admissions(second.db, session_id=receipt.ref.session_id, pending_only=False)
+        rows = [admission_row(row) for row in second.persistence.admissions.list(
+            session_id=receipt.ref.session_id, pending_only=False)]
     finally:
         runner.session_store.close_all_db_handles()
     assert calls == ['hello']

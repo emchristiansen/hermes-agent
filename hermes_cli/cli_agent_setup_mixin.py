@@ -176,7 +176,7 @@ def _collect_resume_entries(display_history, disp: dict, clean_assistant):
     screen, retitle the window or restyle the panel. Pure-reasoning assistant rows with no
     visible output are skipped, as are tool-call-only rows when ``resume_skip_tool_only``.
     """
-    from agent.message_metadata import withheld_prompt_text
+    from session_rules.turns import withheld_prompt_text
     from tools.ansi_strip import sanitize_display_text as _sanitize_display_text
     max_user_len = int(disp.get("resume_max_user_chars", 300))
     max_asst_len = int(disp.get("resume_max_assistant_chars", 200))
@@ -562,6 +562,15 @@ class CLIAgentSetupMixin:
                 self.session_id = resolved_id
         return session_meta
 
+    def _gateway_attached(self) -> bool:
+        """Whether "Resumed session" is true here: off the gateway the local store is the session;
+        on it, only once ``_ensure_gateway_session`` attached it. Until then the history is only the
+        read-only reader's copy, and a refused attach must never be preceded by a resume claim."""
+        from hermes_cli.gateway_session_store import GatewaySessionStore
+        if not isinstance(getattr(self, "_session_db", None), GatewaySessionStore):
+            return True
+        return bool(getattr(self, "_gateway_session_open", False))
+
     def _restore_session_state(self, session_meta, *, quiet: bool = False) -> None:
         """Restore cwd / yolo / model from the resumed session's metadata."""
         self._restore_session_cwd(session_meta, quiet=quiet)
@@ -623,10 +632,11 @@ class CLIAgentSetupMixin:
             msg_count = len([m for m in restored if m.get("role") == "user"])
             title_part = f" \"{session_meta['title']}\"" if session_meta.get("title") else ""
             counts = _resume_counts(msg_count, len(restored))
-            _say(
-                f"{t('cli.resume.resumed_session')} {self.session_id}{title_part} {counts}",
-                f"[bold {_accent_hex()}]{_escape(t('cli.resume.resumed_session'))}[/] [bold]{_escape(self.session_id)}[/]"
-                f"[bold {_accent_hex()}]{_escape(title_part)}[/] {counts}")
+            if self._gateway_attached():
+                _say(
+                    f"{t('cli.resume.resumed_session')} {self.session_id}{title_part} {counts}",
+                    f"[bold {_accent_hex()}]{_escape(t('cli.resume.resumed_session'))}[/] [bold]{_escape(self.session_id)}[/]"
+                    f"[bold {_accent_hex()}]{_escape(title_part)}[/] {counts}")
             self._restore_session_state(session_meta, quiet=_quiet_mode)
         else:
             no_messages = t("cli.resume.session_no_messages", session_id=self.session_id)
@@ -709,6 +719,7 @@ class CLIAgentSetupMixin:
                 provider_data_collection=self._provider_data_collection,
                 openrouter_min_coding_score=self._openrouter_min_coding_score,
                 session_id=self.session_id, platform="cli", session_db=self._session_db,
+                persistence=getattr(self._session_db, "persistence", None),
                 clarify_callback=clarify_callback, connection_callback=connection_callback,
                 connection_update_callback=None if single_query_mode else self._connection_on_change,
                 # The gateway's model-guard refusal is asked like main's own guard; -q cannot answer it.
@@ -725,7 +736,8 @@ class CLIAgentSetupMixin:
                 checkpoint_max_total_size_mb=self.checkpoint_max_total_size_mb,
                 checkpoint_max_file_size_mb=self.checkpoint_max_file_size_mb,
                 pass_session_id=self.pass_session_id, skip_context_files=self.ignore_rules,
-                skip_memory=self.ignore_rules, tool_progress_callback=self._on_tool_progress,
+                skip_memory=self.ignore_rules or getattr(self, "skip_memory", False),
+                tool_progress_callback=self._on_tool_progress,
                 tool_start_callback=self._on_tool_start if self._inline_diffs_enabled else None,
                 tool_complete_callback=self._on_tool_complete if self._inline_diffs_enabled else None,
                 stream_delta_callback=self._stream_delta if self.streaming_enabled else None,
@@ -741,6 +753,12 @@ class CLIAgentSetupMixin:
             import cli as _cli
             _cli._active_agent_ref = self.agent
             self.agent.control_update_callback = self._mark_automation_stale
+            # --skip-memory is the gateway session's policy, not this client's: the launch carries it
+            # (``_gateway_launch``: ``skip_memory``), the resume check refuses a mismatch (``check_resume_policy``),
+            # and the gateway applies it to the agent that runs every turn and to its children
+            # (``session_execution``: ``apply_session_skip_memory``). This GatewayAgent holds no memory store and
+            # only reflects the session's tool surface (read-only ``tools``/``valid_tool_names``), so nothing is
+            # applied here (SKM-07).
             # Seed the agent's once-per-lifecycle auto_load cache with the bytes the preload
             # thread rendered, so the shared prompt path never re-reads config or skill files.
             _auto_result = getattr(self, "_auto_load_skills_result", None)
@@ -798,14 +816,14 @@ class CLIAgentSetupMixin:
         if not self._session_db:
             return None
         from cli import logger
-        from hermes_state import SessionResumeTooLargeError
+        from persistence.conversation.messages import ResumeTooLarge
         try:
             safety_check = getattr(self._session_db, "assert_resume_safe", None)
             if not callable(safety_check):
                 return None
             safety_check(getattr(self, "_resume_read_id", None) or self.session_id,
                          **({"tip_only": True} if tip_only else {}))
-        except SessionResumeTooLargeError as exc:
+        except ResumeTooLarge as exc:
             return str(exc)
         except Exception as exc:
             logger.warning(
@@ -836,7 +854,7 @@ class CLIAgentSetupMixin:
         if (kanban_refusal := kanban_resume_refusal(self._session_db, self._resume_read_id)):
             self._console_print(f"[bold red]{_escape(kanban_refusal)}[/]")
             self._resumed = False
-            from hermes_state_ids import new_session_id
+            from session_rules.session_ids import new_session_id
             self.session_id = new_session_id(self.session_start)
             return False
         resume_limit_error = self._resume_history_limit_error()
@@ -858,9 +876,10 @@ class CLIAgentSetupMixin:
         # role=user rows without display_kind.
         msg_count = len([m for m in self._resume_display_history if is_user_originated_turn(m)])
         title_part = f' "{session_meta["title"]}"' if session_meta.get("title") else ""
-        self._console_print(
-            f"[{accent_color}]{_escape(t('cli.resume.resumed_session'))} [bold]{self.session_id}[/bold]"
-            f"{title_part} {_resume_counts(msg_count, len(restored))}[/]")
+        if self._gateway_attached():
+            self._console_print(
+                f"[{accent_color}]{_escape(t('cli.resume.resumed_session'))} [bold]{self.session_id}[/bold]"
+                f"{title_part} {_resume_counts(msg_count, len(restored))}[/]")
         self._restore_session_state(session_meta)
         self._reopen_session()
         return True

@@ -3,6 +3,7 @@
 import logging
 import os
 import sys
+import threading
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -460,6 +461,25 @@ class TestBuildContextFilesPrompt:
         result = build_context_files_prompt(cwd=None, skip_soul=True)
         assert "Never give up" not in result
         assert result == ""
+
+    @pytest.mark.platforms("linux", "macos")
+    def test_deleted_launch_dir_skips_project_context_and_loads_soul(self, monkeypatch, tmp_path):
+        """A Kanban worker's workspace is removed under it (#138015): the prompt rebuild and the
+        /context manifest must skip project context, not raise from os.getcwd()."""
+        from agent.context_file_sources import list_context_file_sources
+
+        home = tmp_path / "hermes_home"
+        home.mkdir()
+        (home / "SOUL.md").write_text("Keep responses concise.", encoding="utf-8")
+        doomed = tmp_path / "workspace"
+        doomed.mkdir()
+        (doomed / "AGENTS.md").write_text("project rules", encoding="utf-8")
+        monkeypatch.chdir(doomed)
+        doomed.joinpath("AGENTS.md").unlink()
+        doomed.rmdir()
+
+        assert "Keep responses concise." in build_context_files_prompt(home_override=home)
+        assert [s["label"] for s in list_context_file_sources(home_override=home)] == ["SOUL.md"]
 
 
 
@@ -1078,18 +1098,24 @@ class TestContextFileReadTimeout:
         pb_mod = sys.modules[build_context_files_prompt.__module__]
         monkeypatch.setattr(pb_mod, "_get_context_file_read_timeout", lambda: 0.05)
 
-        original_read_text = Path.read_text
+        # The reader blocks in Path.open (_read_text_with_timeout opens the file itself); the slow
+        # .hermes.md read hangs until the test ends, so only the timeout can return it.
+        original_open = Path.open
+        release = threading.Event()
 
-        def slow_read_text(self, *args, **kwargs):
+        def slow_open(self, *args, **kwargs):
             if self.name == ".hermes.md":
-                time.sleep(0.6)
-            return original_read_text(self, *args, **kwargs)
+                release.wait(timeout=5)
+            return original_open(self, *args, **kwargs)
 
-        monkeypatch.setattr(Path, "read_text", slow_read_text)
+        monkeypatch.setattr(Path, "open", slow_open)
 
         start = time.monotonic()
-        with caplog.at_level(logging.WARNING, logger=pb_mod.__name__):
-            result = build_context_files_prompt(cwd=str(tmp_path))
+        try:
+            with caplog.at_level(logging.WARNING, logger=pb_mod.__name__):
+                result = build_context_files_prompt(cwd=str(tmp_path))
+        finally:
+            release.set()
         elapsed = time.monotonic() - start
 
         assert elapsed < 0.4, f"context load blocked for {elapsed:.2f}s"

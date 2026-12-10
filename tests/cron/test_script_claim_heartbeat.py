@@ -467,9 +467,12 @@ def test_self_removed_job_crash_skips_mark_job_run(tmp_path, monkeypatch):
         crash=RuntimeError("boom after self-removal"), expect_result=False)
 
     marked.assert_not_called()
+    # Fork (bc3494596d): the crash notice is accepted into the durable delivery queue (sent by the
+    # drain, which settles the run's outcome afterwards), so the run's ledger books the handoff.
+    _delivered.assert_called_once()
     finished.assert_called_once_with(
         "self-removal-crash-execution", success=False,
-        error="boom after self-removal", delivery_outcome="delivered")
+        error="boom after self-removal", delivery_outcome="queued")
 
 
 def test_self_removal_followed_by_replacement_record_stays_fail_closed(tmp_path, monkeypatch):

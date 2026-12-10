@@ -84,7 +84,8 @@ def _owner(tmp_path):
         return crashed, len(replies('RECOVERY_ACK_' + marker)), sum(marker in p for p in prompts)
 
     try:
-        yield SimpleNamespace(crash_then_restart=crash_then_restart, status=status, diagnostic=diagnostic)
+        yield SimpleNamespace(crash_then_restart=crash_then_restart, status=status, diagnostic=diagnostic,
+                              sent=lambda: bot.sent)
     finally:
         for peer in (model, bot):
             peer.shutdown()
@@ -98,8 +99,17 @@ def test_terminal_native_reply_is_delivered_once_after_owner_death_without_new_i
         assert (delivered, inferences) == (1, 1), probe.diagnostic()
 
 
-def test_reply_of_a_turn_lost_before_its_terminal_commit_is_never_delivered(tmp_path):
+def test_a_turn_lost_before_its_terminal_commit_is_run_again_and_the_chat_is_told(tmp_path):
+    """Upstream leaves the turn ``unknown`` and never delivers its uncommitted reply. In the fork a turn
+    lost before any tool step is queued again at the next owner (lost-turn redelivery, "msg-retry";
+    gateway/session_message_redelivery.py; Eric: at least once, "you may see it answered twice"): the
+    chat gets the lost turn's boundary with the redelivery notice (as a recovered reply), then the
+    redelivered turn's answer, and the model is asked once more."""
+    from gateway.session_message_redelivery import REDELIVERY_NOTICE
     with _owner(tmp_path) as probe:
         crashed, delivered, inferences = probe.crash_then_restart('KILL_BEFORE_COMMIT')
-        assert crashed == 'started' and probe.status()['KILL_BEFORE_COMMIT'] == 'unknown', probe.diagnostic()
-        assert (delivered, inferences) == (0, 1), probe.diagnostic()
+        assert crashed == 'started' and probe.status()['KILL_BEFORE_COMMIT'] == 'terminal', probe.diagnostic()
+        assert (delivered, inferences) == (2, 2), probe.diagnostic()
+        head = REDELIVERY_NOTICE.split('.')[0]  # MarkdownV2 escapes the full stop
+        notices = [body for body in probe.sent() if head in str(body.get('text', '')).replace('\\', '')]
+        assert len(notices) == 1, probe.diagnostic()

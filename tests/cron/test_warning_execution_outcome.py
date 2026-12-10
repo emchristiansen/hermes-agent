@@ -32,7 +32,7 @@ def test_real_run_ledger_and_incident_match_actual_presentation(tmp_path, monkey
         sent.append(text)
         return {"success": True, "message_id": "receipt"}
 
-    monkeypatch.setattr("tools.send_message_tool._send_to_platform", send)
+    monkeypatch.setattr("gateway.outbound.send._send_to_platform", send)
 
     def run(job, **kwargs):
         if mode == "crash":
@@ -59,8 +59,9 @@ def test_real_run_ledger_and_incident_match_actual_presentation(tmp_path, monkey
     expected_suppression = suppress and mode != "success"
     # Every agent run (in-process or restart-safe worker) hands its send to the durable queue
     # (gateway-attached cron): the ledger books the handoff and the gateway's drain performs
-    # (or suppresses) the send. Only a crash notice is sent inline.
-    queued_lane = mode != "crash"
+    # (or suppresses) the send. Fork (bc3494596d, _deliver_crash_failure "accepting only the message
+    # for durable retry"): a crash notice takes the same durable queue, never an inline send.
+    queued_lane = True
     if queued_lane:
         assert len(sent) == 0
         assert row["delivery_outcome"] == "queued"

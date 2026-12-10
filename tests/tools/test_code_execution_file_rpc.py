@@ -22,7 +22,8 @@ CALLS = {
                      "limit": 4, "offset": 2, "output_mode": "count", "context": 3, "order": "modified"},
     "patch": {"path": "output", "old_string": "old", "new_string": "new", "replace_all": True,
               "mode": "replace", "patch": None, "cross_profile": False},
-    "terminal": {"command": "echo fixture", "timeout": 3, "workdir": "/tmp"},
+    # Fork: the terminal schema and its stub carry output_control (tools/output_control.py).
+    "terminal": {"command": "echo fixture", "timeout": 3, "workdir": "/tmp", "output_control": {"inline_chars": 100}},
 }
 
 

@@ -18,7 +18,7 @@ import threading
 from collections import OrderedDict
 from contextvars import ContextVar, Token
 from pathlib import Path
-from typing import Callable, Dict, Mapping, Optional, Tuple
+from typing import Callable, Dict, Mapping, NamedTuple, Optional, Tuple
 
 
 # Process-global (describes the deployment mode, not a per-task value): set once
@@ -388,7 +388,7 @@ def _parse_env_text(text: str) -> dict[str, str]:
     return secrets
 
 
-def load_env_file(env_path: Path) -> dict[str, str]:
+def load_env_file(env_path: Path, *, for_overwrite_check: bool = False) -> dict[str, str]:
     """THE ``.env`` tokenizer: every reader (profile scope, ``hermes_cli.config.load_env``, the dashboard
     scrub, skill secret capture, managed .env, setup prompts) parses through here so no two boundaries
     disagree on which keys/values a file defines. Dict only — never touches ``os.environ``. ``export``
@@ -396,18 +396,62 @@ def load_env_file(env_path: Path) -> dict[str, str]:
     Invalid UTF-8 decodes as latin-1, exactly like ``env_loader._load_dotenv_with_fallback`` installs it
     into ``os.environ``. Absent/unreadable → ``{}``.
 
+    A file in the home of a profile a plugin runs elsewhere (``hermes_cli.profiles_run_elsewhere``) also
+    reads as ``{}`` and is not opened: that backend writes the file, so no reader on this host takes a
+    value from it. Hermes's own ``.env`` writers do not read through here and still write it.
+    *for_overwrite_check* is for a writer that asks what a file holds before it replaces the file: it
+    reads a marked home's file too, because "not read here" must not pass for "holds nothing".
+
     Memoised per path on the file's exact bytes (see the cache comment above). Always
     returns a fresh dict: callers mutate what they get back (``build_profile_secret_scope`` layers
     external secrets over it).
     """
-    key = str(env_path)
+    from hermes_cli.profiles_run_elsewhere import home_runs_elsewhere
+    if not for_overwrite_check and home_runs_elsewhere(Path(env_path).parent):
+        return {}
     try:
-        with open(env_path, "rb") as handle:
+        return read_env_file(env_path)
+    except OSError:
+        return {}
+
+
+def read_env_file(env_path: Path, *, dir_fd: Optional[int] = None) -> dict[str, str]:
+    """:func:`load_env_file` for a caller that must tell "absent" from "unreadable": the ``OSError``
+    of the one open/read propagates (``FileNotFoundError`` when there is no file) instead of
+    collapsing to ``{}``, so a fail-closed reader needs no separate exists()/read probe.
+
+    *dir_fd*: an open descriptor of ``env_path.parent``; the file is opened by name relative to
+    that directory, so its bytes come from the directory the caller already identified even if a
+    path component is retargeted meanwhile (see :func:`_read_profile_home`)."""
+    return _read_env_file(env_path, dir_fd)[0]
+
+
+def _read_env_file(env_path: Path, dir_fd: Optional[int] = None, *,
+                   want_stat: bool = False) -> tuple[dict[str, str], Optional[os.stat_result]]:
+    """:func:`read_env_file`, plus (*want_stat*) the ``fstat`` of the file the bytes were read from,
+    so a caller can name the exact file that supplied them (:func:`_path_read_profile_home`)."""
+    raw, file_stat = _read_env_bytes(env_path, dir_fd, want_stat=want_stat)
+    return _parsed_env_bytes(env_path, raw), file_stat
+
+
+def _read_env_bytes(env_path: Path, dir_fd: Optional[int] = None, *,
+                    want_stat: bool = False) -> tuple[bytes, Optional[os.stat_result]]:
+    """The one open/read behind :func:`_read_env_file`: the file's bytes (and its ``fstat``)."""
+    opener = None if dir_fd is None else (lambda name, flags: os.open(name, flags, dir_fd=dir_fd))
+    try:
+        with open(env_path.name if dir_fd is not None else env_path, "rb", buffering=0, opener=opener) as handle:
             raw = handle.read()
+            file_stat = os.fstat(handle.fileno()) if want_stat else None
     except OSError:
         # Gone or unreadable: drop any entry so a stale map cannot outlive the file.
         invalidate_env_file_cache(env_path)
-        return {}
+        raise
+    return raw, file_stat
+
+
+def _parsed_env_bytes(env_path: Path, raw: bytes) -> dict[str, str]:
+    """*raw* (read from *env_path*) tokenized, memoised per path on those exact bytes."""
+    key = str(env_path)
 
     with _ENV_FILE_CACHE_LOCK:
         cached = _ENV_FILE_CACHE.get(key)
@@ -423,11 +467,156 @@ def load_env_file(env_path: Path) -> dict[str, str]:
     return secrets
 
 
-def build_profile_secret_scope(hermes_home: Path) -> dict[str, str]:
+class _ProfileHomeRead(NamedTuple):
+    """A profile home's ``.env`` mapping and its launch-home verdict, taken from ONE directory, with
+    the exact bytes that mapping was parsed from (None when no ``.env`` was read): ``${VAR}``
+    expansion resolves those bytes under that verdict, never the path read again."""
+
+    env: dict[str, str]
+    is_process_home: bool
+    dotenv_bytes: Optional[bytes] = None
+
+
+# Directory descriptors + ``dir_fd`` opens (POSIX). Elsewhere (Windows) the home is resolved afresh.
+_HOME_DIR_FD = (getattr(os, "O_DIRECTORY", 0) != 0 and os.open in os.supports_dir_fd)
+# O_PATH (Linux) needs only search permission on the home, like reading ``<home>/.env`` by path.
+_HOME_DIR_FLAGS = (getattr(os, "O_PATH", 0) or os.O_RDONLY) | getattr(os, "O_DIRECTORY", 0) | getattr(
+    os, "O_CLOEXEC", 0)
+
+
+def _same_directory(home_stat: os.stat_result) -> bool:
+    """Is the directory *home_stat* describes the launch home? Identity is the inode, so the
+    answer is whatever the launch path names NOW (one stat, no per-component walk)."""
+    from hermes_constants import get_routing_process_hermes_home
+    try:
+        launch = os.stat(get_routing_process_hermes_home())
+    except OSError:
+        return False
+    return (home_stat.st_dev, home_stat.st_ino) == (launch.st_dev, launch.st_ino)
+
+
+def _is_launch_env_file(env_stat: Optional[os.stat_result]) -> bool:
+    """Is *env_stat* (the ``fstat`` of a ``.env`` just read, or None when none could be read) the
+    launch home's own ``.env`` as its path names it NOW? None matches only a launch home with no
+    ``.env`` at all; anything that cannot be confirmed answers False."""
+    from hermes_constants import get_routing_process_hermes_home
+    try:
+        launch = os.stat(get_routing_process_hermes_home() / ".env")
+    except FileNotFoundError:
+        return env_stat is None
+    except OSError:
+        return False
+    return env_stat is not None and (env_stat.st_dev, env_stat.st_ino) == (launch.st_dev, launch.st_ino)
+
+
+def _path_read_profile_home(home: Path, *, read_env: bool = True) -> _ProfileHomeRead:
+    """:func:`_read_profile_home` where no directory descriptor is available (no ``dir_fd`` support,
+    or a home that refuses one): ``.env`` is read by path, so no opened directory names its source.
+
+    The launch-home verdict is therefore granted only when it is bound to the bytes actually read:
+    the home resolves to the launch home both BEFORE and AFTER the read, AND the file read is the
+    launch home's own ``.env`` (its ``fstat`` identity equals a fresh stat of ``<launch>/.env``; when
+    no file could be read, the launch home must have none either). Anything else fails closed: the
+    files are returned without launch authority. A path resolved only after the read (92f9d132's
+    order inverted) would pair a file read from one home with whatever the path names next.
+
+    Without *read_env* (a home a plugin runs elsewhere: :func:`load_env_file`) ``.env`` is not opened:
+    the mapping is empty and the verdict is the fresh path comparison alone (no bytes to bind it to)."""
+    env_path = home / ".env"
+    if not read_env:
+        return _ProfileHomeRead({}, _resolved_is_process_home(home))
+    launch_before = _resolved_is_process_home(home)
+    try:
+        raw, env_stat = _read_env_bytes(env_path, want_stat=launch_before)
+    except OSError:
+        raw, env_stat = None, None
+    env = {} if raw is None else _parsed_env_bytes(env_path, raw)
+    if not launch_before:
+        return _ProfileHomeRead(env, False, raw)
+    return _ProfileHomeRead(env, _resolved_is_process_home(home) and _is_launch_env_file(env_stat), raw)
+
+
+def _read_profile_home(hermes_home: Path) -> _ProfileHomeRead:
+    """Read ``<home>/.env`` and decide "is this the launch home?" from the SAME opened directory.
+
+    The verdict grants launch-only authority — the launch env's credentials
+    (``owner_secret_scope``) and the bridged ``allow_all_users`` grant (below) — while the mapping
+    is the profile's data. Taking both from one directory descriptor makes the mix that a path
+    re-resolved (or a cached identity) could produce unrepresentable: a home path retargeted
+    between the two reads, or after an identity was remembered, cannot pair one home's files with
+    another home's authority. A home that cannot be opened has no ``.env`` to read: a launch home
+    that does not exist yet keeps its env-only credentials as before, but only while its path still
+    names no directory (a retarget landing after the failed open cannot attach them). Without a
+    descriptor (no ``dir_fd`` support, or a home that refuses one) see :func:`_path_read_profile_home`.
+
+    The ``.env`` of a home a plugin runs elsewhere (``hermes_cli.profiles_run_elsewhere``) is not opened,
+    as in :func:`load_env_file`: that backend writes the file, so no reader on this host takes a value from
+    it. The verdict is still taken from the opened directory."""
+    from hermes_cli.profiles_run_elsewhere import home_runs_elsewhere
+
+    home = Path(hermes_home)
+    read_env = not home_runs_elsewhere(home)
+    if not _HOME_DIR_FD:
+        return _path_read_profile_home(home, read_env=read_env)
+    try:
+        fd = os.open(home, _HOME_DIR_FLAGS)
+    except PermissionError:
+        # Searchable but unreadable home on a platform without O_PATH: read it by path.
+        return _path_read_profile_home(home, read_env=read_env)
+    except OSError:
+        return _ProfileHomeRead({}, _resolved_is_process_home(home) and not home.is_dir())
+    try:
+        home_stat = os.fstat(fd)
+        try:
+            raw = _read_env_bytes(home / ".env", dir_fd=fd)[0] if read_env else None
+        except OSError:
+            raw = None
+    finally:
+        os.close(fd)
+    env = {} if raw is None else _parsed_env_bytes(home / ".env", raw)
+    return _ProfileHomeRead(env, _same_directory(home_stat), raw)
+
+
+class ProfileSecretScope(dict):
+    """:func:`build_profile_secret_scope`'s mapping, carrying the launch-home verdict its files were
+    read under (:func:`_read_profile_home`: one opened directory). Launch-only authority (the launch
+    env's credentials, ``owner_secret_scope``) is added on THIS verdict and no other, so it cannot
+    come from a different identity check than the bytes. Any other mapping (a copy, a merged dict, a
+    test double) carries no verdict and gets no launch authority: see :func:`read_as_launch_home`."""
+
+    __slots__ = ("read_as_launch_home",)
+
+    def __init__(self, secrets: Mapping[str, str], read_as_launch_home: bool):
+        super().__init__(secrets)
+        self.read_as_launch_home = read_as_launch_home
+
+
+def read_as_launch_home(scope: Mapping[str, str]) -> bool:
+    """Were *scope*'s files read from the launch home (as :func:`build_profile_secret_scope` saw it)?
+    False for any mapping that does not carry that producer's verdict."""
+    return isinstance(scope, ProfileSecretScope) and scope.read_as_launch_home is True
+
+
+def build_profile_secret_scope(hermes_home: Path, *, process_home: Optional[bool] = None,
+                               template_env: Optional[dict[str, str]] = None) -> ProfileSecretScope:
     """Build a profile's secret mapping from ``<home>/.env`` plus its external
     secret sources. Global vars are NOT copied in — ``get_secret`` reads those
-    from ``os.environ`` — so the scope holds only profile secrets."""
-    secrets = load_env_file(Path(hermes_home) / ".env")
+    from ``os.environ`` — so the scope holds only profile secrets.
+
+    The result carries the launch-home verdict its ``.env`` was read under
+    (:class:`ProfileSecretScope`); the bridged ``allow_all_users`` grant below and the caller's
+    launch-env layer both use that verdict, never a separate identity check.
+
+    *process_home* says whether *hermes_home* is this process's own profile, for a caller that decided
+    it by another rule (the plugin host's launcher, by the key remembered for the process's own path);
+    it then replaces that verdict. By default the verdict is the one read's (:func:`_read_profile_home`).
+    *template_env* is what the process's own profile's ``.env`` templates resolve against in place of the
+    live process env, its dotenv output already peeled back (``env_loader.dotenv_lookup_from``); a
+    process-global key keeps the live env's value, as ``get_secret`` reads that key from ``os.environ``,
+    and a line naming one sees that value."""
+    home_read = _read_profile_home(Path(hermes_home))
+    owned = home_read.is_process_home if process_home is None else process_home
+    secrets = home_read.env
     # Launch-only keys are never profile secrets (#135200): get_secret consults
     # _is_global_env first, but direct scope.get readers (e.g. platform_gate_env
     # under multiplexing) do not — a planted .env entry would otherwise survive
@@ -447,7 +636,7 @@ def build_profile_secret_scope(hermes_home: Path) -> dict[str, str]:
     # into that profile's own mapping. A secondary never inherits it (#80099 class).
     from gateway.config_loader import bridged_allow_all_users
     bridged = bridged_allow_all_users()
-    if bridged is not None and _is_process_home(hermes_home):
+    if bridged is not None and owned:
         secrets.setdefault("GATEWAY_ALLOW_ALL_USERS", bridged)
     # Administrator-managed ``.env`` LAST, with override: the launch process applies it that way
     # (``env_loader._apply_managed_env``) so policy beats a user's own value. Under multiplex
@@ -460,11 +649,21 @@ def build_profile_secret_scope(hermes_home: Path) -> dict[str, str]:
 
     managed = {k: v for k, v in load_managed_env().items() if not _is_global_env(k)}
     secrets.update(managed)
-    _expand_dotenv_templates(secrets, hermes_home, {**dotenv, **managed})
-    return secrets
+    _expand_dotenv_templates(secrets, home_read, {**dotenv, **managed}, home=Path(hermes_home), owned=owned,
+                             template_env=template_env)
+    return ProfileSecretScope(secrets, owned)
 
 
-def _expand_dotenv_templates(secrets: dict[str, str], hermes_home: Path, raw: dict[str, str]) -> None:
+def _resolved_is_process_home(hermes_home: Path) -> bool:
+    from hermes_constants import get_routing_process_hermes_home
+    try:
+        return Path(hermes_home).resolve() == get_routing_process_hermes_home().resolve()
+    except OSError:
+        return False
+
+
+def _expand_dotenv_templates(secrets: dict[str, str], home_read: _ProfileHomeRead, raw: dict[str, str], *,
+                             home: Path, owned: bool, template_env: Optional[dict[str, str]]) -> None:
     """Resolve ``${VAR}`` / ``${VAR:-default}`` in values that came from the dotenv layers, with
     ``load_hermes_dotenv``'s own resolver, so the scope and ``os.environ`` agree on what a file says:
     ``TELEGRAM_HOME_CHANNEL=${TELEGRAM_USER_ID}`` otherwise reached cron delivery as the literal
@@ -472,25 +671,47 @@ def _expand_dotenv_templates(secrets: dict[str, str], hermes_home: Path, raw: di
 
     Another profile's references resolve against process-global vars only: the launch process's
     shell exports and external secrets are the launch profile's, and ``${OPENAI_API_KEY:-default}``
-    in a satellite must take its default, never the gateway's key."""
+    in a satellite must take its default, never the gateway's key.
+
+    The input comes from *home_read*, the ONE read the mapping came from: its ``.env`` bytes are expanded
+    under *owned*, that read's launch-home verdict (or the caller's ``process_home``, which replaced it for
+    the whole scope). *template_env* and *home* are as for :func:`build_profile_secret_scope` and
+    ``env_loader.resolve_dotenv_layers``. Re-deciding identity or reopening
+    ``<home>/.env`` by path here would let a home retargeted after that read put another home's file,
+    resolved with the launch env's values, into a scope whose verdict says it is not the launch home
+    (review22815 MERGE-FLAGS-2)."""
     templated = {k: v for k, v in raw.items() if "${" in v and secrets.get(k) == v}
     if not templated:
         return
-    from hermes_cli.env_loader import resolve_home_dotenv
-    lookup = None if _is_process_home(hermes_home) else {k: v for k, v in os.environ.items() if _is_global_env(k)}
-    resolved = resolve_home_dotenv(Path(hermes_home), lookup_env=lookup)
+    from hermes_cli.env_loader import managed_dotenv_bytes, resolve_dotenv_layers
+    if owned:
+        lookup = template_env  # None: the live env, peeled as it is read
+    else:
+        lookup = {k: v for k, v in os.environ.items() if _is_global_env(k)}
+    # A process-global key is read from os.environ, where the dotenv load expanded it against the live env: with
+    # a template env it keeps that expansion, and a later line naming it sees it (a value config.yaml bridged over
+    # it still differs, as on main).
+    pinned = _is_global_env if owned and template_env is not None else None
+    resolved = resolve_dotenv_layers([home_read.dotenv_bytes, managed_dotenv_bytes()], lookup_env=lookup,
+                                     live_names=pinned, home=home)
     secrets.update((k, resolved[k]) for k in templated if k in resolved)
 
 
 def _is_process_home(hermes_home: Path) -> bool:
-    """Is *hermes_home* the profile this process serves as its own? Same launch-home identity as
-    ``serves_routed_profile()``: a host that mirrors a served profile into ``HERMES_HOME`` would
-    otherwise seed the launch profile's bridged allow-all grant into that profile's scope."""
-    from hermes_constants import get_routing_process_hermes_home
-    try:
-        return Path(hermes_home).resolve() == get_routing_process_hermes_home().resolve()
-    except OSError:
-        return False
+    """Is *hermes_home* the profile this process serves as its own, as the filesystem names it NOW?
+    The launch-home identity of ``serves_routed_profile()`` (a host that mirrors a served profile into
+    ``HERMES_HOME`` would otherwise seed the launch profile's bridged allow-all grant into that
+    profile's scope), decided afresh: never a remembered resolution, which a retargeted alias would
+    turn into another home's authority. Directory identity (two stats) where the home exists; the
+    fresh path comparison where it does not. A caller that also reads the home's files takes the
+    verdict from that read instead (:func:`read_as_launch_home` on :func:`build_profile_secret_scope`'s
+    result), so both come from one directory."""
+    if _HOME_DIR_FD:
+        try:
+            return _same_directory(os.stat(hermes_home))
+        except OSError:
+            pass
+    return _resolved_is_process_home(Path(hermes_home))
 
 
 def refresh_installed_secret_scope(hermes_home: Path) -> bool:
@@ -499,16 +720,24 @@ def refresh_installed_secret_scope(hermes_home: Path) -> bool:
     A scope is frozen when installed, but a fire can learn of new values afterwards: a routed cron
     fire's first agent build discovers plugin secret sources, and under multiplex semantics the
     reload that follows is hydrate-only (never ``os.environ``), so nothing else would carry those
-    values into the scope this fire already holds. The caller names the home the installed scope
-    was built for. True when a scope was updated; False when none is installed."""
+    values into the scope this fire already holds. True when a scope was updated; False when none
+    is installed, or when the installed scope belongs to another home than *hermes_home* (its stamp;
+    unstamped means the process home): another home's secrets never replace it."""
     bound = _bound_secrets()
     scope = bound.mapping if bound is not None else None
     if not isinstance(scope, dict):
         return False
+    from hermes_constants import get_routing_process_hermes_home, hermes_home_key
+    owner = bound.profile_home or get_routing_process_hermes_home()
+    if hermes_home_key(owner) != hermes_home_key(hermes_home):
+        return False
     # REPLACE, don't merge: the rebuild is the profile's current truth, so a name a source has
     # stopped supplying (rotated, revoked, source removed) must disappear from the fire's scope
-    # rather than survive as the stale value dict.update() would keep.
-    rebuilt = build_profile_secret_scope(hermes_home)
+    # rather than survive as the stale value dict.update() would keep. Rebuilt through
+    # ``owner_secret_scope``: the process home's scope also carries the env frozen at activation
+    # (systemd / ``op run`` / docker ``-e`` keys, YAML-bridged allowlists) that no file can rebuild.
+    from tui_gateway.launch_profile_policy import owner_secret_scope
+    rebuilt = owner_secret_scope(hermes_home)
     # Update first, then drop what is gone: a concurrent reader never sees an emptied scope.
     scope.update(rebuilt)
     for name in [n for n in scope if n not in rebuilt]:

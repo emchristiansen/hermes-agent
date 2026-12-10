@@ -124,7 +124,7 @@ fields; callers may initialize a provider without an agent or a session database
 | `hermes_home` | Active profile's storage directory. |
 | `platform` | Session surface, such as `cli`, `gui`, `acp`, or `telegram`. |
 | `session_title` | Stored session title, when available. A display label is not necessarily a user-selected identity. |
-| `session_title_source` | Stored title provenance, when available: `derived`, `llm`, or `user`. Automatic sources must not be mistaken for explicit identity overrides; missing provenance retains a provider's legacy behavior. Shared constants live in `hermes_state_common.py`. |
+| `session_title_source` | Stored title provenance, when available: `derived`, `llm`, or `user`. Automatic sources must not be mistaken for explicit identity overrides; missing provenance retains a provider's legacy behavior. The values are `persistence.conversation.sessions.TitleSource`. |
 | `cwd` | Non-empty logical workspace supplied as `AIAgent(cwd=...)`, available before provider initialization. Omitted for `None` or an empty string. |
 | `gateway_session_key` | Stable messaging-chat identity for per-chat session isolation. |
 | `user_id`, `user_id_alt`, `user_name`, `chat_id` | Gateway identity fields, included when present. |
@@ -210,7 +210,8 @@ The two profile hooks run on an uninitialized instance with that profile's home 
 secrets bound: its `.env` plus its configured secret sources (1Password and the like). A key it
 lacks reads as unset: the caller's environment is never used. An exception (`SystemExit` included) is logged and never fails the create or rename. They run inside the
 create/rename request on every surface, so do network work on a background thread. Under
-`plugins.isolation: host`, a plugin host started only for the hook is stopped when it returns.
+`plugins.isolation: host` they run in a plugin host of their own, separate from the profile's shared host
+and stopped when they return, so module-level state from the shared host's import isn't visible to them.
 
 For native `replace` and `remove`, `metadata["previous_content"]` contains the full
 entry selected under the native-store lock. Notifications are emitted only after
@@ -219,6 +220,25 @@ each operation's previous content reflects earlier operations in that batch.
 `old_text` is the caller's search text, not the identity of the changed entry.
 Older Hermes versions can omit `previous_content`. Providers that require exact
 identity should skip destructive mirroring when it is absent.
+
+### Synchronous current-query prefetch
+
+Cached/background providers keep the host's short prefetch wait (eight seconds by
+default). A provider doing synchronous recall for the current message can instead
+expose a `prefetch_timeout` property containing its configured positive, finite
+budget in seconds, and accept `prefetch(query, *, session_id="", deadline=None)`.
+Returning `None` from the property preserves the cached-prefetch behavior.
+
+The host passes an absolute `time.monotonic()` deadline so thread startup, client
+preparation and retries consume the same budget. The provider must stop scheduling
+new attempts when it expires and cancel its local async work. The host permits a
+one-second epilogue for timeout handling, not additional recall: a result completed
+after the deadline is not injected. The home-keyed stuck-call gate, bounded thread
+wait and in-flight cap still protect against a provider that fails to return.
+Failures remain non-fatal; they yield no recall context for that turn.
+
+Both host and provider must implement this contract. An old provider keeps the
+short wait, and an old host cannot honor a new provider's advertised budget.
 
 ### Oversized prefetch results
 
@@ -336,8 +356,10 @@ contract (success without a save) or kills the fork at its first compaction.
 
 What your provider receives depends on its declared API version. Version 1
 providers (the implicit default — every pre-existing provider) keep the
-historical contract: the raw message list, exactly as before. Version 2
-checkpoint providers receive normalized direct evidence instead:
+historical raw-message contract, after Hermes removes host-only display data
+such as a withheld prompt and a plugin card's text/directive. Version 2
+checkpoint providers receive normalized direct evidence instead, with the
+same host-only display data removed:
 user/assistant text rows only — tool results, system messages, the
 `tool_calls` payload of assistant messages (their prose is kept), and prior
 compaction summaries are filtered host-side. Prior summaries are recognized

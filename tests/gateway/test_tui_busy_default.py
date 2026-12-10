@@ -1,7 +1,7 @@
-"""A TUI session with no explicit ``display.busy_input_mode`` reports main's TUI default ``queue``
-(``ui-tui/src/app/useConfigSync.ts`` TUI_BUSY_DEFAULT): typing while the agent works queues the next
-prompt instead of redirecting the running turn (FINDINGS row 11). An explicit setting still wins, and
-every other surface keeps the framework default ``interrupt``."""
+"""Every message steers (Eric, 2026-11-04; gateway/session_busy_controls.py busy_config): whatever the
+surface (TUI, CLI, GUI) and whatever ``display.busy_input_mode`` a profile names, a session reports
+``steer``, so typing while the agent works goes into the running turn. Upstream's TUI ``queue`` default
+and framework ``interrupt`` default (FINDINGS row 11) are not the fork's."""
 import json
 from types import SimpleNamespace
 
@@ -19,19 +19,19 @@ def _connection(source, display):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(('source', 'display', 'expected'), [
-    ('tui', None, 'queue'),
-    ('tui', {}, 'queue'),
-    ('tui', {'busy_input_mode': 'interrupt'}, 'interrupt'),
-    ('tui', {'busy_input_mode': 'steer'}, 'steer'),
-    ('cli', None, 'interrupt'),
-    ('gui', {}, 'interrupt'),
-    ('cli', {'busy_input_mode': 'queue'}, 'queue'),
+@pytest.mark.parametrize(('source', 'display'), [
+    ('tui', None),
+    ('tui', {}),
+    ('tui', {'busy_input_mode': 'interrupt'}),
+    ('tui', {'busy_input_mode': 'steer'}),
+    ('cli', None),
+    ('gui', {}),
+    ('cli', {'busy_input_mode': 'queue'}),
 ])
-async def test_busy_default_follows_the_surface(monkeypatch, source, display, expected):
+async def test_busy_reports_steer_on_every_surface(monkeypatch, source, display):
     from gateway import session_policy
     from gateway.session_busy_controls import busy_config
     connection, policy = _connection(source, display)
     monkeypatch.setattr(session_policy, 'policy_for_source', lambda runner, src: policy)
     result = await busy_config(connection, SessionRef('p', 's'), {'session_id': 's', 'key': 'busy'})
-    assert result == {'key': 'busy', 'value': expected, 'scope': 'session'}, json.dumps(result)
+    assert result == {'key': 'busy', 'value': 'steer', 'scope': 'session'}, json.dumps(result)
