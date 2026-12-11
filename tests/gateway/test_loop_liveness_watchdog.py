@@ -504,7 +504,7 @@ _STARVATION_LINE = "Host memory pressure is critical"
 
 
 def _fire_liveness_watchdog(tmp_path, monkeypatch, sample_memory, *, join_timeout: float = 60,
-                            started: list | None = None, drain=lambda timeout: None) -> list[int]:
+                            release_on_failure: threading.Event | None = None, drain=lambda timeout: None) -> list[int]:
     """Run the real watchdog thread to its (patched) hard exit with real tmp PSI files and a
     sentinel claimed for this process; return the exit codes it asked for."""
     from gateway.lifecycle_ledger import record_startup
@@ -530,14 +530,14 @@ def _fire_liveness_watchdog(tmp_path, monkeypatch, sample_memory, *, join_timeou
             MagicMock(spec=asyncio.AbstractEventLoop), probe_interval=_TEST_PROBE_S, probe_timeout=_TEST_PROBE_S,
             max_strikes=1)
         assert handle is not None
-        if started is not None:
-            started.append(handle)
         handle_ready.set()
         try:
             handle.join(timeout=join_timeout)
             assert not handle.is_alive()
         finally:
             handle.stop()
+            if handle.is_alive() and release_on_failure is not None:
+                release_on_failure.set()
             handle.join()
     return exit_codes
 
@@ -626,51 +626,32 @@ def test_liveness_kill_survives_a_failing_memory_sampler(tmp_path, monkeypatch):
 
 # --- The kill is bounded even when forensics stall (#148527) ------------------------------------
 
-_SLACK_S = 3.0  # scheduling slack on a loaded runner, on top of the sampling budget
 _KILL_LINE = "missed 1 liveness probes it had the opportunity to answer"
 
 
 @contextlib.contextmanager
 def _stalled_forensics():
-    """``(release, started)``: forensics parked on ``release`` until the test has asserted.  On exit
-    the watchdog is stopped BEFORE the release, so a tree whose kill was stuck behind the stall
-    returns at its late-stop re-check instead of reaching the real ``os._exit``."""
-    release, started = threading.Event(), []
+    release = threading.Event()
     try:
-        yield release, started
+        yield release
     finally:
-        for handle in started:
-            handle.stop()
         release.set()
-        for handle in started:
-            handle.join(timeout=5.0)
-
-
-def _timed_kill(tmp_path, monkeypatch, sample_memory, started) -> tuple[list[int], float]:
-    from gateway.shutdown_watchdog import _FIRE_SAMPLE_BUDGET_S
-
-    began = time.monotonic()
-    exit_codes = _fire_liveness_watchdog(tmp_path, monkeypatch, sample_memory,
-                                         join_timeout=_FIRE_SAMPLE_BUDGET_S + _SLACK_S, started=started)
-    return exit_codes, time.monotonic() - began
 
 
 def test_liveness_kill_is_not_held_up_by_a_stalled_memory_sample(tmp_path, monkeypatch, caplog):
-    from gateway.shutdown_watchdog import _FIRE_SAMPLE_BUDGET_S
-
     caplog.set_level(logging.WARNING, logger="gateway.shutdown_watchdog")
     entered, kill_line_first = threading.Event(), []
-    with _stalled_forensics() as (release, started):
+    with _stalled_forensics() as release:
         def stalled_sampler() -> dict:  # a procfs read stuck in the kernel
             kill_line_first.append(any(_KILL_LINE in r.getMessage() for r in caplog.records))
             entered.set()
             release.wait()
             return dict(_PLENTY_MEM)
 
-        exit_codes, took = _timed_kill(tmp_path, monkeypatch, stalled_sampler, started)
+        exit_codes = _fire_liveness_watchdog(tmp_path, monkeypatch, stalled_sampler, release_on_failure=release)
         assert entered.is_set()
         assert exit_codes == [75]
-        assert took < _FIRE_SAMPLE_BUDGET_S + _SLACK_S
+        assert not release.is_set()
         assert kill_line_first == [True]  # the CRITICAL line is out before anything that can stall
         sentinel = _sentinel(tmp_path)
         assert sentinel["exit_reason"] == "loop_liveness_watchdog"
@@ -678,11 +659,9 @@ def test_liveness_kill_is_not_held_up_by_a_stalled_memory_sample(tmp_path, monke
 
 
 def test_liveness_kill_is_not_held_up_by_a_blocking_log_handler(tmp_path, monkeypatch):
-    from gateway.shutdown_watchdog import _FIRE_SAMPLE_BUDGET_S
-
     entered = threading.Event()
     watchdog_logger = logging.getLogger("gateway.shutdown_watchdog")
-    with _stalled_forensics() as (release, started):
+    with _stalled_forensics() as release:
         class StalledHandler(logging.Handler):  # a synchronous handler wedged on a full disk / pipe
             def emit(self, record: logging.LogRecord) -> None:
                 if _STARVATION_LINE in record.getMessage():
@@ -692,12 +671,13 @@ def test_liveness_kill_is_not_held_up_by_a_blocking_log_handler(tmp_path, monkey
         handler = StalledHandler(level=logging.ERROR)
         watchdog_logger.addHandler(handler)
         try:
-            exit_codes, took = _timed_kill(tmp_path, monkeypatch, lambda: dict(_CRITICAL_MEM), started)
+            exit_codes = _fire_liveness_watchdog(tmp_path, monkeypatch, lambda: dict(_CRITICAL_MEM),
+                                                 release_on_failure=release)
         finally:
             watchdog_logger.removeHandler(handler)
         assert entered.is_set()
         assert exit_codes == [75]
-        assert took < _FIRE_SAMPLE_BUDGET_S + _SLACK_S
+        assert not release.is_set()
         # The snapshot was published before the log line stalled, so the verdict still lands.
         assert _sentinel(tmp_path)["host_memory_pressure"] == "critical"
         assert _dump_snapshot(tmp_path)["host_memory_pressure"] == "critical"
@@ -706,11 +686,9 @@ def test_liveness_kill_is_not_held_up_by_a_blocking_log_handler(tmp_path, monkey
 def test_liveness_kill_is_not_held_up_by_a_handler_wedged_on_the_kill_line(tmp_path, monkeypatch):
     """A synchronous handler stuck on the CRITICAL line itself (stderr pipe full, every write
     blocking) delays only the forensics: the kill still lands within the forensics budget."""
-    from gateway.shutdown_watchdog import _FIRE_FORENSICS_BUDGET_S
-
     entered = threading.Event()
     watchdog_logger = logging.getLogger("gateway.shutdown_watchdog")
-    with _stalled_forensics() as (release, started):
+    with _stalled_forensics() as release:
         class WedgedHandler(logging.Handler):
             def emit(self, record: logging.LogRecord) -> None:
                 if _KILL_LINE in record.getMessage():
@@ -720,16 +698,14 @@ def test_liveness_kill_is_not_held_up_by_a_handler_wedged_on_the_kill_line(tmp_p
         handler = WedgedHandler(level=logging.CRITICAL)
         watchdog_logger.addHandler(handler)
         try:
-            began = time.monotonic()
             exit_codes = _fire_liveness_watchdog(
                 tmp_path, monkeypatch, lambda: dict(_CRITICAL_MEM),
-                join_timeout=_FIRE_FORENSICS_BUDGET_S + _SLACK_S, started=started)
-            took = time.monotonic() - began
+                release_on_failure=release)
         finally:
             watchdog_logger.removeHandler(handler)
         assert entered.is_set()
         assert exit_codes == [75]
-        assert took < _FIRE_FORENSICS_BUDGET_S + _SLACK_S
+        assert not release.is_set()
 
 def test_liveness_kill_drains_the_log_queue_before_exiting(tmp_path, monkeypatch):
     import gateway.shutdown_watchdog as watchdog
@@ -759,6 +735,7 @@ def test_liveness_stop_after_the_commit_point_still_exits(monkeypatch):
         stop_event.set()  # graceful shutdown arrives mid-stamp...
         release.wait(5.0)  # ...and the stamp outlasts the join budget
 
+    # Accelerated forensics budget exercises the decision while the test worker is parked.
     monkeypatch.setattr(watchdog, "_FIRE_FORENSICS_BUDGET_S", 0.1)
     monkeypatch.setattr(watchdog, "_sample_fire_memory", dict)
     monkeypatch.setattr(watchdog, "_write_watchdog_dump", lambda *a, **k: None)
@@ -777,27 +754,28 @@ def test_liveness_kill_does_not_wait_on_a_worker_stuck_inside_the_decision(monke
     # whether the worker is about to stamp.
     import gateway.shutdown_watchdog as watchdog
 
+    # Accelerated forensics budget exercises the decision while the test worker is parked.
     monkeypatch.setattr(watchdog, "_FIRE_FORENSICS_BUDGET_S", 0.1)
     monkeypatch.setattr(watchdog, "_sample_fire_memory", dict)
     monkeypatch.setattr(watchdog, "_write_watchdog_dump", lambda *a, **k: None)
     monkeypatch.setattr(watchdog, "_mark_exited_quietly", lambda *a, **k: None)
-    release = threading.Event()
+    release, entered, expired = threading.Event(), threading.Event(), threading.Event()
 
     class StuckInsideTheLock(threading.Event):
         def is_set(self) -> bool:
             if threading.current_thread().name == "gateway-liveness-forensics":
-                release.wait(5.0)  # the worker holds the decision lock here
+                entered.set()
+                if not release.wait(60):
+                    expired.set()
             return super().is_set()
 
-    started = time.monotonic()
     try:
         exits = watchdog._run_liveness_forensics(StuckInsideTheLock(), strikes=3, exit_code=75,
                                                  probe_interval=_TEST_PROBE_S, probe_timeout=_TEST_PROBE_S)
-        took = time.monotonic() - started
+        assert entered.is_set() and not expired.is_set()
     finally:
         release.set()
     assert exits is True  # undecided: exit rather than stand down
-    assert took < 0.1 + watchdog._DECISION_LOCK_S + _SLACK_S
 
 
 def test_hard_exit_does_not_import_the_foreground_registry_on_the_kill_path(monkeypatch):
