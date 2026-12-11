@@ -340,7 +340,7 @@ def adopt_untracked_compression(holder, *, epoch, session_id, expected):
     holder._execute_write(write)
 
 
-def reset_local_target(holder, *, epoch, parent_session_id, entry):
+def reset_local_target(holder, *, epoch, parent_session_id, entry, transfer_from=()):
     from ..conversation._store.compression import _publish_child_session_row
     from ..conversation._store.local import POLICY_PREFIX
     from ..conversation._store.local_lineage import advance_local_target, validate_local_lineage
@@ -370,7 +370,11 @@ def reset_local_target(holder, *, epoch, parent_session_id, entry):
         _bump_conversation_generation(holder, conn, parent_session_id, 'session_reset')
         advance_local_target(conn, parent_session_id, entry['session_id'], entry=entry)
         conn.execute('UPDATE sessions SET runtime_generation=runtime_generation+1 WHERE id=?', (logical_id,))
-    holder._execute_write(write)
+        if transfer_from:
+            from ._admission_store import retarget_local_automation_on
+            return retarget_local_automation_on(conn, session_id=logical_id, principal_id='automation:' + receipt['route'],
+                                                old_targets=transfer_from, new_target=entry['session_id'])
+    return holder._execute_write(write)
 
 
 def unused_session(conn, session_id):

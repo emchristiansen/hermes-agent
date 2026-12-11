@@ -232,26 +232,44 @@ def racing_run(tmp_path_factory):
     with closing(sqlite3.connect(f'file:{home / "state.db"}?mode=ro', uri=True)) as db:
         rows = db.execute("SELECT session_id, role, substr(coalesce(content,''),1,24) FROM messages ORDER BY id").fetchall()
         bot_chat = db.execute('SELECT end_reason FROM sessions WHERE id=?', (sid,)).fetchone()
-    return SimpleNamespace(sid=sid, results=results, admissions=admissions, log=log, rows=rows,
+        race = [(key, outcome, json.loads(payload)['local_automation_v1'])
+                for key, outcome, payload in db.execute(
+                    "SELECT request_id, outcome, payload_json FROM session_admissions "
+                    "WHERE json_extract(payload_json, '$.text') = ? ORDER BY seq", ('racing short DM MKRACE',))]
+    return SimpleNamespace(sid=sid, results=results, admissions=admissions, rows=rows, log=log, race=race,
                            rejected=model.rejected, bot_chat_end=bot_chat[0])
 
 
 @pytest.mark.platforms('linux')
-def test_a_dm_queued_behind_the_overflowing_turn_runs_on_the_fresh_bot_chat(racing_run):
+def test_exhaustion_transfers_only_an_original_still_queued_at_reset(racing_run):
     run = racing_run
     assert run.rejected >= 1, 'the first DM never overflowed'
     assert run.results['big'][0] == 502, run.results['big']
     assert run.bot_chat_end == 'session_reset', run.rows
     assert 'admission_conflict' not in run.log, [l for l in run.log.splitlines() if 'admission_conflict' in l][:5]
-    # The racing DM and the later one are both answered, on the fresh session, each stored there once.
-    # (A racing attempt that ran on the old transcript before the reset was owed failed there and kept
-    # its user row, like any failed turn; that row is the old conversation's, not a re-run.)
-    fresh = {s for s, role, text in run.rows if role == 'user' and text.startswith('third DM')}
-    assert len(fresh) == 1 and run.sid not in fresh, run.rows
-    for name, marker in (('race', 'racing short DM'), ('third', 'third DM')):
-        status, body = run.results[name]
-        assert status == 200, (name, run.results[name], run.admissions)
-        assert body['message']['content'].startswith('ACK ' + marker), (name, body)
-        on_fresh = [1 for s, role, text in run.rows if role == 'user' and text.startswith(marker) and s in fresh]
-        assert len(on_fresh) == 1, (name, run.rows)
+    fresh, = [s for s, role, text in run.rows if role == 'user' and text.startswith('third DM')]
+    assert fresh != run.sid
+    status, body = run.results['third']
+    assert status == 200 and body['message']['content'].startswith('ACK third DM'), body
     assert not [row for row in run.admissions if row[1] == 'queued'], run.admissions
+
+    status, body = run.results['race']
+    key, outcome, descriptor = run.race[0]
+    executed = [s for s, role, text in run.rows if role == 'user' and text.startswith('racing short DM')]
+    if descriptor['target'] == fresh:
+        assert descriptor['admitted_target'] == run.sid
+        assert outcome == 'completed' and len(run.race) == 1
+        assert status == 200 and body['message']['content'].startswith('ACK racing short DM')
+        assert executed == [fresh]
+    else:
+        # An original that already ran before reset cannot send its derived retry into the fresh epoch.
+        assert descriptor['target'] == run.sid and outcome == 'failed'
+        assert executed == [run.sid]
+        assert status == 502
+        if len(run.race) == 2:
+            retry_key, retry_outcome, retry = run.race[1]
+            assert retry_key == key + ':retry' and retry_outcome == 'cancelled'
+            assert retry['target'] == run.sid
+            assert body['error']['message'] == 'Bot Chat delivery cancelled'
+        else:
+            assert len(run.race) == 1 and body['error']['code'] == 'context_overflow'

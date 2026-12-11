@@ -96,6 +96,29 @@ def same_compression_owner(store, left, right):
         return owner is not None and owner == compression_owner(store, right)
 
 
+def same_delivery_owner(store, fifo, target, pin, *, admitted_fifo=None):
+    """Compare the producer pin to the bound route in a single ownership snapshot."""
+    if admitted_fifo is not None:
+        if fifo != admitted_fifo:
+            return False
+        # An already verified FIFO and exact transcript retain both parts of the producer pin.
+        if pin == target and isinstance(pin, str) and pin:
+            return True
+    with owner_snapshot(store):
+        members = store.lineage.lineage(target)
+        if target not in members or pin not in members:
+            return False
+        marks = store.bindings.binding_marks(fifo, lineage_of=target)
+        if not (marks.policy or marks.legacy):
+            return fifo == members[0]
+        if marks.lineage_owner != fifo:
+            return False
+        if pin == target or store.bindings.lineage_owner(pin) == fifo:
+            return True
+        # Legacy adoption can bind a tip whose older compression ancestors predate the receipt.
+        return fifo in members and members.index(pin) < members.index(fifo)
+
+
 def owner_rule():
     """The host data the store's owner rule reads (``OwnerRule``): this machine's owner subject, the dashboard
     sign-in providers whose stamps name that owner (a plugin-registered provider counts too), and every shipped

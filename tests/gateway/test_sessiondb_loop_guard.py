@@ -17,8 +17,6 @@ import hermes_state_loop_guard as guard
 # Loop-side reads that stay on the loop on purpose (``(module, function)`` of the caller), each because
 # it is paired, in one loop step, with loop-only state:
 KEPT_ON_LOOP = {
-    # The pending/handle snapshot published under ``event_stream.lock`` with the stream's own state.
-    ('gateway/session_authority.py', '_handle'), ('gateway/session_authority.py', '_pending_rows'),
     # Restores mutate ``authority.sessions`` and the SessionStore's entries, which only the loop mutates.
     ('gateway/session_local_recovery.py', 'owned_receipt'), ('gateway/session_local_recovery.py', '_stored_receipt'),
     ('gateway/session_local_recovery.py', '_checked_entry'),
@@ -211,7 +209,22 @@ async def test_cron_run_and_inbound_turn_touch_sessiondb_on_the_loop_only_where_
         release.set()
         await asyncio.to_thread(runner.session_store.close_all_db_handles)
     assert 'pong' in sent, sent
-    sites = {_site(record) for record in records}
+    def locked_snapshot(record):
+        module = 'gateway/session_authority.py'
+        if _site(record) not in {(module, '_stored_handle'), (module, '_stored_pending')}:
+            return False
+        frames = [_site({'site': f'{f.filename}:{f.lineno}', 'function': f.name}) for f in record['stack']]
+        index = frames.index(_site(record))
+        callers = frames[:index + 1]
+        paths = (
+            [(module, '_handle'), (module, '_stored_handle')],
+            [(module, '_handle'), (module, '_stored_handle'), (module, '_stored_pending')],
+            [('gateway/session_queued_controls.py', 'pending_rows'), (module, '_pending_rows'),
+             (module, '_stored_pending')],
+        )
+        return any(callers[-len(path)-1:] == [(module, '_publish_pending'), *path] for path in paths)
+
+    sites = {_site(record) for record in records if not locked_snapshot(record)}
 
     def hot_caller(record):
         """The frame that called a moved ledger read, if this record is one."""

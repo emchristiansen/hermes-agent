@@ -165,3 +165,181 @@ async def test_legacy_titled_ancestor_reaches_adopted_reset_once(headless, monke
         assert authority.runner.session_store.lookup_by_session_key(live.route).session_id == physical
     finally:
         await connection.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('change', ['none', 'compression', 'classic', 'invalid-classic', 'reset'])
+async def test_retry_keeps_original_admission_epoch(bot, monkeypatch, change):
+    from gateway import session_bot
+    from gateway.session_contract import SessionRef
+    from gateway.session_mutations import mutate_session
+    from tests.fixtures.storage_seed import seed_messages
+    from tests.gateway.test_local_receipt_untracked_compression import _compact_like_0_22_2
+    from tests.gateway.test_local_resume_compression_child import _compress
+    from tests.gateway.test_session_bot_retry import _settle_quietly
+    from tools.bot_live_delivery import read_delivery_result
+
+    authority = bot.authority
+    store = authority.persistence
+    actor = replace(bot.connection.actor, capabilities=bot.connection.actor.capabilities | {'session:control'})
+
+    async def reset(request):
+        row = session_row(store, bot.chat)
+        result = await mutate_session(authority, actor, SessionRef('default', bot.chat), dict(
+            session_id=bot.chat, request_id=request, expected_revision=row['runtime_revision'],
+            expected_generation=row['runtime_generation'], operation='reset', payload={}))
+        return result['target_session_id']
+
+    original = bot.chat if change in ('classic', 'invalid-classic') else await reset('before-admission')
+    params = dict(id='d' * 32, profile='default', message='ping', session_id=original)
+    bot.errors.append('HTTP 503 Service Unavailable')
+
+    async def defer(*args):
+        pass
+
+    with monkeypatch.context() as patch:
+        patch.setattr(session_bot, '_maybe_retry', defer)
+        await session_bot.deliver(bot.connection, params)
+        await _settle_quietly(bot)
+    target = original
+    if change == 'reset':
+        await reset('after-admission')
+    elif change in ('compression', 'classic', 'invalid-classic'):
+        target = 'retry-child'
+        if change in ('classic', 'invalid-classic'):
+            _compact_like_0_22_2(store, original, target)
+            if change == 'invalid-classic':
+                from tests.fixtures.storage_holder import raw_holder
+                raw_holder(store)._execute_write(lambda conn: conn.execute(
+                    "UPDATE sessions SET session_key='wrong-route' WHERE id=?", (target,)))
+            seed_messages(store, target, {'role': 'assistant', 'content': 'closed'})
+        else:
+            _compress(store, original, target, store.sessions.get(original).source)
+
+    if change in ('classic', 'reset'):
+        await session_bot.recover_bot_deliveries(authority)
+    await session_bot.deliver(bot.connection, params)
+    await session_bot.recover_bot_deliveries(authority)
+    await _settle_quietly(bot)
+    rows = store.admissions.list(session_id=bot.chat, pending_only=False)
+    receipt = read_delivery_result(bot.home, params['id'])
+    assert rows[0].payload['local_automation_v1']['admitted_target'] == original
+    assert rows[0].payload['local_automation_v1']['target'] == original
+    if change in ('reset', 'invalid-classic'):
+        assert len(rows) == 1
+        assert receipt['retry']['refused'] == ('admission_conflict' if change == 'reset' else 'storage_unavailable')
+    else:
+        assert len(rows) == 2
+        assert rows[1].payload['local_automation_v1']['target'] == target
+        assert receipt['retry_admission_id'] == rows[1].admission_id
+
+
+@pytest.mark.asyncio
+async def test_restore_refuses_an_unrelated_transcript_with_copied_chat_id(bot):
+    from gateway.session_local_migration import resolve_local_target_async
+    from persistence.core.errors import AuthorityRefusal
+
+    seed_session(bot.authority.persistence, 'copied-chat', 'gui', chat_id=bot.chat)
+    with pytest.raises(AuthorityRefusal, match='storage_unavailable'):
+        await resolve_local_target_async(bot.authority, bot.connection.actor, 'copied-chat')
+
+
+@pytest.mark.asyncio
+async def test_exhaustion_transfers_original_but_never_its_derived_retry(bot, monkeypatch):
+    from gateway.session_automation import _reset_and_retarget_local
+    from gateway.session_bot import deliver, recover_bot_deliveries
+    from gateway.session_contract import SessionRef
+    from tests.gateway.test_session_bot_retry import _settle_quietly
+    from tools.bot_live_delivery import read_delivery_result
+
+    authority = bot.authority
+    ref = SessionRef('default', bot.chat)
+    live = authority.sessions[bot.chat]
+    params = dict(id='a' * 32, profile='default', message='survive exhaustion')
+    retry_params = dict(id='b' * 32, profile='default', message='retry before exhaustion')
+    schedule = authority._schedule
+
+    # Let one original fail, then hold its derived retry and the other original in the FIFO.
+    admit = authority.admit_automation
+    async def hold_retry(adapter, event, identity):
+        if identity.endswith(':retry'):
+            monkeypatch.setattr(authority, '_schedule', lambda ref: None)
+        return await admit(adapter, event, identity)
+
+    monkeypatch.setattr(authority, 'admit_automation', hold_retry)
+    bot.errors.append('HTTP 503 Service Unavailable')
+    await deliver(bot.connection, retry_params)
+    from tests.waiting import async_wait_until
+    store = authority.persistence
+    await async_wait_until(lambda: store.admissions.match(request_id='bot:' + retry_params['id'] + ':retry'),
+                           timeout=60, what='derived retry queued')
+    await deliver(bot.connection, params)
+    from persistence.sqlite.authority import _admission_store
+    transfer = _admission_store.retarget_local_automation_on
+    before = store.admissions.list(session_id=bot.chat, pending_only=False)
+    binding = store.bindings.receipt(bot.chat)
+
+    def interrupt(conn, **kwargs):
+        changed = transfer(conn, **kwargs)
+        assert len(changed) == 2
+        raise RuntimeError('interrupted before commit')
+
+    with monkeypatch.context() as patch:
+        patch.setattr(_admission_store, 'retarget_local_automation_on', interrupt)
+        with pytest.raises(RuntimeError, match='interrupted before commit'):
+            await _reset_and_retarget_local(authority, authority.runner, live.route, bot.chat, ref)
+    assert store.bindings.receipt(bot.chat) == binding
+    assert authority.runner.session_store.cached_session_id(live.route) == bot.chat
+    assert store.admissions.list(session_id=bot.chat, pending_only=False) == before
+    entry = await _reset_and_retarget_local(authority, authority.runner, live.route, bot.chat, ref)
+    queued, = store.admissions.list(session_id=bot.chat)
+    descriptor = queued.payload['local_automation_v1']
+    assert descriptor['target'] == entry.session_id != bot.chat
+    assert descriptor['admitted_target'] == bot.chat
+    retry, = store.admissions.match(request_id='bot:' + retry_params['id'] + ':retry')
+    assert (retry.status, retry.outcome) == ('terminal', 'cancelled')
+    assert retry.payload['local_automation_v1']['target'] == bot.chat
+
+    bot.errors.append('HTTP 503 Service Unavailable')
+    monkeypatch.setattr(authority, '_schedule', schedule)
+    schedule(ref)
+    await _settle_quietly(bot)
+    await recover_bot_deliveries(authority)
+    assert read_delivery_result(bot.home, params['id'])['retry']['refused'] == 'admission_conflict'
+    assert not store.admissions.match(request_id='bot:' + params['id'] + ':retry')
+
+
+@pytest.mark.asyncio
+async def test_transferred_original_without_a_recorded_epoch_requires_a_fresh_delivery(bot, monkeypatch):
+    from gateway import session_automation, session_bot
+    from gateway.session_contract import SessionRef
+    from tests.gateway.test_session_bot_retry import _settle_quietly
+    from tools.bot_failure_reasons import UNKNOWN_ADMISSION_OWNER
+
+    authority = bot.authority
+    params = dict(id='e' * 32, profile='default', message='historical original')
+    ref = SessionRef(authority.profile_id, bot.chat)
+    snapshot = session_automation.snapshot_local_automation
+
+    async def historical_descriptor(*args):
+        payload, entry = await snapshot(*args)
+        del payload['local_automation_v1']['admitted_target']
+        return payload, entry
+
+    with monkeypatch.context() as patch:
+        patch.setattr(authority, '_schedule', lambda ref: None)
+        patch.setattr(session_automation, 'snapshot_local_automation', historical_descriptor)
+        await session_bot.deliver(bot.connection, params)
+        live = authority.sessions[bot.chat]
+        fresh = await session_automation._reset_and_retarget_local(authority, authority.runner, live.route, bot.chat, ref)
+    original, = authority.persistence.admissions.list(session_id=bot.chat)
+    descriptor = original.payload['local_automation_v1']
+    assert descriptor['target'] == fresh.session_id != bot.chat
+    assert 'admitted_target' not in descriptor
+    bot.errors.append('HTTP 503 Service Unavailable')
+    authority._schedule(ref)
+    await _settle_quietly(bot)
+    await session_bot.recover_bot_deliveries(authority)
+    answer = await session_bot.deliver(bot.connection, params)
+    assert (answer['status'], answer['reason']) == ('failed', UNKNOWN_ADMISSION_OWNER)
+    assert len(authority.persistence.admissions.list(session_id=bot.chat, pending_only=False)) == 1

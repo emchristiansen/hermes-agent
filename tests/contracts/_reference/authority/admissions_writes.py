@@ -226,6 +226,12 @@ class AdmissionWritesMixin:
                 descriptor = payload.get("local_automation_v1") if isinstance(payload, dict) else None
                 if not isinstance(descriptor, dict) or descriptor.get("target") not in targets:
                     continue
+                if row["request_id"].startswith("bot:"):
+                    if row["request_id"].endswith(":retry"):
+                        row.update(status="terminal", outcome="cancelled")
+                        moved.append(row["admission_id"])
+                        continue
+                    descriptor.setdefault("admitted_target", descriptor["target"])
                 descriptor["target"] = new_target
                 row.update(payload=rows.encode(payload), digest=rows.digest(session_id, payload, row["intent"]))
                 moved.append(row["admission_id"])

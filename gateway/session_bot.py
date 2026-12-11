@@ -14,14 +14,14 @@ import time
 from agent.turn_author import parse_turn_author
 
 from gateway.session_contract import SessionActor, SessionRef
-from gateway.session_route_retry import DifferentRouteOwner, RouteAdvanced, read_owner_version, read_stable_route
+from gateway.session_route_retry import DifferentRouteOwner, RouteAdvanced, UnknownAdmissionOwner, read_owner_version, read_stable_route
 from gateway.config import Platform
 from gateway.platforms.event import MessageEvent
 from gateway.session_persistence import (authority_persistence, compression_owner, owner_rule, owner_snapshot,
-                                         routing_lock, same_compression_owner)
+                                         routing_lock, same_compression_owner, same_delivery_owner)
 from persistence.authority.vocabulary import STEERING
 from persistence.core.errors import AuthorityRefusal
-from tools.bot_failure_reasons import HELD_NOT_SENT, UNKNOWN
+from tools.bot_failure_reasons import HELD_NOT_SENT, UNKNOWN, UNKNOWN_ADMISSION_OWNER
 from tools.bot_live_delivery import _TERMINAL, _delivery_id, _read
 logger = logging.getLogger(__name__)
 from gateway.session_bot_mailbox import (mailbox_lock, read_receipt, write_receipt,
@@ -561,7 +561,10 @@ def _result(authority, record):
         from gateway.session_bot_outcome import forgotten_reply
         reply = forgotten_reply(authority, current, record) or ''
     error = reason = None
-    if status == 'failed':
+    if status == 'failed' and not retry_id and (record.get('retry') or {}).get('refused') == UNKNOWN_ADMISSION_OWNER:
+        reason = UNKNOWN_ADMISSION_OWNER
+        error = 'The original admission owner is unknown. Send a fresh delivery.'
+    elif status == 'failed':
         try:
             error, reason = _failure(authority, current)
         except AuthorityRefusal as exc:
@@ -663,18 +666,31 @@ async def _maybe_retry(authority, home, path, record):
     operator = {'session:operator'} if record.get('operator') is True else set()
     actor = SessionActor(record['principal_id'], authority.profile_id,
                       frozenset({'session:submit', 'session:read'} | operator), 'bot-delivery-retry')
-    expected = record['session_id']
     try:
         authority._require_admission_open()
+        store = authority_persistence(authority)
+        original = await asyncio.to_thread(store.admissions.get, admission_id=record['admission_id'])
+        if original is None or original.request_id != 'bot:' + record['delivery_id']:
+            raise AuthorityRefusal('storage_unavailable')
+        descriptor = original.payload.get('local_automation_v1')
+        if descriptor is None:
+            descriptor = original.payload.get('native_text_v1', {}).get('automation', {})
+            # Native Bot admissions record their immutable transcript pin in target.
+            expected = descriptor.get('target')
+        else:
+            expected = descriptor.get('admitted_target')
+        if not expected:
+            raise UnknownAdmissionOwner()
         ref, live, entry, title = await _target(authority, actor)
         target = entry.session_id
 
         def retry_refusal():
-            store = authority_persistence(authority)
             with owner_snapshot(store):
                 title.check(store)
-                if not (same_compression_owner(store, expected, ref.session_id)
-                        and same_compression_owner(store, expected, target)):
+                if (original.target_session_id != record['session_id']
+                        or descriptor.get('owner') != original.target_session_id
+                        or not same_delivery_owner(store, ref.session_id, target, expected,
+                                                   admitted_fifo=original.target_session_id)):
                     return DifferentRouteOwner()
                 if store.messages.latest_conversation_role(target) == 'user':
                     return AuthorityRefusal('open_user_tail')
@@ -693,7 +709,8 @@ async def _maybe_retry(authority, home, path, record):
         await write_receipt(home, record)
         return
     event = MessageEvent(text=record['message'], source=live.source, internal=True,
-        message_id=identity, metadata={'gateway_session_key': live.route, 'gateway_session_id': expected})
+        message_id=identity, metadata={'gateway_session_key': live.route, 'gateway_session_id': expected,
+                                      'gateway_fifo_id': ref.session_id})
     from gateway.session_automation import automation_notification_metadata
     event.metadata.update(automation_notification_metadata(record))
     if record.get('author') is not None:
@@ -793,8 +810,7 @@ async def _migrate(authority, actor, home, root):
         store = authority_persistence(authority)
         with owner_snapshot(store):
             title.check(store)
-            return ((live.source.platform == Platform.LOCAL or same_compression_owner(store, ref.session_id, target))
-                    and same_compression_owner(store, pinned, target))
+            return same_delivery_owner(store, ref.session_id, target, pinned)
 
     for path, record in sorted(legacy, key=lambda item: _legacy_order(*item)):
         owner = record['owner']
@@ -992,12 +1008,7 @@ async def _deliver(connection, params):
                 store = authority_persistence(authority)
                 with owner_snapshot(store):
                     title.check(store)
-                    owns_target = same_compression_owner(store, ref.session_id, target)
-                    if source.platform != Platform.LOCAL and not owns_target:
-                        return False
-                    return (same_compression_owner(store, pinned, target)
-                            or (owns_target and title.displaced is not None
-                                and same_compression_owner(store, pinned, title.displaced)))
+                    return same_delivery_owner(store, ref.session_id, target, pinned)
 
             accepted = await read_owner_version(accepts_pin)
             if authority.runner.session_store.cached_session_id(entry.session_key) != target:
@@ -1094,7 +1105,7 @@ async def _admit(authority, actor, home, root, key, message, ref, live, target, 
     path = root / f'{key}.json'
     event = MessageEvent(text=message, source=live.source, internal=True,
         message_id='bot:' + key, metadata={'gateway_session_key': live.route,
-                                         'gateway_session_id': target})
+                                         'gateway_session_id': target, 'gateway_fifo_id': ref.session_id})
     event.metadata.update(notification)
     if author is not None:
         event.metadata['turn_author'] = dict(author)

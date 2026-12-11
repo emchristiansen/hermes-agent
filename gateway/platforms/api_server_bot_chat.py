@@ -57,7 +57,7 @@ async def create_peer_bot_chat(adapter, body):
                       frozenset({'session:create', 'session:read', 'session:submit'}), 'api-peer-dm')
     try:
         authority._require_admission_open()
-        ref = await asyncio.shield(track_mutation(authority, _create_bot_chat(authority, actor)))
+        ref, _ = await asyncio.shield(track_mutation(authority, _create_bot_chat(authority, actor)))
     except AuthorityRefusal as exc:
         return _error_response(f'Bot Chat creation refused: {exc.reason}', 503, code=exc.reason)
     if ref is None:

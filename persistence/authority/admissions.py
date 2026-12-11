@@ -308,7 +308,10 @@ class AdmissionRepository(Protocol):
         ...
 
     def retarget_local_automation(self, *, epoch: int, session_id: str, principal_id: str, old_targets: Iterable[str], new_target: str) -> list[str]:
-        """Point the queued ``principal_id`` automation rows whose ``local_automation_v1.target`` is in ``old_targets`` at ``new_target``, re-keying their digests; nothing moves behind an ``unknown`` row; the revision bumps when any moved."""
+        """Point the queued ``principal_id`` automation rows whose ``local_automation_v1.target`` is in ``old_targets`` at ``new_target``, re-keying their digests.
+        Bot deliveries preserve their original admission target and queued derived retries are cancelled.
+        Return all changed IDs in FIFO order and advance the revision on change.
+        An unknown row prevents any change."""
         ...
 
     def recover(self, *, epoch: int) -> int:
