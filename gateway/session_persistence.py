@@ -60,7 +60,8 @@ def routing_lock(store):
         with store._lock:
             yield
     finally:
-        if getattr(store, "_pending_routing_save", None) is not None:
+        if (getattr(store, "_pending_routing_save", None) is not None
+                or getattr(store, "_pending_strip_retired_mirror", False)):
             store._flush_pending_save()
 
 
@@ -399,27 +400,70 @@ class SessionPersistenceMixin:
         """Persist any snapshot queued during a locked load/prune AFTER releasing ``_lock``.
         When called on the registered gateway event loop, offloads the state.db write to the
         default executor so event-loop lookups never block behind a busy writer."""
-        with self._lock:
-            pending = getattr(self, "_pending_routing_save", None)
-            self._pending_routing_save = None
-            strip_mirror = getattr(self, "_pending_strip_retired_mirror", False)
-            self._pending_strip_retired_mirror = False
-        if pending is None and not strip_mirror:
+        if not _on_gateway_loop():
+            self._drain_routing_saves()
             return
 
-        def _do_flush() -> None:
-            if pending is not None:
-                self._persist_routing_data(*pending)
-            if strip_mirror:
-                try:
-                    self.strip_retired_mirror_routes()
-                except Exception:
-                    logger.warning("gateway.session: could not strip retired routes from sessions.json", exc_info=True)
+        future = getattr(self, "_routing_flush_future", None)
+        if future is not None and not future.done():
+            return
+        loop = asyncio.get_running_loop()
+        future = loop.run_in_executor(None, contextvars.copy_context().run, self._drain_routing_saves)
+        self._routing_flush_future = future
 
-        if _on_gateway_loop():
-            asyncio.get_running_loop().run_in_executor(None, contextvars.copy_context().run, _do_flush)
-        else:
-            _do_flush()
+        def finished(done):
+            try:
+                done.result()
+            except Exception:
+                logger.exception("Deferred routing save failed; the next flush will retry")
+                return
+            if self._routing_flush_future is done and (getattr(self, "_pending_routing_save", None)
+                                                       or getattr(self, "_pending_strip_retired_mirror", False)):
+                self._flush_pending_save()
+
+        future.add_done_callback(finished)
+
+    def _drain_routing_saves(self):
+        with self._lock:
+            flush_lock = getattr(self, "_routing_flush_lock", None)
+            if flush_lock is None:
+                if not (getattr(self, "_pending_routing_save", None)
+                        or getattr(self, "_pending_strip_retired_mirror", False)):
+                    return
+                flush_lock = self._routing_flush_lock = threading.Lock()
+        with flush_lock:
+            while True:
+                with self._lock:
+                    pending = getattr(self, "_pending_routing_save", None)
+                    strip = getattr(self, "_pending_strip_retired_mirror", False)
+                    if pending is None and not strip:
+                        return
+                    self._pending_routing_save = None
+                    self._pending_strip_retired_mirror = False
+                try:
+                    if pending is not None:
+                        self._persist_routing_data(*pending)
+                    if strip:
+                        self.strip_retired_mirror_routes()
+                except BaseException:
+                    with self._lock:
+                        if self._pending_routing_save is None:
+                            self._pending_routing_save = pending
+                        self._pending_strip_retired_mirror |= strip
+                    raise
+
+    async def finish_routing_saves(self):
+        """Join the deferred flush and retry pending work before the stores close."""
+        future = getattr(self, "_routing_flush_future", None)
+        if future is not None:
+            try:
+                await asyncio.shield(future)
+            except Exception:
+                pass  # The failed worker restored its pending snapshot.
+        if (getattr(self, "_routing_flush_lock", None) is not None
+                or getattr(self, "_pending_routing_save", None)
+                or getattr(self, "_pending_strip_retired_mirror", False)):
+            await asyncio.to_thread(self._drain_routing_saves)
 
     def _entry_locked(self, session_key: str) -> Optional[SessionEntry]:
         """Load the index and return the entry for *session_key*. Lock held."""

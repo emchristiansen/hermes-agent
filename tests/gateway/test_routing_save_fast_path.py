@@ -447,3 +447,59 @@ class TestDelayedWriteOrdering:
         assert upserts == []  # the delayed UPSERT was skipped
         assert _routing_row(store, entry.session_key)["last_prompt_tokens"] == 2
         store.close_all_db_handles()
+
+def test_shutdown_retries_failed_deferred_save_and_strips_retired_mirror(tmp_path, monkeypatch):
+    import asyncio
+    import pytest
+    from gateway.session_persistence import register_gateway_loop
+
+    store = _make_store(tmp_path, monkeypatch)
+    entry = store.get_or_create_session(_source())
+    key, sid = entry.session_key, entry.session_id
+    assert sid in store.persistence.sessions.delete(sid, media_root=str(tmp_path / "media"))
+    store.close_all_db_handles()
+
+    store = _make_store(tmp_path, monkeypatch)
+    store._write_sessions_json = False
+    mirror = store.sessions_dir / "sessions.json"
+    assert key in json.loads(mirror.read_text())
+
+    writing, release = threading.Event(), threading.Event()
+
+    def unavailable(*args, **kwargs):
+        writing.set()
+        assert release.wait(60)
+        raise OSError("injected routing write failure")
+
+    async def scenario():
+        register_gateway_loop(asyncio.get_running_loop())
+        try:
+            with monkeypatch.context() as patch:
+                patch.setattr(type(store.persistence.routing), "replace_routing_entries", unavailable)
+                patch.setattr(store, "_save_sessions_json", unavailable)
+                store._ensure_loaded()
+                try:
+                    assert await asyncio.to_thread(writing.wait, 60)
+                    with store._lock:
+                        newer = store._snapshot_routing_locked()
+                        store._pending_routing_save = newer
+                finally:
+                    release.set()
+                with pytest.raises(OSError, match="injected"):
+                    await store._routing_flush_future
+                assert store._pending_routing_save is newer
+                assert store._pending_strip_retired_mirror
+            await store.finish_routing_saves()
+            assert store._pending_routing_save is None
+            assert not store._pending_strip_retired_mirror
+        finally:
+            register_gateway_loop(None)
+            store.close_all_db_handles()
+
+    asyncio.run(scenario())
+    assert key not in json.loads(mirror.read_text())
+    restarted = _make_store(tmp_path, monkeypatch)
+    try:
+        assert restarted.lookup_by_session_key(key) is None
+    finally:
+        restarted.close_all_db_handles()
