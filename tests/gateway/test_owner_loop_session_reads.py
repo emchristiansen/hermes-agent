@@ -67,8 +67,9 @@ async def test_cold_webhook_route_serves_loop_callback(monkeypatch):
             store._loaded = False
             store._entries.clear()
         read = hold_until_loop_callback(monkeypatch, store._routing_persistence.routing, 'load_routing_entries')
+        admission = hold_until_loop_callback(monkeypatch, authority.persistence.admissions, 'get')
         assert await recover_webhook_finalizations(authority) == {row['target_session_id']: 'finalized'}
-        assert read.is_set()
+        assert read.is_set() and admission.is_set()
 
 
 @pytest.mark.asyncio
