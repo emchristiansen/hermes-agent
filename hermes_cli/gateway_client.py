@@ -355,8 +355,20 @@ async def connect_gateway(endpoint=None, subject=None, ready_timeout=None, *, ma
     remote = "" if (endpoint is not None or profile_home is not None) else os.environ.get("HERMES_TUI_GATEWAY_URL", "").strip()
     protocols = None
     if endpoint is not None:
-        ticket = await asyncio.to_thread(_session_ticket, gateway_profile_home(raw_home), endpoint,
-                                         subject=subject)
+        try:
+            ticket = await asyncio.to_thread(_session_ticket, gateway_profile_home(raw_home), endpoint,
+                                             subject=subject)
+        except GatewayClientError:
+            raise
+        except DiscoveryError as exc:
+            detail = exc.bounded_detail(500)
+            raise GatewayUnavailableError(f"Gateway inaccessible: {exc.reason}" + (f" ({detail})" if detail else ""),
+                                          "inaccessible", exc.reason) from exc
+        except TimeoutError as exc:
+            raise GatewayUnavailableError("Gateway starting: control_timeout (session ticket unanswered)",
+                                          "starting", "control_timeout") from exc
+        except (OSError, ValueError) as exc:
+            raise GatewayClientError("Gateway connection failed; no local fallback") from exc
         url, protocols = gateway_ws_target(endpoint, ticket)
     elif remote:
         parsed = urlsplit(remote)
