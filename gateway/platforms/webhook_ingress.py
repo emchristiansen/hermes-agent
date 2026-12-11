@@ -312,7 +312,7 @@ async def recover_webhook_finalizations(authority):
         sid = row['target_session_id']
         try:
             envelope = row['payload']['native_text_v1']
-            entry = authority.runner.session_store.lookup_by_session_key(envelope['route'])
+            entry = await authority.runner.async_session_store.lookup_by_session_key(envelope['route'])
             if entry is None or authority.logical_owner(entry.session_id) != sid:
                 raise AuthorityRefusal('admission_conflict')
             adapter = authority.runner._adapter_for_source(entry.origin) if entry.origin is not None else None

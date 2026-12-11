@@ -229,7 +229,7 @@ async def follow_detached_pin(runner, evt):
         return evt
     store = runner.session_store
     authority = _route_authority(runner, store, key)
-    entry = store.lookup_by_session_key(key) if authority is not None else None
+    entry = await asyncio.to_thread(store.lookup_by_session_key, key) if authority is not None else None
     if authority is None or entry is None:
         return evt
     verdict, _owner, target = await runner._classify_completion_owner(pinned, key)

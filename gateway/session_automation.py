@@ -211,7 +211,7 @@ async def prepare_heartbeat(runner, event):
     from gateway.session_authorities import active_authority
     from gateway.session_detached import route_entry
     authority = active_authority(runner)
-    entry = route_entry(authority, str(event.get('session_key') or '')) if authority else None
+    entry = await owned_offload(runner, route_entry, authority, str(event.get('session_key') or '')) if authority else None
     if entry is None:
         return event
     owner, process = _route_owner(authority, entry), str(event.get('session_id') or '')
@@ -254,7 +254,7 @@ async def withdraw_process_ticks(runner, event):
     try:
         from gateway.session_detached import route_entry
         authority = active_authority(runner)
-        entry = route_entry(authority, str(event.get('session_key') or '')) if authority else None
+        entry = await owned_offload(runner, route_entry, authority, str(event.get('session_key') or '')) if authority else None
         if entry is None:
             return
         finished = {identity[1] for identity in _identities(
@@ -788,7 +788,7 @@ async def move_route_wakes(runner, session_key, old_session_id):
     #55578), nor anything behind an ``unknown`` head (the operator's to resume)."""
     from gateway.session_authorities import active_authority
     authority = active_authority(runner)
-    entry = runner.session_store.lookup_by_session_key(session_key) if authority is not None else None
+    entry = await owned_offload(runner, runner.session_store.lookup_by_session_key, session_key) if authority is not None else None
     if entry is None or not old_session_id:
         return
     import asyncio
@@ -1001,7 +1001,7 @@ async def admit_route_wake(runner, adapter, source, text, producer, metadata=Non
     authority = active_authority(runner)
     key = runner._session_key_for_source(source)
     restore_completion_route(runner, key)  # a closed local session boot left unrestored has no store entry yet
-    entry = route_entry(authority, key) if authority is not None else None
+    entry = await owned_offload(runner, route_entry, authority, key) if authority is not None else None
     if authority is None or entry is None:
         return False
     import uuid

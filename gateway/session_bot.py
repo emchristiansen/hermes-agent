@@ -747,7 +747,7 @@ async def _migrate(authority, actor, home, root):
         owner = record['owner']
         if owner['profile_home'] != str(home):
             continue
-        if authority_persistence(authority).lineage.tip(owner['session_id']) != entry.session_id:
+        if await asyncio.to_thread(authority_persistence(authority).lineage.tip, owner['session_id']) != entry.session_id:
             continue
         from hermes_cli.active_sessions import active_session_liveness_guard
         with active_session_liveness_guard(owner['session_id'], registry_home=home) as active:
@@ -760,6 +760,15 @@ async def _migrate(authority, actor, home, root):
         await _admit(authority, actor, home, root, _delivery_id(record['delivery_id']),
                      record['message'], ref, live, entry, author=parse_turn_author(record.get('author')), legacy=record,
                      notification_category=record.get('notification_category', 'result'))
+
+
+def _owned_recovery_target(store):
+    row = store.sessions.get_by_title('Bot Chat')
+    if row is not None:
+        target = store.sessions.get(store.lineage.tip(row.session_id))
+        if target is not None and store.bindings.binding_marks(target.chat_id or target.session_id).policy:
+            return target
+    return None
 
 
 async def recover_bot_deliveries(authority):
@@ -793,13 +802,8 @@ async def recover_bot_deliveries(authority):
                 continue
             await write_receipt(home, record)
             remember_receipt(authority, home, record)
-        row = store.sessions.get_by_title('Bot Chat')
-        if row is None:
-            return
-        target = store.sessions.get(store.lineage.tip(row.session_id))
+        target = await asyncio.to_thread(_owned_recovery_target, store)
         if target is None:
-            return
-        if not store.bindings.binding_marks(target.chat_id or target.session_id).policy:
             return  # Unowned history requires a native ticket, never the first remote sender.
         actor = SessionActor(target.user_id, authority.profile_id,
                           frozenset({'session:submit', 'session:read'}), 'bot-owner-recovery')
@@ -910,11 +914,13 @@ async def _deliver(connection, params):
                     return answer
             if record is not None:
                 raise AuthorityRefusal('unknown_execution')
-            holder = authority_persistence(authority).sessions.get_by_title('Bot Chat')
+            holder = await asyncio.to_thread(authority_persistence(authority).sessions.get_by_title, 'Bot Chat')
             ref, live, entry = await _target(authority, actor)
             pinned = params.get('session_id', entry.session_id)
-            if pinned != entry.session_id and not _moved_aside_by_this_door(authority, holder, pinned):
-                raise AuthorityRefusal('admission_conflict')
+            if pinned != entry.session_id:
+                moved = await asyncio.to_thread(_moved_aside_by_this_door, authority, holder, pinned)
+                if not moved or authority.sessions.get(ref.session_id) is not live or live.route != entry.session_key:
+                    raise AuthorityRefusal('admission_conflict')
             return await _admit(authority, actor, home, root, key, message, ref, live, entry, author=author,
                                 notification_category=category)
         except AuthorityRefusal as exc:
