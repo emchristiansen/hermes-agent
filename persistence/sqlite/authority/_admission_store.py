@@ -404,7 +404,7 @@ def retarget_local_automation(holder, *, epoch: int, session_id: str, principal_
     A LOCAL FIFO's owner is its receipt id and survives the reset; only the descriptor's ``target``
     goes stale, and the drain refuses a stale one (``admission_conflict``), pausing the FIFO for
     good. Admission id, request id and seq are kept; the digest is re-keyed to the new payload.
-    Nothing moves behind an ``unknown`` head. Returns the retargeted admission ids in FIFO order."""
+    Nothing moves behind an ``unknown`` head. Returns changed admission ids in FIFO order, including derived retries cancelled at the epoch boundary."""
     for value in (session_id, principal_id, new_target, *old_targets):
         _text(value)
     old_targets = set(old_targets)
@@ -422,6 +422,12 @@ def retarget_local_automation(holder, *, epoch: int, session_id: str, principal_
             descriptor = payload.get('local_automation_v1') if isinstance(payload, dict) else None
             if not isinstance(descriptor, dict) or descriptor.get('target') not in old_targets:
                 continue
+            if row['request_id'].startswith('bot:'):
+                if row['request_id'].endswith(':retry'):
+                    conn.execute(_CANCEL_QUEUED, (row['admission_id'],))
+                    moved.append(row['admission_id'])
+                    continue
+                descriptor.setdefault('admitted_target', descriptor['target'])
             descriptor['target'] = new_target
             digest = admission_fingerprint(canonical_target=session_id, payload={
                 'input': retry_input(payload), 'intent': row['intent']})

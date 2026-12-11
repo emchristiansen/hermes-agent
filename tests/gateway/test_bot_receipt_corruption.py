@@ -142,7 +142,10 @@ async def test_legacy_migration_skips_structurally_corrupt_neighbor(monkeypatch,
             persistence=SimpleNamespace(
                 sessions=SimpleNamespace(get_by_title=lambda title: SimpleNamespace(session_id="tip")),
                 messages=SimpleNamespace(read_snapshot=lambda **kwargs: nullcontext(lambda: True)),
-                lineage=SimpleNamespace(lineage=lambda session_id: ("legacy-session", "tip"))),
+                lineage=SimpleNamespace(lineage=lambda session_id: ("legacy-session", "tip")),
+                bindings=SimpleNamespace(
+                    binding_marks=lambda fifo, *, lineage_of: SimpleNamespace(policy=True, lineage_owner="tip"),
+                    lineage_owner=lambda sid: sid)),
         )
         ref = SimpleNamespace(session_id="tip")
         live = SimpleNamespace(source=SimpleNamespace(platform=Platform.LOCAL))

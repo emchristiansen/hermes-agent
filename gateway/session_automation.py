@@ -14,7 +14,8 @@ from gateway.config import Platform
 from gateway.platforms.event import MessageEvent, MessageType
 from gateway.session_contract import SessionRef
 from gateway.run_notifications_offload import owned_offload
-from gateway.session_persistence import authority_persistence, compression_owner, owner_snapshot, same_compression_owner
+from gateway.session_persistence import (authority_persistence, compression_owner, owner_snapshot,
+                                         same_compression_owner, same_delivery_owner)
 from persistence.authority.admissions import GateRefusal
 from gateway.session_route_retry import DifferentRouteOwner, RouteAdvanced, read_stable_route
 from persistence.core.errors import AuthorityRefusal
@@ -372,7 +373,8 @@ async def _owner(runner, event, authority, identity):
     # A completed child may follow compression, and a process a subagent started its parent
     # conversation, but never /new or an unrelated resume.
     target = entry.session_id
-    if expected != target:
+    bot_delivery = identity.startswith('bot:')
+    if expected != target or bot_delivery:
         if not expected:
             raise AuthorityRefusal('admission_conflict')
 
@@ -380,8 +382,15 @@ async def _owner(runner, event, authority, identity):
             store = authority_persistence(authority)
             with owner_snapshot(store):
                 # Bot Chat pins belong to one conversation; a process completion can also name a delegate.
-                owns = same_compression_owner if identity.startswith('bot:') else _owned_by
-                if owns(store, expected, target):
+                if bot_delivery:
+                    fifo = event.metadata.get('gateway_fifo_id')
+                    current_fifo = _route_owner(authority, entry)
+                    if fifo is not None and fifo != current_fifo:
+                        return DifferentRouteOwner()
+                    owns = same_delivery_owner(store, current_fifo, target, expected, admitted_fifo=fifo)
+                else:
+                    owns = _owned_by(store, expected, target)
+                if owns:
                     return None
                 pinned_owner = compression_owner(store, expected)
                 current_owner = compression_owner(store, target)
@@ -438,7 +447,7 @@ def automation_display_metadata(metadata):
 # classic resolver (802fd5782f3, fd4e277c849). They are accepted and not persisted (a sibling set in the
 # fingerprint would make the same completion's retry a new identity); execute_admission re-stamps the
 # proof at execution from the target the pre-claim check validated, and the turn's resolver reads it.
-_AUTOMATION_METADATA = frozenset({'gateway_session_key', 'gateway_session_id', 'automation_identities',
+_AUTOMATION_METADATA = frozenset({'gateway_fifo_id', 'gateway_session_key', 'gateway_session_id', 'automation_identities',
     'turn_author', 'notification_origin', 'original_trigger_message_id', 'notification_category',
     'display_kind', 'display_text', 'gateway_proven_session_id', 'gateway_completion_ids', 'heartbeat_tick',
     'completion_wakes_parent', 'completion_resumes_parent', 'requester_user_id', 'plugin_card'})
@@ -608,6 +617,8 @@ async def _snapshot_route(authority, adapter, event, identity, notification):
         'timestamp': datetime.fromtimestamp(0, UTC).isoformat(),
         'event': {'message_id': identity}, 'provenance': provenance,
         'automation': {'identity': identity, 'owner': owner}}
+    if identity.startswith('bot:'):
+        envelope['automation']['target'] = target
     envelope['automation'].update(notification)
     if getattr(event, '_heartbeat_session_id', None):
         envelope['automation']['heartbeat'] = event._heartbeat_session_id
@@ -754,8 +765,15 @@ def check_local_automation(authority, ref, row, *, route=None):
         raise AuthorityRefusal('permission_denied')
     with owner_snapshot(authority_persistence(authority)):
         entry = route_entry(authority, route)
-        if (entry is None or entry.suspended or not same_compression_owner(
-                authority_persistence(authority), entry.session_id, descriptor['target'])):
+        if entry is None or entry.suspended:
+            raise AuthorityRefusal('admission_conflict')
+        store = authority_persistence(authority)
+        if descriptor['identity'].startswith('bot:'):
+            owns = same_delivery_owner(store, ref.session_id, entry.session_id, descriptor['target'],
+                                       admitted_fifo=descriptor['owner'])
+        else:
+            owns = same_compression_owner(store, entry.session_id, descriptor['target'])
+        if not owns:
             raise AuthorityRefusal('admission_conflict')
         return entry.session_id
 
@@ -788,6 +806,8 @@ async def admit_automation(authority, adapter, event, identity, replaces=None, f
     from gateway.session_authority import LiveSession
     sid = (payload.get('local_automation_v1') or payload['native_text_v1']['automation'])['owner']
     ref = SessionRef(authority.profile_id, sid)
+    if identity.startswith('bot:') and event.metadata.get('gateway_fifo_id', sid) != sid:
+        raise DifferentRouteOwner()
     source, envelope = event.source, payload.get('native_text_v1')
     if envelope is not None and 'relay' in envelope['provenance']:
         # A restored origin carries no relay trust: bind the source the snapshot verified, or the
@@ -911,16 +931,24 @@ async def _reset_and_retarget_local(authority, runner, session_key, old_session_
         old_targets = store.lineage.lineage(old_session_id) or [old_session_id]
         entry = runner.session_store.reset_session(session_key)
         if entry is None or entry.session_id in old_targets:
-            return entry, []
-        return entry, store.admissions.retarget_local_automation(
+            return entry, [], []
+        changed = store.admissions.retarget_local_automation(
             epoch=authority.epoch, session_id=owner.session_id,
             principal_id='automation:' + session_key, old_targets=old_targets, new_target=entry.session_id)
 
+        cancelled = [key for key in changed if store.admissions.get(admission_id=key).outcome == 'cancelled']
+        return entry, changed, cancelled
+
+    def publish(result):
+        entry, changed, cancelled = result
+        for key in cancelled:
+            authority._settle_cancelled(owner, key)
+        if changed and not cancelled:
+            authority._publish_pending(owner)
+        return entry
+
     async with live.mutation_lock:
-        entry, moved = await tracked_write(authority, rotate_and_retarget, ordered=True)
-    if moved:
-        authority._publish_pending(owner)
-    return entry
+        return await tracked_write(authority, rotate_and_retarget, then=publish, ordered=True)
 
 
 async def reset_and_rehome_messages(runner, session_key, old_session_id):

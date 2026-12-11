@@ -49,11 +49,8 @@ def _read_target(authority, sid):
     row = store.sessions.get(sid)
     if row is None:
         raise AuthorityRefusal('not_found')
-    marks = store.bindings.binding_marks(row.chat_id or sid, lineage_of=sid if row.chat_id else None)
+    marks = store.bindings.binding_marks(row.chat_id or sid)
     bound = marks.policy or marks.legacy
-    # A copied chat_id is not evidence that this row belongs to the owner's lineage.
-    if bound and row.chat_id and marks.lineage_owner != row.chat_id:
-        raise AuthorityRefusal('storage_unavailable')
     if bound or str(row.chat_id or '').startswith('local-'):
         ref = SessionRef(authority.profile_id, row.chat_id)
         return ref, bound, None
@@ -66,7 +63,18 @@ def resolve_local_target(authority, actor, sid):
     if ref is None:
         return adopt_legacy_session(authority, actor, row)
     authority.authorize(actor, ref, 'session:read')
-    return restore_local_session(authority, ref.session_id) if bound else ref
+    if bound:
+        restore_local_session(authority, ref.session_id)
+    if bound and ref.session_id != sid:
+        _verify_restored_target(authority, ref, sid)
+    return ref
+
+
+def _verify_restored_target(authority, expected, sid):
+    # Restore can add classic compression children to the verified receipt lineage.
+    marks = authority_persistence(authority).bindings.binding_marks(expected.session_id, lineage_of=sid)
+    if marks.lineage_owner != expected.session_id:
+        raise AuthorityRefusal('storage_unavailable')
 
 
 async def resolve_local_target_async(authority, actor, sid):
@@ -82,10 +90,13 @@ async def resolve_local_target_async(authority, actor, sid):
             raise AuthorityRefusal('permission_denied')
         if ref.session_id in authority.sessions:
             authority.authorize(actor, ref, 'session:read')
-            return await restore_local_session_async(authority, ref.session_id) if bound else ref
-        if not bound and await asyncio.to_thread(authority_persistence(authority).sessions.get, ref.session_id) is None:
+            if not bound:
+                return ref
+        elif not bound and await asyncio.to_thread(authority_persistence(authority).sessions.get, ref.session_id) is None:
             raise AuthorityRefusal('not_found')
         await restore_local_session_async(authority, ref.session_id)
+        if bound and ref.session_id != sid:
+            await asyncio.to_thread(_verify_restored_target, authority, ref, sid)
         authority.authorize(actor, ref, 'session:read')
         return ref
     store_owner = await asyncio.to_thread(authority_persistence(authority).sessions.store_owner)

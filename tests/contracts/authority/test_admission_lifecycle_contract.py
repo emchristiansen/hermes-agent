@@ -196,6 +196,25 @@ def test_retarget_local_automation_points_stale_targets_at_the_new_one(backend, 
         store.admissions.retarget_local_automation(epoch=epoch, session_id=SESSION, principal_id=PRINCIPAL, old_targets=[""], new_target="sess-tip")
 
 
+def test_bot_transfer_keeps_the_first_target_and_cancels_the_queued_retry(backend, scope_a):
+    store = backend.open(scope_a)
+    epoch = _seed(store, SESSION, "middle", "fresh")
+    target = {"local_automation_v1": {"target": SESSION}}
+    original = _admit(store, epoch, "bot:original", payload=target)
+    retry = _admit(store, epoch, "bot:other:retry", payload=target)
+
+    def transfer(old, new):
+        return store.admissions.retarget_local_automation(
+            epoch=epoch, session_id=SESSION, principal_id=PRINCIPAL, old_targets=[old], new_target=new)
+
+    assert transfer(SESSION, "middle") == [original.admission_id, retry.admission_id]
+    assert transfer("middle", "fresh") == [original.admission_id]
+    moved = store.admissions.get(admission_id=original.admission_id)
+    assert moved.payload["local_automation_v1"] == {"target": "fresh", "admitted_target": SESSION}
+    stopped = store.admissions.get(admission_id=retry.admission_id)
+    assert (stopped.status, stopped.outcome, stopped.payload) == ("terminal", "cancelled", target)
+
+
 def test_nothing_moves_behind_an_unknown_row(backend, scope_a):
     store = backend.open(scope_a)
     epoch = _seed(store, SESSION, "sess-new")
