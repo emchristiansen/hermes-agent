@@ -39,7 +39,7 @@ async def bot(tmp_path, monkeypatch):
 
 async def _target_id(bot):
     from gateway.session_bot import _target
-    ref, _live, _entry = await _target(bot.authority, bot.owner)
+    ref, _live, _entry, _ = await _target(bot.authority, bot.owner)
     return ref.session_id
 
 

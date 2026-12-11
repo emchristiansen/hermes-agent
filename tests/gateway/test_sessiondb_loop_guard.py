@@ -22,7 +22,6 @@ KEPT_ON_LOOP = {
     # Restores mutate ``authority.sessions`` and the SessionStore's entries, which only the loop mutates.
     ('gateway/session_local_recovery.py', 'owned_receipt'), ('gateway/session_local_recovery.py', '_stored_receipt'),
     ('gateway/session_local_recovery.py', '_checked_entry'),
-    ('gateway/session_local_recovery.py', '_with_untracked_compression'),
     ('gateway/session_local_recovery.py', 'restore_local_session'),
     # On-demand restore validates then publishes without yielding; startup calls this helper in a worker.
     ('gateway/session_local_recovery.py', 'prepare_local_session'),

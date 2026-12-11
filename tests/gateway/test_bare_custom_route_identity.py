@@ -77,7 +77,7 @@ async def test_a_following_session_switches_model_with_an_inline_secret_outside_
     runner._resolve_session_agent_runtime = (
         lambda **kwargs: GatewayTurnPrepareMixin._resolve_session_agent_runtime(runner, **kwargs))
     try:
-        ref, live, _entry = await _target(authority, owner.actor)
+        ref, live, _entry, _ = await _target(authority, owner.actor)
         snap = session_row(authority.persistence, ref.session_id)
         response = await owner.dispatch({'id': 'pick', 'method': 'session.mutate', 'params': dict(
             session_id=ref.session_id, request_id='pick', operation='model', payload={'model': 'new-model'},

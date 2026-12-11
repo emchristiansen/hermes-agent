@@ -5,6 +5,7 @@ admission is the only consumer; unknown execution is never retried as inference.
 """
 import asyncio
 from collections.abc import Mapping
+from dataclasses import dataclass
 from functools import partial
 import logging
 from pathlib import Path
@@ -13,9 +14,10 @@ import time
 from agent.turn_author import parse_turn_author
 
 from gateway.session_contract import SessionActor, SessionRef
+from gateway.session_route_retry import DifferentRouteOwner, RouteAdvanced, read_stable_route
 from gateway.config import Platform
 from gateway.platforms.event import MessageEvent
-from gateway.session_persistence import (authority_persistence, compression_owner, owner_rule,
+from gateway.session_persistence import (authority_persistence, compression_owner, owner_rule, owner_snapshot,
                                          routing_lock, same_compression_owner)
 from persistence.authority.vocabulary import STEERING
 from persistence.core.errors import AuthorityRefusal
@@ -198,38 +200,72 @@ def _home(authority, actor, profile):
     return home
 
 
-async def _target(authority, actor):
-    ref = lane = None
+class _TitleAdvanced(RouteAdvanced):
+    """The canonical title changed during target resolution."""
+
+
+@dataclass(frozen=True)
+class _BotTitle:
+    holder: str
+    displaced: str | None = None
+
+    def check(self, store):
+        row = store.sessions.get_by_title('Bot Chat')
+        if row is None or row.session_id != self.holder:
+            raise _TitleAdvanced()
+
+
+def _titled_bot_target(authority, subject):
+    from gateway.session_route_recovery import handed_off_ref
     store = authority_persistence(authority)
-    row = await asyncio.to_thread(store.sessions.get_by_title, 'Bot Chat')
-    if row is None or (displaced := await asyncio.to_thread(displaceable_bot_chat, authority, row, actor.subject)) is not None:
-        # None: a concurrent delivery created it first. A title held by an API conversation no FIFO
-        # can own is moved aside first, under the same lock (MSG-21, #140769).
-        ref = await _create_bot_chat(authority, actor, displace=None if row is None else displaced)
-    if ref is None and (row := await asyncio.to_thread(store.sessions.get_by_title, 'Bot Chat')) is None:
-        # Moved aside since it was read: a lane's /new frees a handed-off Bot Chat's title off the
-        # titled-create lock (``release_superseded_bot_chat``). None again: a concurrent delivery minted.
-        if (ref := await _create_bot_chat(authority, actor)) is None:
-            row = await asyncio.to_thread(store.sessions.get_by_title, 'Bot Chat')
-    if ref is None:
-        target = await asyncio.to_thread(lambda: store.sessions.get(store.lineage.tip(row.session_id)))
-        if target is None:
+    with owner_snapshot(store):
+        row = store.sessions.get_by_title('Bot Chat')
+        if row is None:
+            return None, None, None
+        displaced = displaceable_bot_chat(authority, row, subject)
+        if displaced is not None:
+            return row.session_id, None, None
+        tip = store.sessions.get(store.lineage.tip(row.session_id))
+        if tip is None:
             raise AuthorityRefusal('not_found')
-        from gateway.session_local_migration import resolve_local_target_async
-        from gateway.session_route_recovery import handed_off_ref
-        # A Bot Chat handed off to a messaging lane stays the bot's chat there: delivery follows it.
-        ref = lane = await asyncio.to_thread(handed_off_ref, authority, target.session_id)
-        if ref is None:
-            ref = await resolve_local_target_async(authority, actor, target.session_id)
-    authority.authorize(actor, ref, 'session:submit')
-    live = authority.sessions[ref.session_id]
-    route = live.route
-    entry = await asyncio.to_thread(authority.runner.session_store.lookup_by_session_key, route)
-    if authority.sessions.get(ref.session_id) is not live or live.route != route:
-        raise AuthorityRefusal('admission_conflict')
-    if (live.source.platform != Platform.LOCAL and lane is None) or entry is None:
-        raise AuthorityRefusal('admission_conflict')
-    return ref, live, entry
+        return row.session_id, tip.session_id, handed_off_ref(authority, tip.session_id)
+
+
+async def _target(authority, actor):
+    from gateway.session_local_migration import resolve_local_target_async
+
+    store = authority_persistence(authority)
+    routes = authority.runner.session_store
+
+    async def resolve():
+        holder, tip, lane = await asyncio.to_thread(_titled_bot_target, authority, actor.subject)
+        if tip is None:
+            ref, displaced = await _create_bot_chat(authority, actor, displace=holder)
+            if ref is None:
+                raise _TitleAdvanced()
+            title = _BotTitle(ref.session_id, displaced)
+        else:
+            title = _BotTitle(holder)
+            await asyncio.to_thread(title.check, store)
+            try:
+                ref = lane or await resolve_local_target_async(authority, actor, tip)
+            except AuthorityRefusal:
+                await asyncio.to_thread(title.check, store)
+                raise
+        authority.authorize(actor, ref, 'session:submit')
+        live = authority.sessions[ref.session_id]
+        route = live.route
+        entry = await asyncio.to_thread(routes.lookup_by_session_key, route)
+        await asyncio.to_thread(title.check, store)
+        if authority.sessions.get(ref.session_id) is not live or live.route != route:
+            raise AuthorityRefusal('admission_conflict')
+        if (live.source.platform != Platform.LOCAL and lane is None) or entry is None:
+            raise AuthorityRefusal('admission_conflict')
+        return ref, live, entry, title
+
+    # Binding restoration already owns its route retry budget.
+    # Only title turnover restarts the title decision.
+    return await read_stable_route(resolve, advanced=_TitleAdvanced)
 
 
 def displaceable_bot_chat(authority, row, subject=None):
@@ -244,23 +280,24 @@ def displaceable_bot_chat(authority, row, subject=None):
     if str(row.get('chat_id') or '').startswith('local-'):
         return None  # every delivery asks: a bound local chat answers from its own row, with no read
     store = authority_persistence(authority)
-    tip = store.sessions.get(store.lineage.tip(row['id']))
-    tip = None if tip is None else _row_fields(tip)
-    from gateway.session_route_recovery import handed_off_ref, superseded_hand_off
-    if tip is not None and (lane := handed_off_ref(authority, tip['id'])) is not None:
-        # Handed off (``/handoff``): still the bot's chat while its lane holds it; history once that
-        # lane moved on (``/new``), so a fresh Bot Chat takes the title (#143286).
-        return row['id'] if superseded_hand_off(authority, lane) else None
-    for candidate in (row, tip):
-        if candidate is None or str(candidate.get('chat_id') or '').startswith('local-'):
-            return None
-        chat_id = str(candidate.get('chat_id') or '')
-        marks = store.bindings.binding_marks(chat_id or candidate['id'])
-        if marks.policy or marks.legacy:
-            return None
-    # Only the tip is adopted (``_target``), so only the tip decides: a root the owner could adopt
-    # above a tip nobody can would otherwise hold the title and refuse every delivery.
-    return None if _kept_local_history(store.sessions.store_owner(), tip, owner_rule(), subject) else row['id']
+    with owner_snapshot(store):
+        tip = store.sessions.get(store.lineage.tip(row['id']))
+        tip = None if tip is None else _row_fields(tip)
+        from gateway.session_route_recovery import handed_off_ref, superseded_hand_off
+        if tip is not None and (lane := handed_off_ref(authority, tip['id'])) is not None:
+            # Handed off (``/handoff``): still the bot's chat while its lane holds it; history once that
+            # lane moved on (``/new``), so a fresh Bot Chat takes the title (#143286).
+            return row['id'] if superseded_hand_off(authority, lane) else None
+        for candidate in (row, tip):
+            if candidate is None or str(candidate.get('chat_id') or '').startswith('local-'):
+                return None
+            chat_id = str(candidate.get('chat_id') or '')
+            marks = store.bindings.binding_marks(chat_id or candidate['id'])
+            if marks.policy or marks.legacy:
+                return None
+        # Only the tip is adopted (``_target``), so only the tip decides: a root the owner could adopt
+        # above a tip nobody can would otherwise hold the title and refuse every delivery.
+        return None if _kept_local_history(store.sessions.store_owner(), tip, owner_rule(), subject) else row['id']
 
 
 def _row_fields(row):
@@ -278,24 +315,30 @@ def release_superseded_bot_chat(persistence, store, route, session_id):
     interface handle of the store holding *session_id*."""
     from gateway.session_route_recovery import _messaging_platform
     from persistence.authority.vocabulary import LEGACY_LOCAL_SOURCES
-    root = compression_owner(persistence, session_id) or session_id
-    row = persistence.sessions.get(root)
-    if (row is None or row.title != 'Bot Chat' or row.created_source not in LEGACY_LOCAL_SOURCES
-            or _messaging_platform(row.source) is None):
-        return
     with routing_lock(store):
-        entry = store._entry_locked(route)
-    if entry is None or same_compression_owner(persistence, entry.session_id, root):
-        return  # the lane still holds it
-    if _displace_bot_chat(persistence, root):
-        logger.info("Bot Chat %s was handed off to %s and that lane moved on: moved it aside", root, route)
+        with owner_snapshot(persistence):
+            root = compression_owner(persistence, session_id) or session_id
+            row = persistence.sessions.get(root)
+            if (row is None or row.title != 'Bot Chat' or row.created_source not in LEGACY_LOCAL_SOURCES
+                    or _messaging_platform(row.source) is None):
+                return
+            tip = persistence.sessions.get(persistence.lineage.tip(root))
+            if tip is None or tip.session_key != route:
+                return
+            entry = store._entry_locked(route)
+            if entry is None or same_compression_owner(persistence, entry.session_id, root):
+                return
+        if _displace_bot_chat(persistence, root):
+            logger.info("Bot Chat %s was handed off to %s and that lane moved on: moved it aside", root, route)
 
 
 def release_superseded_bot_chat_at_boot(persistence, store):
-    row = persistence.sessions.get_by_title('Bot Chat')
-    if row is not None:
+    with owner_snapshot(persistence):
+        row = persistence.sessions.get_by_title('Bot Chat')
+        if row is None:
+            return
         tip = persistence.sessions.get(persistence.lineage.tip(row.session_id)) or row
-        release_superseded_bot_chat(persistence, store, tip.session_key, row.session_id)
+    release_superseded_bot_chat(persistence, store, tip.session_key, row.session_id)
 
 
 def _kept_local_history(own_profile, row, rule, subject=None):
@@ -331,20 +374,6 @@ def _kept_local_history(own_profile, row, rule, subject=None):
     return False
 
 
-def _moved_aside_by_this_door(authority, holder, pinned):
-    """Whether *pinned*, the Bot Chat the producer discovered, is the title holder this delivery's
-    ``_target`` just moved aside. The producer pins the id it read before asking, so the first
-    delivery after a move would otherwise be refused ``admission_conflict`` for the chat the door
-    itself replaced, and land only on the next beat."""
-    if holder is None:
-        return False
-    store = authority_persistence(authority)
-    if not same_compression_owner(store, pinned, holder.session_id):
-        return False
-    current = store.sessions.get(holder.session_id)
-    return str((current.title if current is not None else None) or '').startswith('Bot Chat (')
-
-
 def _displace_bot_chat(store, sid):
     """Free the canonical title from *sid*: it keeps its id and history under a visible name the
     user can find, rename or delete: ``Bot Chat (API <id>)`` for an API conversation, else named by
@@ -376,19 +405,26 @@ async def _create_bot_chat(authority, actor, *, displace=None):
     lock = getattr(authority, '_titled_create_lock', None)
     if lock is None:
         lock = authority._titled_create_lock = asyncio.Lock()
+    displaced_holder = None
     async with lock:
-        held = await asyncio.to_thread(store.sessions.get_by_title, 'Bot Chat')
+        def current_holder():
+            with owner_snapshot(store):
+                held = store.sessions.get_by_title('Bot Chat')
+                return (held, displaceable_bot_chat(authority, held, actor.subject)
+                        if held is not None and displace == held.session_id else None)
+
+        held, eligible = await asyncio.to_thread(current_holder)
         if held is not None:
-            if (displace is None or held.session_id != displace
-                    or await asyncio.to_thread(displaceable_bot_chat, authority, held, actor.subject) != displace):
-                return None
+            if displace is None or eligible != displace:
+                return None, None
             logger.warning("Bot Chat title held by %s, a conversation no FIFO can own: moving it aside", displace)
             # False: the title moved since the check. A lane's ``/new`` frees a handed-off Bot Chat's
             # title from the store's worker thread, outside this lock (``release_superseded_bot_chat``):
             # nobody holds it then, so this delivery mints the replacement.
-            if (not await tracked_write(authority, partial(_displace_bot_chat, store, displace))
-                    and await asyncio.to_thread(store.sessions.get_by_title, 'Bot Chat') is not None):
-                return None
+            if await tracked_write(authority, partial(_displace_bot_chat, store, displace)):
+                displaced_holder = displace
+            elif await asyncio.to_thread(store.sessions.get_by_title, 'Bot Chat') is not None:
+                return None, None
         # The Bot Chat follows its profile whoever mints it (a Bot or cron delivery, a peer DM),
         # the same contract Desktop's create asks for. A later profile change reaches it.
         request_id = await asyncio.to_thread(_bot_chat_creation_id, authority, actor)
@@ -402,7 +438,7 @@ async def _create_bot_chat(authority, actor, *, displace=None):
             await tracked_write(authority, partial(commit_local_session, store, epoch=authority.epoch, receipt=ref))
             ref = await restore_local_session_async(authority, ref['session_id'])
         await tracked_write(authority, partial(title_new_session, authority, ref, 'Bot Chat'))
-        return ref
+        return ref, displaced_holder
 
 
 def _bot_chat_creation_id(authority, actor):
@@ -420,12 +456,13 @@ def _bot_chat_creation_id(authority, actor):
     base = 'bot-chat:' + authority.profile_id
     store = authority_persistence(authority)
     chain = LocalGenerations(profile_id=authority.profile_id, principal_id=actor.subject, base_request_id=base)
-    pick = store.runtime.first_generation(chain)
-    # Handed off (``/handoff``), it is a messaging lane's conversation: its receipt went with it,
-    # and a reset's head carried its name there (``hermes_state_local.hand_off_conversations``).
-    while pick.row is not None and (bool(pick.row.title) or pick.row.archived or _messaging_platform(pick.row.source) is not None):
-        pick = store.runtime.first_generation(chain, start=pick.generation + 1)
-    return generation_request_id(base, pick.generation)
+    with owner_snapshot(store):
+        pick = store.runtime.first_generation(chain)
+        # Handed off (``/handoff``), it is a messaging lane's conversation: its receipt went with it,
+        # and a reset's head carried its name there (``hermes_state_local.hand_off_conversations``).
+        while pick.row is not None and (bool(pick.row.title) or pick.row.archived or _messaging_platform(pick.row.source) is not None):
+            pick = store.runtime.first_generation(chain, start=pick.generation + 1)
+        return generation_request_id(base, pick.generation)
 
 
 def _admission_outcome(authority, admission_id, fallback=None):
@@ -626,22 +663,28 @@ async def _maybe_retry(authority, home, path, record):
     operator = {'session:operator'} if record.get('operator') is True else set()
     actor = SessionActor(record['principal_id'], authority.profile_id,
                       frozenset({'session:submit', 'session:read'} | operator), 'bot-delivery-retry')
-    from gateway.session_route_retry import DifferentRouteOwner, RouteAdvanced
     expected = record['session_id']
     try:
         authority._require_admission_open()
-        ref, live, entry = await _target(authority, actor)
+        ref, live, entry, title = await _target(authority, actor)
         target = entry.session_id
 
-        def owns_retry():
+        def retry_refusal():
             store = authority_persistence(authority)
-            return (same_compression_owner(store, expected, ref.session_id)
-                    and same_compression_owner(store, expected, target))
+            with owner_snapshot(store):
+                title.check(store)
+                if not (same_compression_owner(store, expected, ref.session_id)
+                        and same_compression_owner(store, expected, target)):
+                    return DifferentRouteOwner()
+                if store.messages.latest_conversation_role(target) == 'user':
+                    return AuthorityRefusal('open_user_tail')
+                return None
 
-        if not await asyncio.to_thread(owns_retry):
-            raise DifferentRouteOwner()
-        if await asyncio.to_thread(authority_persistence(authority).messages.latest_conversation_role, target) == 'user':
-            raise AuthorityRefusal('open_user_tail')
+        refusal = await asyncio.to_thread(retry_refusal)
+        if authority.runner.session_store.cached_session_id(live.route) != target:
+            raise RouteAdvanced()
+        if refusal:
+            raise refusal
     except AuthorityRefusal as exc:
         if isinstance(exc, RouteAdvanced) or exc.reason == 'runtime_draining':
             record.update(status='claimed', reply='', retry={'identity': identity})
@@ -744,17 +787,20 @@ async def _migrate(authority, actor, home, root):
               and (barrier is None or _legacy_order(path, record) < barrier)]
     if not legacy:
         return
-    ref, live, entry = await _target(authority, actor)
+    ref, live, entry, title = await _target(authority, actor)
     target = entry.session_id
-    if live.source.platform != Platform.LOCAL and not await asyncio.to_thread(
-            same_compression_owner, authority_persistence(authority), ref.session_id, target):
-        return  # A handoff no longer owns this route; keep its unadmitted tickets for a fresh read.
+    def owns_ticket(pinned):
+        store = authority_persistence(authority)
+        with owner_snapshot(store):
+            title.check(store)
+            return ((live.source.platform == Platform.LOCAL or same_compression_owner(store, ref.session_id, target))
+                    and same_compression_owner(store, pinned, target))
+
     for path, record in sorted(legacy, key=lambda item: _legacy_order(*item)):
         owner = record['owner']
         if owner['profile_home'] != str(home):
             continue
-        if not await asyncio.to_thread(same_compression_owner, authority_persistence(authority),
-                                       owner['session_id'], target):
+        if not await asyncio.to_thread(owns_ticket, owner['session_id']):
             continue
         from hermes_cli.active_sessions import active_session_liveness_guard
         with active_session_liveness_guard(owner['session_id'], registry_home=home) as active:
@@ -770,12 +816,13 @@ async def _migrate(authority, actor, home, root):
 
 
 def _owned_recovery_target(store):
-    row = store.sessions.get_by_title('Bot Chat')
-    if row is not None:
-        target = store.sessions.get(store.lineage.tip(row.session_id))
-        if target is not None and store.bindings.binding_marks(target.chat_id or target.session_id).policy:
-            return target
-    return None
+    with owner_snapshot(store):
+        row = store.sessions.get_by_title('Bot Chat')
+        if row is not None:
+            target = store.sessions.get(store.lineage.tip(row.session_id))
+            if target is not None and store.bindings.binding_marks(target.chat_id or target.session_id).policy:
+                return target
+        return None
 
 
 async def recover_bot_deliveries(authority):
@@ -936,20 +983,26 @@ async def _deliver(connection, params):
                     return answer
             if record is not None:
                 raise AuthorityRefusal('unknown_execution')
-            holder = await asyncio.to_thread(authority_persistence(authority).sessions.get_by_title, 'Bot Chat')
-            ref, live, entry = await _target(authority, actor)
+            ref, live, entry, title = await _target(authority, actor)
             target = entry.session_id
             source = live.source
             pinned = params.get('session_id', target)
 
             def accepts_pin():
                 store = authority_persistence(authority)
-                if source.platform != Platform.LOCAL and not same_compression_owner(store, ref.session_id, target):
-                    return False
-                return (same_compression_owner(store, pinned, target)
-                        or _moved_aside_by_this_door(authority, holder, pinned))
+                with owner_snapshot(store):
+                    title.check(store)
+                    owns_target = same_compression_owner(store, ref.session_id, target)
+                    if source.platform != Platform.LOCAL and not owns_target:
+                        return False
+                    return (same_compression_owner(store, pinned, target)
+                            or (owns_target and title.displaced is not None
+                                and same_compression_owner(store, pinned, title.displaced)))
 
-            if not await asyncio.to_thread(accepts_pin):
+            accepted = await asyncio.to_thread(accepts_pin)
+            if authority.runner.session_store.cached_session_id(entry.session_key) != target:
+                raise RouteAdvanced()
+            if not accepted:
                 raise AuthorityRefusal('admission_conflict')
             if authority.sessions.get(ref.session_id) is not live or live.source is not source or live.route != entry.session_key:
                 raise AuthorityRefusal('not_found')
@@ -1003,14 +1056,15 @@ def _not_sent_record(authority, actor, home, key, message, author, category):
     """The never-admitted id's terminal receipt, in ``refuse_pin``'s shape. Refuses (unknown) when
     the FIFO holds a ``bot:<id>`` row anyway or there is no Bot Chat to name."""
     store = authority_persistence(authority)
-    admitted = store.admissions.match(request_id='bot:' + key)
-    row = store.sessions.get_by_title('Bot Chat')
-    if admitted or row is None:
-        raise AuthorityRefusal('unknown_execution')
-    from gateway.session_automation import automation_notification_metadata
-    record = dict(delivery_id=key, profile_home=str(home), session_id=compression_owner(store, row.session_id) or row.session_id,
-                  principal_id=actor.subject, message=message, status='failed', refused=True, reply='',
-                  error='Settled as not sent after a session-writer refusal', reason=HELD_NOT_SENT)
+    with owner_snapshot(store):
+        admitted = store.admissions.match(request_id='bot:' + key)
+        row = store.sessions.get_by_title('Bot Chat')
+        if admitted or row is None:
+            raise AuthorityRefusal('unknown_execution')
+        from gateway.session_automation import automation_notification_metadata
+        record = dict(delivery_id=key, profile_home=str(home), session_id=compression_owner(store, row.session_id) or row.session_id,
+                      principal_id=actor.subject, message=message, status='failed', refused=True, reply='',
+                      error='Settled as not sent after a session-writer refusal', reason=HELD_NOT_SENT)
     record.update(automation_notification_metadata({'notification_category': category}))
     if author is not None:
         record['author'] = dict(author)
@@ -1036,7 +1090,6 @@ async def _held_by_another_writer(home, key, exc):
 async def _admit(authority, actor, home, root, key, message, ref, live, target, author=None, legacy=None,
                  notification_category='result'):
     from gateway.session_automation import automation_notification_metadata
-    from gateway.session_route_retry import DifferentRouteOwner
     notification = automation_notification_metadata({'notification_category': notification_category})
     path = root / f'{key}.json'
     event = MessageEvent(text=message, source=live.source, internal=True,

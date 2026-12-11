@@ -35,10 +35,12 @@ def _binding(receipt):
 def _due(authority, sid):
     """*sid*'s stored receipt when a catch-up would commit for it on this owner, else None. Read-only."""
     from gateway.session_local_recovery import owned_receipt
-    from gateway.session_persistence import authority_persistence
+    from gateway.session_persistence import authority_persistence, owner_snapshot
+    store = authority_persistence(authority)
     try:
-        receipt = owned_receipt(authority, sid)[0]
-        return receipt if authority_persistence(authority).bindings.compression_adoptable(_binding(receipt)) else None
+        with owner_snapshot(store):
+            receipt = owned_receipt(authority, sid)[0]
+            return receipt if store.bindings.compression_adoptable(_binding(receipt)) else None
     except (KeyError, TypeError, ValueError, AttributeError):
         return None  # the restore refuses this receipt and logs the check that failed
 

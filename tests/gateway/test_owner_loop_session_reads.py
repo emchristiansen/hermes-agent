@@ -41,7 +41,7 @@ def hold_until_loop_callback(monkeypatch, reader, method, *, when=None):
 async def test_outer_title_reads_serve_loop_callbacks(bot, monkeypatch, operation):
     from gateway.session_bot import _target
 
-    ref, _, _ = await _target(bot.authority, bot.owner)
+    ref, _, _, _ = await _target(bot.authority, bot.owner)
     connection = SimpleNamespace(authority=bot.authority, actor=bot.owner)
     store = bot.authority.persistence
     sessions = store.sessions
@@ -79,7 +79,7 @@ async def test_cold_webhook_route_serves_loop_callback(monkeypatch):
 async def test_unsettled_receipt_reads_serve_callbacks(bot, monkeypatch, operation):
     from gateway.session_bot import _target
 
-    ref, _, _ = await _target(bot.authority, bot.owner)
+    ref, _, _, _ = await _target(bot.authority, bot.owner)
     monkeypatch.setattr(bot.authority, '_schedule', lambda ref: None)
     connection = SimpleNamespace(authority=bot.authority, actor=bot.owner)
     params = {'profile': 'default', 'id': 'b' * 32, 'message': 'hello'}
@@ -155,7 +155,7 @@ async def test_new_route_wins_while_previous_lineage_read_is_held(monkeypatch):
 async def test_first_bot_delivery_serves_callbacks_during_local_binding_read(bot, monkeypatch):
     from gateway.session_bot import _target
 
-    ref, _, _ = await _target(bot.authority, bot.owner)
+    ref, _, _, _ = await _target(bot.authority, bot.owner)
     monkeypatch.setattr(bot.authority, '_schedule', lambda ref: None)
     held = hold_until_loop_callback(monkeypatch, bot.authority.persistence.bindings, 'validate_lineage')
     connection = SimpleNamespace(authority=bot.authority, actor=bot.owner)
@@ -297,7 +297,7 @@ async def test_local_bot_delivery_retries_binding_read_after_compression(bot, mo
     from tests.gateway.test_local_resume_compression_child import _compress
 
     authority = bot.authority
-    ref, live, _ = await _target(authority, bot.owner)
+    ref, live, _, _ = await _target(authority, bot.owner)
     monkeypatch.setattr(authority, '_schedule', lambda ref: None)
     snapshot = session_automation.snapshot_local_automation
     prepare = session_local_recovery.prepare_local_session
@@ -392,7 +392,7 @@ async def test_exhausted_route_reads_leave_a_zero_row_delivery_retryable(bot, mo
     from gateway.session_route_retry import RouteAdvanced
 
     authority = bot.authority
-    ref, _, _ = await _target(authority, bot.owner)
+    ref, _, _, _ = await _target(authority, bot.owner)
     monkeypatch.setattr(authority, '_schedule', lambda ref: None)
     connection = SimpleNamespace(authority=authority, actor=bot.owner)
     params = dict(profile='default', id='e' * 32, message='hello')
@@ -432,7 +432,7 @@ async def test_same_pinned_delivery_after_compression_retry_exhaustion(bot, monk
     from tests.gateway.test_local_resume_compression_child import _compress
 
     authority = bot.authority
-    ref, live, entry = await _target(authority, bot.owner)
+    ref, live, entry, _ = await _target(authority, bot.owner)
     params = dict(profile="default", id="f" * 32, message="hello", session_id=entry.session_id)
     conn = SimpleNamespace(authority=authority, actor=bot.owner)
     monkeypatch.setattr(authority, "_schedule", lambda ref: None)
@@ -498,7 +498,7 @@ async def test_bot_pin_can_name_a_child_before_the_route_publishes_it(bot, monke
     from tests.gateway.test_local_resume_compression_child import _compress
 
     authority = bot.authority
-    ref, live, _ = await session_bot._target(authority, bot.owner)
+    ref, live, _, _ = await session_bot._target(authority, bot.owner)
     monkeypatch.setattr(authority, '_schedule', lambda ref: None)
     target = session_bot._target
     child = 'pin-before-route'

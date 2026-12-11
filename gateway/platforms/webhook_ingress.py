@@ -314,12 +314,31 @@ async def recover_webhook_finalizations(authority):
         sid = row['target_session_id']
         try:
             envelope = row['payload']['native_text_v1']
-            entry = await authority.runner.async_session_store.lookup_by_session_key(envelope['route'])
-            if entry is None or await asyncio.to_thread(authority.logical_owner, entry.session_id) != sid:
-                raise AuthorityRefusal('admission_conflict')
-            adapter = authority.runner._adapter_for_source(entry.origin) if entry.origin is not None else None
-            target = await asyncio.to_thread(authority.physical_target, SessionRef(authority.profile_id, sid))
-            await check_native_route(authority.runner, row['payload'], target, entry.origin, adapter)
+            from gateway.session_persistence import owner_snapshot
+            from gateway.session_route_retry import RouteAdvanced, read_stable_route
+
+            async def check_route():
+                route = envelope['route']
+                entry = await authority.runner.async_session_store.lookup_by_session_key(route)
+                if entry is None:
+                    raise AuthorityRefusal('admission_conflict')
+                physical = entry.session_id
+
+                def read_target():
+                    with owner_snapshot(authority_store(authority)):
+                        if authority.logical_owner(physical) == sid:
+                            return authority.physical_target(SessionRef(authority.profile_id, sid))
+                        return None
+
+                target = await asyncio.to_thread(read_target)
+                if authority.runner.session_store.cached_session_id(route) != physical:
+                    raise RouteAdvanced()
+                if target is None:
+                    raise AuthorityRefusal('admission_conflict')
+                adapter = authority.runner._adapter_for_source(entry.origin) if entry.origin is not None else None
+                await check_native_route(authority.runner, row['payload'], target, entry.origin, adapter)
+
+            await read_stable_route(check_route)
             results[sid] = 'finalized' if await finalize_webhook(
                 authority, authority._receipt(row)) else 'unchanged'
         except (KeyError, AuthorityRefusal):

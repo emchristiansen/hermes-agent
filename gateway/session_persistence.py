@@ -70,11 +70,24 @@ def authority_persistence(authority):
     return authority.persistence
 
 
+@contextlib.contextmanager
+def owner_snapshot(store):
+    """Read one generation of this profile, including when the pool has no reader to pin."""
+    from gateway.session_route_retry import RouteAdvanced
+    with store.messages.read_snapshot() as consistent:
+        try:
+            yield
+        finally:
+            if not consistent():
+                raise RouteAdvanced()
+
+
 def compression_owner(store, session_id):
     """The verified logical owner in this profile, or None if the transcript is unknown."""
     if not isinstance(session_id, str) or not session_id:
         return None
-    lineage = store.lineage.lineage(session_id)
+    with owner_snapshot(store):
+        lineage = store.lineage.lineage(session_id)
     return lineage[0] if lineage else None
 
 
@@ -84,8 +97,9 @@ def same_compression_owner(store, left, right):
         return False
     if left == right:
         return True
-    owner = compression_owner(store, left)
-    return owner is not None and owner == compression_owner(store, right)
+    with owner_snapshot(store):
+        owner = compression_owner(store, left)
+        return owner is not None and owner == compression_owner(store, right)
 
 
 def owner_rule():

@@ -129,7 +129,7 @@ async def test_legacy_titled_ancestor_reaches_adopted_reset_once(headless, monke
     _compact_like_0_22_2(store, 'legacy-ancestor', 'legacy-adopted')
     connection = _local_owner(authority)
     try:
-        ref, _, _ = await _target(authority, connection.actor)
+        ref, _, _, _ = await _target(authority, connection.actor)
         assert ref.session_id == 'legacy-adopted'
         assert store.sessions.get_by_title('Bot Chat').session_id == 'legacy-ancestor'
         row = session_row(store, ref.session_id)
