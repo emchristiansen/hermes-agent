@@ -1,13 +1,13 @@
 """Bulk Bot receipt recovery isolates bad files without weakening exact-id failures."""
 
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from types import SimpleNamespace
 
 import pytest
 
 from gateway.config import Platform
 from gateway.session_authority import admission_row
-from gateway.session_bot import _migrate, recover_bot_deliveries
+from gateway.session_bot import _BotTitle, _migrate, recover_bot_deliveries
 from gateway.session_results import retain_result
 from persistence_assembly import open_persistence, profile_scope
 from tests.fixtures.storage_seed import seed_session
@@ -139,13 +139,16 @@ async def test_legacy_migration_skips_structurally_corrupt_neighbor(monkeypatch,
         _write(root / f"{damaged_key}.json", {"owner": {}})
 
         authority = SimpleNamespace(
-            persistence=SimpleNamespace(lineage=SimpleNamespace(lineage=lambda session_id: ("legacy-session", "tip"))),
+            persistence=SimpleNamespace(
+                sessions=SimpleNamespace(get_by_title=lambda title: SimpleNamespace(session_id="tip")),
+                messages=SimpleNamespace(read_snapshot=lambda **kwargs: nullcontext(lambda: True)),
+                lineage=SimpleNamespace(lineage=lambda session_id: ("legacy-session", "tip"))),
         )
         ref = SimpleNamespace(session_id="tip")
         live = SimpleNamespace(source=SimpleNamespace(platform=Platform.LOCAL))
         entry = SimpleNamespace(session_id="tip")
         async def target(authority, actor):
-            return ref, live, entry
+            return ref, live, entry, _BotTitle("tip")
         monkeypatch.setattr("gateway.session_bot._target", target)
 
         @contextmanager

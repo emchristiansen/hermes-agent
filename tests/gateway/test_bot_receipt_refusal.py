@@ -259,10 +259,10 @@ async def test_automatic_retry_refuses_a_target_owned_by_another_conversation(bo
         return entry
 
     async def changed_target(authority, actor):
-        ref, live, entry = await target(authority, actor)
+        ref, live, entry, displaced = await target(authority, actor)
         if actor.transport_id == 'bot-delivery-retry' and switch_at == 'target':
             entry = await switch(live.route)
-        return ref, live, entry
+        return ref, live, entry, displaced
 
     async def changed_admission(adapter, event, identity):
         if identity.endswith(':retry'):
@@ -282,3 +282,85 @@ async def test_automatic_retry_refuses_a_target_owned_by_another_conversation(bo
     assert len(replacements) == 1
     for sid in (bot.chat, replacements[0]):
         assert not authority.persistence.admissions.match(session_id=sid, request_id='bot:' + KEY + ':retry')
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('pooled', [True, False])
+async def test_retry_validates_the_binding_at_one_generation(bot, monkeypatch, pooled):
+    from concurrent.futures import ThreadPoolExecutor
+    from gateway import session_bot
+    from tests.gateway.test_local_resume_compression_child import _compress
+    from tests.gateway.test_session_bot_retry import _settle_quietly
+
+    db = bot.authority.persistence
+    probe = db.bindings.compression_adoptable
+    target = session_bot._target
+    child = 'binding-validation-child'
+    advanced = []
+
+    def advance(binding):
+        result = probe(binding)
+        if not advanced:
+            advanced.append(binding.current_target)
+            def publish():
+                _compress(db, binding.current_target, child, db.sessions.get(binding.current_target).source)
+                assert bot.authority.runner.session_store.advance_compression_session(
+                    binding.route, binding.current_target, child)
+            with ThreadPoolExecutor(max_workers=1) as writer:
+                writer.submit(publish).result(timeout=60)
+        return result
+
+    async def retry_target(authority, actor):
+        if actor.transport_id == 'bot-delivery-retry':
+            with monkeypatch.context() as patch:
+                if not pooled:
+                    from tests.fixtures.storage_holder import raw_holder
+                    patch.setattr(raw_holder(db), '_checkout_read_conn', lambda: None)
+                patch.setattr(db.bindings, 'compression_adoptable', advance)
+                return await target(authority, actor)
+        return await target(authority, actor)
+
+    monkeypatch.setattr(session_bot, '_target', retry_target)
+    bot.errors.append('HTTP 503 Service Unavailable')
+    params = dict(id=KEY, profile='default', message='ping')
+    await session_bot.deliver(bot.connection, params)
+    await _settle_quietly(bot)
+    await session_bot.deliver(bot.connection, params)
+    await _settle_quietly(bot)
+    assert advanced == [bot.chat]
+    original, retry = db.admissions.list(session_id=bot.chat, pending_only=False)
+    assert [original.request_id, retry.request_id] == ['bot:' + KEY, 'bot:' + KEY + ':retry']
+    assert retry.payload['local_automation_v1']['target'] == child
+
+
+@pytest.mark.asyncio
+async def test_a_released_title_requires_a_fresh_delivery(bot, monkeypatch):
+    from gateway import session_bot
+    from tests.fixtures.storage_seed import seed_session
+    from tests.gateway.test_session_bot_retry import _settle_quietly
+
+    db = bot.authority.persistence
+    monkeypatch.setattr('gateway.run._load_gateway_config',
+                        lambda *_path: {'platform_toolsets': {'cli': []}, 'model': {'default': 'fixture'}})
+    db.sessions.set_title(bot.chat, 'Earlier conversation')
+    former = 'retired-api-chat'
+    seed_session(db, former, 'api_server', title='Bot Chat')
+    retitle = db.sessions.retitle_canonical_bot_chat
+
+    def already_released(sid, title):
+        # The route reset owns the first successful conditional rename.
+        assert retitle(sid, title)
+        return retitle(sid, title)
+
+    params = dict(id=KEY, profile='default', message='ping', session_id=former)
+    with monkeypatch.context() as patch:
+        patch.setattr(db.sessions, 'retitle_canonical_bot_chat', already_released)
+        with pytest.raises(AuthorityRefusal, match='admission_conflict'):
+            await session_bot.deliver(bot.connection, params)
+
+    replacement = db.sessions.get_by_title('Bot Chat').session_id
+    assert replacement != former
+    assert not db.admissions.match(request_id='bot:' + KEY)
+    answer = await session_bot.deliver(bot.connection, dict(params, session_id=replacement))
+    await _settle_quietly(bot)
+    assert [row.admission_id for row in db.admissions.match(request_id='bot:' + KEY)] == [answer['admission_id']]

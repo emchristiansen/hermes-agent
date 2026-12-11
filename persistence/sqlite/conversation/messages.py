@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 from contextlib import contextmanager
-from typing import Any, ContextManager, Iterator, Mapping, Optional, Sequence
+from typing import Any, Callable, Iterator, Mapping, Optional, Sequence
 
 from persistence.sqlite._state.errors import classify_persistence_error
 from persistence import (
@@ -750,8 +750,17 @@ class SQLiteMessageRepository:
                 while rows := cur.fetchmany(2000):
                     yield from ((content, api_content) for content, api_content in rows)
 
-    def read_snapshot(self) -> ContextManager[ReadCheck]:
-        return self._store.holder().transcript_read_snapshot()
+    @contextmanager
+    def read_snapshot(self, *, on_change: Callable[[], Exception] | None = None) -> Iterator[ReadCheck]:
+        with self._store.holder().transcript_read_snapshot() as consistent:
+            try:
+                yield consistent
+            except Exception as exc:
+                if on_change is not None and not consistent():
+                    raise on_change() from exc
+                raise
+            if on_change is not None and not consistent():
+                raise on_change()
 
     def display_index_complete(self, session_id: SessionId) -> bool:
         holder = self._store.holder()

@@ -798,20 +798,21 @@ class StoreHolder:
             yield ReadCheck(lambda: pinned.in_transaction, pinned=True)
             return
         with self._read_ctx(pooled_only=True) as conn:
-            if conn is None:
-                start = self._write_generation()
-                yield ReadCheck(lambda: self._write_generation() == start, pinned=False)
+            if conn is not None:
+                began = not conn.in_transaction
+                if began:
+                    conn.execute("BEGIN")
+                self._snapshot_pins.conn = conn
+                try:
+                    yield ReadCheck(lambda: conn.in_transaction, pinned=True)
+                finally:
+                    self._snapshot_pins.conn = None
+                    if began and conn.in_transaction:
+                        conn.execute("ROLLBACK")
                 return
-            began = not conn.in_transaction
-            if began:
-                conn.execute("BEGIN")
-            self._snapshot_pins.conn = conn
-            try:
-                yield ReadCheck(lambda: conn.in_transaction, pinned=True)
-            finally:
-                self._snapshot_pins.conn = None
-                if began and conn.in_transaction:
-                    conn.execute("ROLLBACK")
+        # Each fallback read must acquire and release the writer connection independently.
+        start = self._write_generation()
+        yield ReadCheck(lambda: self._write_generation() == start, pinned=False)
 
     def _log_reopen_notice(self, context: str) -> None:
         """Log once, for the first read or write through a holder that replaces a swept one, the warning a reopen after

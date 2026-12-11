@@ -23,7 +23,8 @@ async def resolve_heartbeat_owner(runner, event, entry):
                 raise StoreUnavailable(f"no storage handle for {entry.session_key}")
             return same_compression_owner(store, expected, resolved)
 
-        if not await runner._run_in_executor_with_context(owns_target):
+        from gateway.session_route_retry import read_stable_route
+        if not await read_stable_route(runner._run_in_executor_with_context, owns_target):
             return False
     # Keep a value, not the mutable routing entry: preparation and hooks can yield
     # to /new or /stop before the agent runner starts.

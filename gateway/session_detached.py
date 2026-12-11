@@ -163,10 +163,12 @@ def watch_routes(runner, store) -> None:
             if current is None:
                 return None
             physical = current.session_id
-            owner = authority.logical_owner(session_id)
-            if physical == session_id or authority.logical_owner(physical) == owner:
-                return physical, owner
-            return None
+            from gateway.session_persistence import owner_snapshot
+            with owner_snapshot(authority.persistence):
+                owner = authority.logical_owner(session_id)
+                if physical == session_id or authority.logical_owner(physical) == owner:
+                    return physical, owner
+                return None
 
         def publish(resolved):
             if resolved is None:
@@ -179,7 +181,8 @@ def watch_routes(runner, store) -> None:
                 reconcile()
 
         async def resolve_on_worker():
-            publish(await asyncio.to_thread(resolve))
+            from gateway.session_route_retry import read_owner_version
+            publish(await read_owner_version(resolve))
 
         def reconcile():
             from gateway.session_runtime_workers import track_mutation
@@ -187,7 +190,13 @@ def watch_routes(runner, store) -> None:
 
         if not on_owner_loop():
             # Queue publication before the writer returns to its awaiting coroutine.
-            loop.call_soon_threadsafe(publish, resolve())
+            from gateway.session_route_retry import OwnerReadAdvanced
+            try:
+                resolved = resolve()
+            except OwnerReadAdvanced:
+                loop.call_soon_threadsafe(reconcile)
+            else:
+                loop.call_soon_threadsafe(publish, resolved)
         elif session_id in authority.sessions and store.cached_session_id(route) == session_id:
             authority.name_lane(route, session_id, origin)
         else:
@@ -266,13 +275,23 @@ async def follow_detached_pin(runner, evt):
     entry = await asyncio.to_thread(store.lookup_by_session_key, key) if authority is not None else None
     if authority is None or entry is None:
         return evt
+    physical = entry.session_id
     verdict, _owner, target = await runner._classify_completion_owner(pinned, key)
-    session_id = authority.logical_owner(target) if verdict == 'deliver' else None
-    if session_id is None or session_id == authority.logical_owner(entry.session_id):
+    if verdict != 'deliver':
         return evt
-    from gateway.session_persistence import authority_persistence
-    row = authority_persistence(authority).sessions.get(target)
-    if row is None or row.ended_at:
+    from gateway.session_persistence import owner_snapshot
+
+    def detached_owner():
+        with owner_snapshot(authority.persistence):
+            owner = authority.logical_owner(target)
+            if owner == authority.logical_owner(physical):
+                return None
+            row = authority.persistence.sessions.get(target)
+            return owner if row is not None and not row.ended_at else None
+
+    from gateway.session_route_retry import read_owner_version
+    session_id = await read_owner_version(detached_owner)
+    if session_id is None or store.cached_session_id(key) != physical:
         return evt
     live = _mounted(authority, session_id)
     if live is None or live.route != detached_key(key, session_id):
@@ -365,8 +384,12 @@ def _read_detached_entry(store, source):
     key = source.detached_route
     session_id = str(detached_session_id(key))
     persistence = store._persistence_for_key(key)
-    row = persistence.sessions.get(session_id) if persistence is not None else None
-    tip = (persistence.lineage.tip(session_id) if persistence is not None else None) or session_id
+    row, tip = None, session_id
+    if persistence is not None:
+        from gateway.session_persistence import owner_snapshot
+        with owner_snapshot(persistence):
+            row = persistence.sessions.get(session_id)
+            tip = persistence.lineage.tip(session_id) or session_id
     now = datetime.now()
     # Never a new conversation (that would fire session:start and first-contact notes).
     started = datetime.fromtimestamp(row.started_at) if row and row.started_at else now - timedelta(seconds=1)

@@ -70,11 +70,18 @@ def authority_persistence(authority):
     return authority.persistence
 
 
+def owner_snapshot(store):
+    """Reject an ownership decision if its profile read crossed durable versions."""
+    from gateway.session_route_retry import OwnerReadAdvanced
+    return store.messages.read_snapshot(on_change=OwnerReadAdvanced)
+
+
 def compression_owner(store, session_id):
     """The verified logical owner in this profile, or None if the transcript is unknown."""
     if not isinstance(session_id, str) or not session_id:
         return None
-    lineage = store.lineage.lineage(session_id)
+    with owner_snapshot(store):
+        lineage = store.lineage.lineage(session_id)
     return lineage[0] if lineage else None
 
 
@@ -84,8 +91,9 @@ def same_compression_owner(store, left, right):
         return False
     if left == right:
         return True
-    owner = compression_owner(store, left)
-    return owner is not None and owner == compression_owner(store, right)
+    with owner_snapshot(store):
+        owner = compression_owner(store, left)
+        return owner is not None and owner == compression_owner(store, right)
 
 
 def owner_rule():
