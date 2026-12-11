@@ -50,8 +50,9 @@ def require_history_claim(authority, conn, actor, sid):
         raise RuntimeStoreError('permission_denied')
 
 
-def resolve_local_target(authority, actor, sid):
-    """Resolve physical history IDs without silently adopting canonical corruption."""
+def _resolve_local_target_or_legacy(authority, actor, sid):
+    """Resolve bound local sessions immediately; return ``(ref, None)`` if bound or ``(None, row)``
+    when the row needs legacy adoption."""
     db = authority.db
     row = db.get_session(sid)
     if row is None:
@@ -70,8 +71,24 @@ def resolve_local_target(authority, actor, sid):
         ref = SessionRef(authority.profile_id, row['chat_id'])
         authority.authorize(actor, ref, 'session:read')
         from gateway.session_local_recovery import restore_local_session
-        return restore_local_session(authority, ref.session_id) if bound else ref
+        return (restore_local_session(authority, ref.session_id) if bound else ref), None
+    return None, row
+
+
+def resolve_local_target(authority, actor, sid):
+    """Resolve physical history IDs without silently adopting canonical corruption."""
+    ref, row = _resolve_local_target_or_legacy(authority, actor, sid)
+    if ref is not None:
+        return ref
     return adopt_legacy_session(authority, actor, row)
+
+
+async def resolve_local_target_async(authority, actor, sid):
+    """Async twin of :func:`resolve_local_target` that commits legacy adoption off the event loop."""
+    ref, row = _resolve_local_target_or_legacy(authority, actor, sid)
+    if ref is not None:
+        return ref
+    return await adopt_legacy_session_async(authority, actor, row)
 
 
 def legacy_launch_params(row):
@@ -264,7 +281,8 @@ def adopts_client_history(authority, actor, row):
     return True
 
 
-def adopt_legacy_session(authority, actor, row):
+def _stage_legacy_session(authority, actor, row):
+    """Validate and build the receipt for adopting a legacy local session row (no DB write)."""
     if actor.profile_id != authority.profile_id:
         raise RuntimeStoreError('profile_mismatch')
     if (getattr(authority, '_native_legacy_transports', {}).get(actor.transport_id) != actor
@@ -275,9 +293,6 @@ def adopt_legacy_session(authority, actor, row):
     authority._require_admission_open()
     from gateway.run import _load_gateway_config, _resolve_gateway_model
     from gateway.session_policy import build_policy, bind_launch_key
-    from gateway.session_local_recovery import restore_local_session
-    from hermes_state_local import commit_local_session
-    from hermes_cli.active_sessions import active_session_liveness_guard, ActiveSessionRegistryError
 
     request_id = 'legacy:' + row['id']
     sid = row['id']
@@ -347,15 +362,36 @@ def adopt_legacy_session(authority, actor, row):
     route = authority.runner.session_store._generate_session_key(source)
     now = datetime.fromtimestamp(row['started_at'])
     entry = SessionEntry(route, row['id'], now, now, origin=source, platform=Platform.LOCAL)
-    receipt = {'profile_id': authority.profile_id, 'principal_id': actor.subject, 'request_id': request_id,
-               'session_id': sid, 'route': route, 'entry': entry.to_dict(), 'policy': asdict(policy),
-               'legacy_session_id': row['id'], 'lineage': [row['id']]}
+    return sid, {'profile_id': authority.profile_id, 'principal_id': actor.subject, 'request_id': request_id,
+                 'session_id': sid, 'route': route, 'entry': entry.to_dict(), 'policy': asdict(policy),
+                 'legacy_session_id': row['id'], 'lineage': [row['id']]}
+
+
+def _commit_legacy_session(authority, row_id, receipt):
+    """Commit a staged legacy adoption under the liveness guard and SQLite writer mutex."""
+    from hermes_state_local import commit_local_session
+    from hermes_cli.active_sessions import active_session_liveness_guard, ActiveSessionRegistryError
     try:
         # Same lock order as old Bot Chat: mailbox (if any), liveness, SQLite.
-        with active_session_liveness_guard(row['id'], registry_home=Path(authority.db.db_path).parent) as active:
+        with active_session_liveness_guard(row_id, registry_home=Path(authority.db.db_path).parent) as active:
             if active:
                 raise RuntimeStoreError('runtime_coordination_required')
             commit_local_session(authority.db, epoch=authority.epoch, receipt=receipt)
     except ActiveSessionRegistryError as exc:
         raise RuntimeStoreError('runtime_coordination_required') from exc
+
+
+def adopt_legacy_session(authority, actor, row):
+    from gateway.session_local_recovery import restore_local_session
+    sid, receipt = _stage_legacy_session(authority, actor, row)
+    _commit_legacy_session(authority, row['id'], receipt)
+    return restore_local_session(authority, sid)
+
+
+async def adopt_legacy_session_async(authority, actor, row):
+    """Async twin of :func:`adopt_legacy_session` that commits state.db off the event loop."""
+    from gateway.session_local_recovery import restore_local_session
+    from gateway.session_runtime_workers import tracked_write
+    sid, receipt = _stage_legacy_session(authority, actor, row)
+    await tracked_write(authority, lambda: _commit_legacy_session(authority, row['id'], receipt))
     return restore_local_session(authority, sid)

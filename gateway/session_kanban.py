@@ -74,10 +74,11 @@ async def run_task(connection, params):
     if not connection.native_owner or 'session:create' not in connection.actor.capabilities:
         raise RuntimeStoreError('permission_denied')
     from gateway.run import _load_gateway_config
-    from gateway.session_local import create_local_session
+    from gateway.session_local import stage_local_session
     from gateway.session_contract import Submission
-    from gateway.session_local_recovery import local_identity
-    from hermes_state_local import local_receipt
+    from gateway.session_local_recovery import local_identity, restore_local_session
+    from gateway.session_runtime_workers import tracked_write
+    from hermes_state_local import commit_local_session, local_receipt
     from gateway.session_policy import restore_policy
     authority = connection.authority
     # Resolved off-loop up front: no await separates the saved-claim check from session
@@ -88,19 +89,27 @@ async def run_task(connection, params):
     # task closes. Retry checks the saved claim, never reinterprets updated cards.
     request_id = 'kanban:' + json.dumps([params.get('board'), params.get('task_id'), params.get('run_id')], separators=(',', ':'))
     sid = local_identity(authority.profile_id, connection.actor.subject, request_id)
-    saved = local_receipt(authority.db, sid) if authority.db.get_session(sid) is not None else None
+    saved = await asyncio.to_thread(
+        lambda: local_receipt(authority.db, sid) if authority.db.get_session(sid) is not None else None
+    )
     if saved:
         policy = restore_policy(saved['policy'])
         context = json.loads(policy.kanban_json or '{}')
         if (not connection.native_owner or set(params) not in ({'board', 'task_id', 'run_id', 'claim_lock'}, {'board', 'task_id', 'run_id', 'claim_lock', 'db'})
                 or any(params[k] != context.get(k) for k in params)):
             raise RuntimeStoreError('permission_denied')
-        from gateway.session_local_recovery import restore_local_session
         ref = restore_local_session(authority, sid)
     else:
-        policy, private = build_kanban_policy(connection, params, _load_gateway_config())
-        ref = create_local_session(authority, connection.actor, {'request_id': request_id},
-                                   trusted_policy=policy, trusted_secrets=private)
+        policy, private = await asyncio.to_thread(build_kanban_policy, connection, params, _load_gateway_config())
+        staged = stage_local_session(authority, connection.actor, {'request_id': request_id},
+                                     trusted_policy=policy, trusted_secrets=private)
+        if isinstance(staged, dict):
+            # Commit state.db off the event loop so writer-mutex contention cannot stall the loop.
+            await tracked_write(authority, lambda: commit_local_session(
+                authority.db, epoch=authority.epoch, receipt=staged))
+            ref = restore_local_session(authority, staged['session_id'])
+        else:
+            ref = staged
     from hermes_cli.kanban_db_connect import connect_closing
     from hermes_cli import kanban_db as kb
     import os

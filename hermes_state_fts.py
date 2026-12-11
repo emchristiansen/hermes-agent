@@ -351,7 +351,8 @@ class SessionFtsSetupMixin:
             # lock, and nothing may be committed on a quarantined handle.
             self._raise_if_db_corrupt(storage=True)
             try:
-                with self._lock:
+                from hermes_state_write import track_writer_mutex
+                with track_writer_mutex(self._lock, db=self, site="hermes_state_fts:_enter_fts_fail_open"):
                     self._raise_if_db_replaced()
                     if self._conn is None:
                         self._reopen_after_close_locked(context="write")

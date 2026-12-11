@@ -60,7 +60,13 @@ from hermes_state_schema import SessionSchemaMixin
 import hermes_state_holders as _state_holders
 import hermes_state_lockguard as _lockguard
 from hermes_state_lockowners import log_write_lock_holders
-from hermes_state_write import WriterMutexTimeout, maintain_after_commit, write_site, writer_mutex_until
+from hermes_state_write import (
+    WriterMutexTimeout,
+    maintain_after_commit,
+    track_writer_mutex,
+    write_site,
+    writer_mutex_until,
+)
 from hermes_state_dbfile import (
     _chmod_pinned_inode, _connect_tracked_db, _fd_is_truly_unlinked, _is_operator_store_link,
     _prepare_connection_retirement,
@@ -968,7 +974,7 @@ class SessionDB(
         if pooled_only:
             yield None
             return
-        with self._lock:
+        with track_writer_mutex(self._lock, db=self, site="hermes_state:_read_ctx"):
             if self._conn is None:  # close() raced a still-unwinding reader
                 if not reopen:
                     raise sqlite3.ProgrammingError(f"SessionDB for {self.db_path} is closed")
@@ -1504,7 +1510,7 @@ class SessionDB(
         if self._quarantine_reason() is not None:
             return
         try:
-            with self._lock:
+            with track_writer_mutex(self._lock, db=self, site="hermes_state:_try_wal_checkpoint"):
                 if self._conn is None:
                     return  # closed underneath the timer: nothing to checkpoint, nothing to re-guard
                 if self._wal_lock_guard:

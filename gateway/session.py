@@ -995,6 +995,7 @@ class SessionStore(
         with self._lock:
             self._ensure_loaded_locked()
             observed = self._entries.get(session_key)
+        self._flush_pending_save()
         # Phase 1b (no lock): compression tip + stale check + explicit suspension.
         checks = None
         if not force_new and observed is not None:
@@ -1184,9 +1185,13 @@ class SessionStore(
             data, generation = self._snapshot_routing_locked()
             # Snapshot reconciliation may replace the entry after database recovery.
             entry = self._entries[session_key]
+            expected_session_id = entry.session_id
             data[session_key] = replace(entry, model_override=cleaned).to_dict()
-            self._persist_routing_data(data, generation)
-            entry.model_override = cleaned
+        self._persist_routing_data(data, generation)
+        with self._lock:
+            current = self._entries.get(session_key)
+            if current is not None and current.session_id == expected_session_id:
+                current.model_override = cleaned
 
     def set_session_yolo(self, session_key: str, enabled: Optional[bool]) -> bool:
         """Persist the lane's ``/yolo`` bypass (None: back to the launch policy); False when the key has no
@@ -1219,11 +1224,14 @@ class SessionStore(
                 source_value=old_entry.platform.value if old_entry.platform else "unknown",
                 display_name=old_entry.display_name, parent_session_id=old_entry.session_id,
             )
-            new_entry = self._replace_route_locked(
+            new_entry, routing_data, routing_generation = self._replace_route_locked(
                 session_key, old_entry, session_id, now,
                 display_name=display_name if display_name is not None else old_entry.display_name,
                 is_fresh_reset=True,
             )
+        self._persist_routing_data(routing_data, routing_generation)
+        with self._lock:
+            self._rows_pending.add(session_id)  # after the save: a raising save leaves nothing pending
         try:
             self._finish_route_transition(
                 session_key, end_session_id=old_entry.session_id, end_reason="session_reset",
@@ -1235,17 +1243,19 @@ class SessionStore(
         self._announce_route(session_key, new_entry)
         return new_entry
 
-    def _replace_route_locked(self, session_key, old_entry, session_id, now, **fields) -> SessionEntry:
-        """Publish a fresh entry (inheriting origin/platform/chat_type) and save. Lock held."""
+    def _replace_route_locked(
+        self, session_key, old_entry, session_id, now, **fields
+    ) -> tuple[SessionEntry, dict[str, Any], int]:
+        """Publish a fresh entry (inheriting origin/platform/chat_type) and capture a snapshot to
+        persist after releasing ``_lock``. Lock held."""
         new_entry = SessionEntry(
             session_key=session_key, session_id=session_id, created_at=now, updated_at=now,
             origin=old_entry.origin, platform=old_entry.platform, chat_type=old_entry.chat_type,
             transport_profile=old_entry.transport_profile, **fields,
         )
         self._entries[session_key] = new_entry
-        self._save()
-        self._rows_pending.add(session_id)  # after the save: a raising save leaves nothing pending
-        return new_entry
+        data, generation = self._snapshot_routing_locked()
+        return new_entry, data, generation
 
     def rekey_profile_routing(self, old_name: str, new_name: str) -> int:
         """Rekey the live routing index and reject target collisions before mutation."""
@@ -1254,6 +1264,7 @@ class SessionStore(
         if not old or not new or old == new:
             return 0
         old_ns, new_ns = f"agent:{old}:", f"agent:{new}:"
+        pending_save = None
         with self._lock:
             moving = [key for key in self._entries if key.startswith(old_ns)]
             collisions = [
@@ -1271,7 +1282,9 @@ class SessionStore(
                     origin = _dc_replace(origin, profile=new)
                 self._entries[new_key] = _dc_replace(entry, session_key=new_key, origin=origin)
             if moving:
-                self._save()
+                pending_save = self._snapshot_routing_locked()
+        if pending_save is not None:
+            self._persist_routing_data(*pending_save)
         return len(moving)
 
     def purge_profile_routing(self, profile: str) -> int:
@@ -1286,12 +1299,15 @@ class SessionStore(
         if not name:
             return 0
         ns = f"agent:{name}:"
+        pending_save = None
         with self._lock:
             dropped = [key for key in self._entries if key.startswith(ns)]
             for key in dropped:
                 self._entries.pop(key, None)
             if dropped:
-                self._save()
+                pending_save = self._snapshot_routing_locked()
+        if pending_save is not None:
+            self._persist_routing_data(*pending_save)
         return len(dropped)
 
     def remove_by_session_id(self, session_id: str) -> int:
@@ -1305,6 +1321,7 @@ class SessionStore(
         """
         if not session_id:
             return 0
+        pending_save = None
         with self._lock:
             self._ensure_loaded_locked()
             dropped = [key for key, entry in self._entries.items() if entry.session_id == session_id]
@@ -1314,7 +1331,11 @@ class SessionStore(
                 hints = getattr(self, "_session_owner_hints", None)
                 if hints is not None:
                     hints.pop(session_id, None)
-                self._save()
+                pending_save = self._snapshot_routing_locked()
+        if pending_save is not None:
+            self._persist_routing_data(*pending_save)
+        else:
+            self._flush_pending_save()
         if dropped:
             logger.info("SessionStore removed %d routing entr%s for deleted session %s",
                         len(dropped), "y" if len(dropped) == 1 else "ies", session_id)
@@ -1329,7 +1350,8 @@ class SessionStore(
             if entry is None or entry.session_id != session_id:
                 return False
             self._entries.pop(session_key, None)
-            self._save()
+            data, generation = self._snapshot_routing_locked()
+        self._persist_routing_data(data, generation)
         return True
 
     def restore_route(self, entry: SessionEntry, *, expected_session_id: str) -> bool:
@@ -1341,7 +1363,8 @@ class SessionStore(
             if current is None or current.session_id != expected_session_id:
                 return False
             self._entries[entry.session_key] = entry
-            self._save()
+            data, generation = self._snapshot_routing_locked()
+        self._persist_routing_data(data, generation)
         if self._db_for_key(entry.session_key):
             self._reopen_session_row(entry.session_key, entry.session_id)
         self._announce_route(entry.session_key, entry)
@@ -1363,6 +1386,7 @@ class SessionStore(
         Prompt pins follow non-boundary repoints by default; /resume opts out explicitly because it
         starts a different conversation on the same routing key.
         """
+        pending_save = None
         with self._lock:
             old_entry = self._entry_locked(session_key)
             refused = old_entry is None or (
@@ -1378,7 +1402,7 @@ class SessionStore(
             if not refused and self._db_for_key(session_key):
                 self._adopt_delegate_row(session_key, target_session_id)
             if not refused and old_entry.session_id != target_session_id:
-                new_entry = self._replace_route_locked(
+                new_entry, routing_data, routing_generation = self._replace_route_locked(
                     session_key, old_entry, target_session_id, _now(),
                     display_name=old_entry.display_name, model_override=old_entry.model_override,
                     yolo=old_entry.yolo,
@@ -1393,10 +1417,15 @@ class SessionStore(
                         if preserve_prompt_pin and "terminal_cwd" in old_entry.metadata else {}
                     ),
                 )
+                pending_save = (routing_data, routing_generation)
         if refused:
             return None
         if old_entry.session_id == target_session_id:
             return old_entry
+        if pending_save is not None:
+            self._persist_routing_data(*pending_save)
+            with self._lock:
+                self._rows_pending.add(target_session_id)
 
         try:
             if self._db_for_key(session_key) and old_entry.session_id:

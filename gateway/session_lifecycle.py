@@ -169,23 +169,29 @@ class SessionLifecycleMixin:
         return "suspended" if entry.suspended else None
 
     def _update_entry(self, session_key: str, mutate) -> bool:
-        """Apply ``mutate(entry)`` under ``_lock`` and full-save; False when the entry is missing
-        or *mutate* returned False (nothing to persist)."""
+        """Apply ``mutate(entry)`` under ``_lock`` and full-save after releasing ``_lock``; False
+        when the entry is missing or *mutate* returned False (nothing to persist)."""
         with self._lock:
             entry = self._entry_locked(session_key)
             if entry is None or mutate(entry) is False:
                 return False
-            self._save()
-            return True
+            data, generation = self._snapshot_routing_locked()
+        self._persist_routing_data(data, generation)
+        return True
 
     def _update_all_entries_locked(self, mutate) -> int:
-        """Apply ``mutate(entry) -> bool`` to every entry under ``_lock``; save once if any
-        returned True. Returns the count that did."""
+        """Apply ``mutate(entry) -> bool`` to every entry under ``_lock``; save once after
+        releasing ``_lock`` if any returned True. Returns the count that did."""
+        pending_save = None
         with self._lock:
             self._ensure_loaded_locked()
             changed = sum(1 for entry in self._entries.values() if mutate(entry))
             if changed:
-                self._save()
+                pending_save = self._snapshot_routing_locked()
+        if pending_save is not None:
+            self._persist_routing_data(*pending_save)
+        else:
+            self._flush_pending_save()
         return changed
 
     def suspend_session(self, session_key: str) -> bool:
@@ -195,9 +201,8 @@ class SessionLifecycleMixin:
         """
         return self._update_entry(session_key, lambda e: setattr(e, "suspended", True))
 
-    def _set_turn_marker_locked(self, session_key: str, entry: SessionEntry, token, started_at) -> None:
-        """Persist the active-turn pair BEFORE publishing it in memory, so a failed write can
-        neither leak an unowned token nor drop a live one. Lock held."""
+    def _build_turn_marker_candidate(self, entry: SessionEntry, token, started_at):
+        """Build the candidate dict for an active-turn marker transition (lock held)."""
         candidate = entry.to_dict()
         candidate["active_turn_token"] = token
         candidate["active_turn_started_at"] = _iso(started_at)
@@ -206,24 +211,32 @@ class SessionLifecycleMixin:
             # Keeps the legacy 120s startup heuristic working for an older binary during a rolling
             # downgrade/upgrade window.
             candidate["updated_at"] = touched.isoformat()
-        self._save_entry(session_key, entry_data=candidate, lock_held=True)
-        entry.active_turn_token = token
-        entry.active_turn_started_at = started_at
-        if touched is not None:
-            entry.updated_at = touched
+        return candidate, touched
 
     def mark_turn_active(self, session_key: str) -> Optional[str]:
         """Persist exact ownership of the running agent turn; returns the opaque token for
         :meth:`clear_turn_active`. Re-marking replaces the previous token so a stale asynchronous
         unwind cannot clear a newer turn."""
         token = uuid.uuid4().hex
+        # Aware UTC, unlike the local wall clock elsewhere: the next process compares it with
+        # epoch transcript timestamps and may run in another zone (DST, container vs unit TZ).
+        started_at = datetime.now(UTC)
         with self._lock:
             entry = self._entry_locked(session_key)
             if entry is None:
                 return None
-            # Aware UTC, unlike the local wall clock elsewhere: the next process compares it with
-            # epoch transcript timestamps and may run in another zone (DST, container vs unit TZ).
-            self._set_turn_marker_locked(session_key, entry, token, datetime.now(UTC))
+            expected_session_id = entry.session_id
+            candidate, touched = self._build_turn_marker_candidate(entry, token, started_at)
+        # Persist the active-turn pair BEFORE publishing it in memory, WITHOUT holding _lock so
+        # slow state.db writes cannot block event-loop routing lookups.
+        self._save_entry(session_key, entry_data=candidate, lock_held=False)
+        with self._lock:
+            current = self._entries.get(session_key)
+            if current is not None and current.session_id == expected_session_id:
+                current.active_turn_token = token
+                current.active_turn_started_at = started_at
+                if touched is not None:
+                    current.updated_at = touched
         return token
 
     def clear_turn_active(self, session_key: str, token: str) -> bool:
@@ -233,7 +246,13 @@ class SessionLifecycleMixin:
             entry = self._entry_locked(session_key)
             if entry is None or entry.active_turn_token != token:
                 return False
-            self._set_turn_marker_locked(session_key, entry, None, None)
+            candidate, _ = self._build_turn_marker_candidate(entry, None, None)
+        self._save_entry(session_key, entry_data=candidate, lock_held=False)
+        with self._lock:
+            current = self._entries.get(session_key)
+            if current is not None and current.active_turn_token == token:
+                current.active_turn_token = None
+                current.active_turn_started_at = None
         return True
 
     def recover_interrupted_turns(self, max_age_seconds: int = 60 * 60) -> int:
@@ -307,6 +326,7 @@ class SessionLifecycleMixin:
         if max_age_days is None or max_age_days <= 0:
             return 0
         cutoff = _now() - timedelta(days=max_age_days)
+        pending_save = None
         with self._lock:
             self._ensure_loaded_locked()
             removed_keys = [
@@ -319,7 +339,11 @@ class SessionLifecycleMixin:
             for key in removed_keys:
                 self._entries.pop(key, None)
             if removed_keys:
-                self._save()
+                pending_save = self._snapshot_routing_locked()
+        if pending_save is not None:
+            self._persist_routing_data(*pending_save)
+        else:
+            self._flush_pending_save()
         if removed_keys:
             logger.info("SessionStore pruned %d entries older than %d days",
                         len(removed_keys), max_age_days)

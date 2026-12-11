@@ -62,11 +62,18 @@ class SessionPromptPinMixin:
             entry = self._entry_locked(session_key)
             if entry is None or (expected_session_id is not None and entry.session_id != expected_session_id):
                 return False
-            if entry.prompt_pin != cleaned:
-                self._save_entry(
-                    session_key, entry_data=replace(entry, prompt_pin=cleaned).to_dict(), lock_held=True)
-                entry.prompt_pin = cleaned
-            return True
+            if entry.prompt_pin == cleaned:
+                return True
+            target_session_id = entry.session_id
+            candidate = replace(entry, prompt_pin=cleaned).to_dict()
+        # Persist BEFORE publishing in memory, without holding _lock across state.db I/O.
+        self._save_entry(session_key, entry_data=candidate, lock_held=False)
+        with self._lock:
+            current = self._entries.get(session_key)
+            if current is None or current.session_id != target_session_id:
+                return False
+            current.prompt_pin = cleaned
+        return True
 
     def get_prompt_pin(
         self, session_key: str, *, expected_session_id: Optional[str] = None,

@@ -42,6 +42,10 @@ DEFAULT_LOOP_WATCHDOG_TIMEOUT_S = 10.0
 # the loop it monitors) is fixed at the root by the off-loop heartbeat write + two-witness probe (#90502),
 # so the default stays tight for genuine wedges.
 DEFAULT_LOOP_WATCHDOG_MAX_STRIKES = 3
+# Busy state.db writers (e.g. long WAL commits or routing saves) are deferred rather than
+# counted as hang strikes up to this ceiling, so contention does not kill live workers while
+# a permanently deadlocked writer still eventually recovers.
+DEFAULT_LOOP_WATCHDOG_WRITER_BUSY_MAX_MISSES = 10
 _HEARTBEAT_RELATIVE = ("state", "gateway.heartbeat")
 _WATCHDOG_DUMP_RELATIVE = ("logs", "gateway-shutdown-watchdog.log")
 
@@ -85,10 +89,20 @@ def _arm_loop_floor_timer(
     return _LoopFloorTimerHandle(loop, iv if iv > 0 else DEFAULT_LOOP_FLOOR_TIMER_INTERVAL_S)
 
 
+def _state_db_writer_activity() -> tuple[int, list[dict[str, Any]]]:
+    """Read-only snapshot of in-process state.db writer activity; never raises or touches SQLite."""
+    try:
+        from hermes_state_write import active_writer_snapshot, writer_activity_seq
+        return writer_activity_seq(), active_writer_snapshot()
+    except Exception:
+        return 0, []
+
+
 def start_loop_liveness_watchdog(
     loop: asyncio.AbstractEventLoop, *, probe_interval: float = DEFAULT_LOOP_WATCHDOG_INTERVAL_S,
     probe_timeout: float = DEFAULT_LOOP_WATCHDOG_TIMEOUT_S,
     max_strikes: int = DEFAULT_LOOP_WATCHDOG_MAX_STRIKES,
+    max_writer_busy_misses: int = DEFAULT_LOOP_WATCHDOG_WRITER_BUSY_MAX_MISSES,
     exit_code: int = GATEWAY_SERVICE_RESTART_EXIT_CODE,
 ) -> Optional[_LoopLivenessWatchdogHandle]:
     """Start an out-of-loop watchdog that hard-exits after missed probes. The caller
@@ -104,7 +118,9 @@ def start_loop_liveness_watchdog(
 
     def _watchdog() -> None:
         strikes = 0
+        writer_busy_misses = 0
         while not stop_event.wait(timeout=probe_interval):
+            seq_before, _ = _state_db_writer_activity()
             probe_event = threading.Event()
             try:
                 loop.call_soon_threadsafe(probe_event.set)
@@ -122,9 +138,31 @@ def start_loop_liveness_watchdog(
                 return
             if probe_event.is_set():
                 strikes = 0
+                writer_busy_misses = 0
                 continue
             if stop_event.is_set():  # re-checked before each irreversible step: a late stop() wins
                 return
+            seq_after, active_writers = _state_db_writer_activity()
+            if seq_after != seq_before:
+                # Writers acquired/released the mutex during the probe window: the writer is making
+                # forward progress rather than deadlocked, so do not count this as a hang strike.
+                writer_busy_misses = 0
+                with contextlib.suppress(Exception):
+                    logger.warning(
+                        "Gateway event loop missed liveness probe while state.db writer was "
+                        "making progress (not counted as hang strike): %s",
+                        active_writers,
+                    )
+                continue
+            if active_writers and writer_busy_misses < max_writer_busy_misses:
+                writer_busy_misses += 1
+                with contextlib.suppress(Exception):
+                    logger.warning(
+                        "Gateway event loop missed liveness probe while state.db writer was active "
+                        "(%d/%d deferred; not counted as hang strike): %s",
+                        writer_busy_misses, max_writer_busy_misses, active_writers,
+                    )
+                continue
             strikes += 1
             if strikes < max_strikes:
                 continue
@@ -139,7 +177,12 @@ def start_loop_liveness_watchdog(
             # liveness death used to leave no stack anywhere (#120356, #91097).
             _write_watchdog_dump(
                 get_shutdown_watchdog_dump_path(), delay_s=probe_timeout * strikes,
-                snapshot={"strikes": strikes, "probe_interval_s": probe_interval},
+                snapshot={
+                    "strikes": strikes,
+                    "probe_interval_s": probe_interval,
+                    "writer_busy_misses": writer_busy_misses,
+                    "active_writers": active_writers,
+                },
                 event="loop_liveness_watchdog_fired", loop_thread_id=loop_thread_id)
             if stop_event.is_set():
                 return
