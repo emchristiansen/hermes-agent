@@ -131,7 +131,7 @@ async def _scan_owner_receipts(authority, home):
     for path, record, mtime in pins:
         key, age, legacy = record['delivery_id'], time.time() - mtime, 'owner' in record
         if (record['profile_home'] != str(home)
-                or _pin_committed(authority, record, 'bot:' + key)):
+                or await asyncio.to_thread(_pin_committed, authority, record, 'bot:' + key)):
             _warn_malformed(path, _record_shape_error(path, record))
             continue
         cleared = False
@@ -623,7 +623,7 @@ async def _maybe_retry(authority, home, path, record):
     decline by contract (a plain assistant row follows the DM) and the retry is a fresh turn after that
     boundary. A failure that left the DM as an OPEN tail (the context-pressure classes skip the closer)
     is not retried: the owner execution has no adoption seam, and the retry's DM would merge into it."""
-    if not _retry_eligible(authority, record):
+    if not await asyncio.to_thread(_retry_eligible, authority, record):
         return
     identity = _retry_identity(record['delivery_id'])
     # The retry keeps the access its delivery was admitted on: ``operator`` is recorded only when the
@@ -637,7 +637,7 @@ async def _maybe_retry(authority, home, path, record):
         ref, live, entry = await _target(authority, actor)
         if ref.session_id != record['session_id']:
             raise AuthorityRefusal('admission_conflict')
-        if authority_persistence(authority).messages.latest_conversation_role(entry.session_id) == 'user':
+        if await asyncio.to_thread(authority_persistence(authority).messages.latest_conversation_role, entry.session_id) == 'user':
             raise AuthorityRefusal('open_user_tail')
     except AuthorityRefusal as exc:
         if exc.reason == 'runtime_draining':
@@ -666,7 +666,7 @@ async def _maybe_retry(authority, home, path, record):
         # delivery performs the same derived retry once the FIFO has room.
         record.update(status='claimed', reply='')
         return
-    record.update(_result(authority, record))
+    record.update(await asyncio.to_thread(_result, authority, record))
     if record['status'] in {'queued', 'claimed'}:
         _watch_reply(authority, home, record['delivery_id'], receipt.admission_id)
     await write_receipt(home, record)
@@ -686,10 +686,10 @@ async def _record_reply(authority, home, key, future):
         if record is None:
             return
         path = root / f'{key}.json'
-        record.update(_result(authority, record))
+        record.update(await asyncio.to_thread(_result, authority, record))
         if not paused:
             await _maybe_retry(authority, home, path, record)
-        record.update(_delivery_result(authority, record))
+        record.update(await asyncio.to_thread(_delivery_result, authority, record))
         await write_receipt(home, record)
         remember_receipt(authority, home, record)
 
@@ -699,7 +699,7 @@ async def refresh_receipt(authority, home, key):
         root, record = await read_receipt(home, key)
         if record is None:
             return
-        record.update(_result(authority, record))
+        record.update(await asyncio.to_thread(_result, authority, record))
         if record['status'] in {'queued', 'claimed'}:
             _watch_reply(authority, home, key, record.get('retry_admission_id') or record['admission_id'])
         await _maybe_retry(authority, home, root / f'{key}.json', record)
@@ -787,7 +787,7 @@ async def recover_bot_deliveries(authority):
                 # ``_admission_at`` scans per receipt that made startup quadratic in the mailbox.
                 continue
             try:
-                record.update(_result(authority, record))
+                record.update(await asyncio.to_thread(_result, authority, record))
                 if record['status'] in {'queued', 'claimed'}:
                     _watch_reply(authority, home, record['delivery_id'],
                                  record.get('retry_admission_id') or record['admission_id'])
@@ -833,7 +833,7 @@ async def deliver(connection, params):
     connection.authority._require_admission_open()
     answer = await asyncio.shield(track_mutation(connection.authority, _deliver(connection, params)))
     # Not part of the receipt (it is stale a second later): the sender's ack and its runner's replays.
-    return {**answer, 'target_state': bot_chat_state(connection.authority, answer['session_id'])}
+    return {**answer, 'target_state': await bot_chat_state(connection.authority, answer['session_id'])}
 
 
 def _require_same_delivery(record, actor, message, author, category):
@@ -1029,7 +1029,7 @@ async def _admit(authority, actor, home, root, key, message, ref, live, entry, a
     try:
         receipt = await authority.admit_automation(authority.runner._adapter_for_source(live.source), event, 'bot:' + key)
     except AuthorityRefusal as exc:
-        if _admission_at(authority, ref.session_id, 'bot:' + key) is not None:
+        if await asyncio.to_thread(_admission_at, authority, ref.session_id, 'bot:' + key) is not None:
             raise  # committed after all: the pin stays the explicit unknown record
         if exc.reason in _OWNER_STATE_REFUSALS:
             if legacy is None:
@@ -1041,7 +1041,7 @@ async def _admit(authority, actor, home, root, key, message, ref, live, entry, a
             await refuse_pin(home, key)
         raise
     record.update(status='canonical', admission_id=receipt.admission_id)
-    record.update(_result(authority, record))
+    record.update(await asyncio.to_thread(_result, authority, record))
     if record['status'] in {'queued', 'claimed'}:
         _watch_reply(authority, home, key, receipt.admission_id)
     if record['status'] not in {'queued', 'claimed'}:
@@ -1054,7 +1054,7 @@ async def _publish_result(authority, home, record):
     off-loop, so the admission may settle while it runs; re-deriving the answer afterwards would
     hand the sender a reply the receipt file does not hold yet (the reply watcher publishes it
     once this delivery releases the mailbox lock)."""
-    result = _delivery_result(authority, record)
+    result = await asyncio.to_thread(_delivery_result, authority, record)
     record.update(result)
     await write_receipt(home, record)
     remember_receipt(authority, home, record)

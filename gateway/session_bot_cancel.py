@@ -43,11 +43,11 @@ async def _cancel(connection, params):
         # Only the delivery's own sender: the principal it was admitted on and the bot it named.
         if record['principal_id'] != actor.subject or (record.get('author') or {}).get('id') != params.get('author_id'):
             raise AuthorityRefusal('permission_denied')
-        retry_id = _retry_admission(authority, record)
+        retry_id = await asyncio.to_thread(_retry_admission, authority, record)
         current = retry_id or record['admission_id']
-        row = authority_persistence(authority).admissions.get(admission_id=current)
+        row = await asyncio.to_thread(authority_persistence(authority).admissions.get, admission_id=current)
         live = row is not None and row.status != 'terminal'
-        withdrawn = retry_id is None and (live or _retry_eligible(authority, record))
+        withdrawn = retry_id is None and (live or await asyncio.to_thread(_retry_eligible, authority, record))
         if withdrawn:
             record['retry'] = {**(record.get('retry') or {}), 'identity': _retry_identity(key), 'refused': 'cancelled'}
         status = 'finished'
@@ -59,7 +59,7 @@ async def _cancel(connection, params):
                 status = 'cancelled' if answer.get('outcome') == 'cancelled' else 'finished'
         elif withdrawn:
             status = 'cancelled'  # its first attempt failed; the retry it was owed never starts
-        record.update(_delivery_result(authority, record))
+        record.update(await asyncio.to_thread(_delivery_result, authority, record))
         await write_receipt(home, record)
         remember_receipt(authority, home, record)
         return {'delivery_id': key, 'status': status, 'receipt_status': record['status']}

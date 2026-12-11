@@ -69,3 +69,30 @@ async def test_cold_webhook_route_serves_loop_callback(monkeypatch):
         read = hold_until_loop_callback(monkeypatch, store._routing_persistence.routing, 'load_routing_entries')
         assert await recover_webhook_finalizations(authority) == {row['target_session_id']: 'finalized'}
         assert read.is_set()
+
+
+@pytest.mark.asyncio
+async def test_successful_delivery_and_unsettled_recovery_serve_callbacks(bot, monkeypatch):
+    from gateway.session_bot import _target
+
+    ref, _, _ = await _target(bot.authority, bot.owner)
+    monkeypatch.setattr(bot.authority, '_schedule', lambda ref: None)
+    connection = SimpleNamespace(authority=bot.authority, actor=bot.owner)
+    params = {'profile': 'default', 'id': 'b' * 32, 'message': 'hello'}
+    admissions = bot.authority.persistence.admissions
+    try:
+        first = await deliver(connection, params)
+        assert first['status'] == 'queued'
+        match = hold_until_loop_callback(monkeypatch, admissions, 'match')
+        pending = hold_until_loop_callback(monkeypatch, admissions, 'list')
+        replay = await deliver(connection, params)
+        assert replay['session_id'] == ref.session_id and replay['target_state'] == 'idle'
+        assert pending.is_set() and match.is_set()
+        match.clear()
+        await recover_bot_deliveries(bot.authority)
+        assert match.is_set()
+    finally:
+        tasks = list(getattr(bot.authority, '_bot_receipt_tasks', ()))
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)

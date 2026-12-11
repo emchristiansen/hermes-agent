@@ -350,7 +350,12 @@ class SessionAuthority:
         """Pending admissions as the event stream presents them: a settlement committed but not yet
         published (``LiveSession.settling``) still reads as its started claim. Callers that pair the
         result with stream state hold ``event_stream.lock``, under which ``settling`` changes."""
-        rows = [admission_row(row) for row in authority_persistence(self).admissions.list(session_id=ref.session_id)]
+        return self._mask_settling(ref, self._stored_pending(ref))
+
+    def _stored_pending(self, ref):
+        return [admission_row(row) for row in authority_persistence(self).admissions.list(session_id=ref.session_id)]
+
+    def _mask_settling(self, ref, rows):
         live = self.sessions.get(ref.session_id)
         masked = dict(live.settling) if live is not None else {}
         if not masked:
@@ -359,11 +364,17 @@ class SessionAuthority:
         rows.update(masked)
         return sorted(rows.values(), key=lambda row: row['seq'])
 
-    def _handle(self, ref):
+    def _stored_handle(self, ref):
         row = authority_persistence(self).sessions.get(ref.session_id)
         if row is None:  # deleted after ``authorize``: the commit lands before the retirement runs
             raise AuthorityRefusal('not_found')
-        pending = self._pending_rows(ref)
+        return row, self._stored_pending(ref)
+
+    def _handle(self, ref):
+        return self._live_handle(ref, *self._stored_handle(ref))
+
+    def _live_handle(self, ref, row, rows):
+        pending = self._mask_settling(ref, rows)
         # A later accepted turn can run while an older BUSINESS outcome stays unknown.
         # The handle names the current generation; pending rows retain the older uncertainty.
         state = 'running' if any(r['status'] == 'started' for r in pending) else (
