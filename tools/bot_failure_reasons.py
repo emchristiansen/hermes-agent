@@ -17,6 +17,7 @@ from typing import Any
 RUNTIME_OFFLINE = "runtime_offline"
 QUEUED_EXPIRED = "queued_expired"
 DELIVERY_TIMEOUT = "delivery_timeout"
+UNKNOWN_ADMISSION_OWNER = "unknown_admission_owner"
 AGENT_BLOCKED = "agent_blocked"
 CANCELLED = "cancelled"
 
@@ -36,7 +37,7 @@ ALL_REASONS = frozenset({
     RUNTIME_OFFLINE, QUEUED_EXPIRED, DELIVERY_TIMEOUT, AGENT_BLOCKED, CANCELLED,
     PROVIDER_AUTH_OR_ACCESS, PROVIDER_QUOTA_LIMIT, PROVIDER_RATE_LIMIT,
     PROVIDER_SERVER_ERROR, CONTEXT_OVERFLOW, MISSING_CONFIG, MODEL_UNAVAILABLE,
-    TARGET_SCOPE_UNRESOLVED, UNKNOWN,
+    TARGET_SCOPE_UNRESOLVED, UNKNOWN_ADMISSION_OWNER, UNKNOWN,
 })
 
 # Not a bot-turn reason (kept out of ALL_REASONS): the runtime refusal code a Bot Chat delivery id's

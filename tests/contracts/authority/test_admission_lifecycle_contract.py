@@ -199,7 +199,7 @@ def test_retarget_local_automation_points_stale_targets_at_the_new_one(backend, 
 def test_bot_transfer_keeps_the_first_target_and_cancels_the_queued_retry(backend, scope_a):
     store = backend.open(scope_a)
     epoch = _seed(store, SESSION, "middle", "fresh")
-    target = {"local_automation_v1": {"target": SESSION}}
+    target = {"local_automation_v1": {"target": SESSION, "admitted_target": SESSION}}
     original = _admit(store, epoch, "bot:original", payload=target)
     retry = _admit(store, epoch, "bot:other:retry", payload=target)
 

@@ -273,6 +273,11 @@ class SessionBindingRepository(Protocol):
         """A local ``/new``: one write. A missing parent or one ended by compression is ``admission_conflict``; no receipt for its owner is ``storage_unavailable``; a receipt whose tip is not the parent is ``admission_conflict``; running or unknown work on the owner or parent refuses (``session_busy``, ``unknown_execution``). Then the child row ``entry['session_id']`` (``_reset_from`` the parent, the policy's source, model and cwd), the parent ended ``session_reset`` with the conversation generation advanced, the receipt advanced to the child and the owner's runtime generation bumped."""
         ...
 
+    def reset_exhausted_target(self, *, epoch: int, parent_session_id: SessionId, entry: Mapping[str, JsonValue],
+                               transfer_from: tuple[SessionId, ...]) -> list[str]:
+        """Reset this local target and transfer its queued automation in the same epoch-fenced transaction."""
+        ...
+
     def end_idle(self, *, epoch: int, session_id: SessionId, target_id: SessionId, reason: str) -> int:
         """Stamp ``ended_at`` and ``reason`` on the open ``target_id`` only while ``session_id`` has no queued, started or unknown admission and neither id a live worker; returns the rows stamped."""
         ...

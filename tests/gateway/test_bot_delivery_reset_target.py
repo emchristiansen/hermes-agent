@@ -223,6 +223,7 @@ async def test_retry_keeps_original_admission_epoch(bot, monkeypatch, change):
     await _settle_quietly(bot)
     rows = store.admissions.list(session_id=bot.chat, pending_only=False)
     receipt = read_delivery_result(bot.home, params['id'])
+    assert rows[0].payload['local_automation_v1']['admitted_target'] == original
     assert rows[0].payload['local_automation_v1']['target'] == original
     if change in ('reset', 'invalid-classic'):
         assert len(rows) == 1
@@ -273,6 +274,23 @@ async def test_exhaustion_transfers_original_but_never_its_derived_retry(bot, mo
     await async_wait_until(lambda: store.admissions.match(request_id='bot:' + retry_params['id'] + ':retry'),
                            timeout=60, what='derived retry queued')
     await deliver(bot.connection, params)
+    from persistence.sqlite.authority import _admission_store
+    transfer = _admission_store.retarget_local_automation_on
+    before = store.admissions.list(session_id=bot.chat, pending_only=False)
+    binding = store.bindings.receipt(bot.chat)
+
+    def interrupt(conn, **kwargs):
+        changed = transfer(conn, **kwargs)
+        assert len(changed) == 2
+        raise RuntimeError('interrupted before commit')
+
+    with monkeypatch.context() as patch:
+        patch.setattr(_admission_store, 'retarget_local_automation_on', interrupt)
+        with pytest.raises(RuntimeError, match='interrupted before commit'):
+            await _reset_and_retarget_local(authority, authority.runner, live.route, bot.chat, ref)
+    assert store.bindings.receipt(bot.chat) == binding
+    assert authority.runner.session_store.cached_session_id(live.route) == bot.chat
+    assert store.admissions.list(session_id=bot.chat, pending_only=False) == before
     entry = await _reset_and_retarget_local(authority, authority.runner, live.route, bot.chat, ref)
     queued, = store.admissions.list(session_id=bot.chat)
     descriptor = queued.payload['local_automation_v1']
@@ -289,3 +307,39 @@ async def test_exhaustion_transfers_original_but_never_its_derived_retry(bot, mo
     await recover_bot_deliveries(authority)
     assert read_delivery_result(bot.home, params['id'])['retry']['refused'] == 'admission_conflict'
     assert not store.admissions.match(request_id='bot:' + params['id'] + ':retry')
+
+
+@pytest.mark.asyncio
+async def test_transferred_original_without_a_recorded_epoch_requires_a_fresh_delivery(bot, monkeypatch):
+    from gateway import session_automation, session_bot
+    from gateway.session_contract import SessionRef
+    from tests.gateway.test_session_bot_retry import _settle_quietly
+    from tools.bot_failure_reasons import UNKNOWN_ADMISSION_OWNER
+
+    authority = bot.authority
+    params = dict(id='e' * 32, profile='default', message='historical original')
+    ref = SessionRef(authority.profile_id, bot.chat)
+    snapshot = session_automation.snapshot_local_automation
+
+    async def historical_descriptor(*args):
+        payload, entry = await snapshot(*args)
+        del payload['local_automation_v1']['admitted_target']
+        return payload, entry
+
+    with monkeypatch.context() as patch:
+        patch.setattr(authority, '_schedule', lambda ref: None)
+        patch.setattr(session_automation, 'snapshot_local_automation', historical_descriptor)
+        await session_bot.deliver(bot.connection, params)
+        live = authority.sessions[bot.chat]
+        fresh = await session_automation._reset_and_retarget_local(authority, authority.runner, live.route, bot.chat, ref)
+    original, = authority.persistence.admissions.list(session_id=bot.chat)
+    descriptor = original.payload['local_automation_v1']
+    assert descriptor['target'] == fresh.session_id != bot.chat
+    assert 'admitted_target' not in descriptor
+    bot.errors.append('HTTP 503 Service Unavailable')
+    authority._schedule(ref)
+    await _settle_quietly(bot)
+    await session_bot.recover_bot_deliveries(authority)
+    answer = await session_bot.deliver(bot.connection, params)
+    assert (answer['status'], answer['reason']) == ('failed', UNKNOWN_ADMISSION_OWNER)
+    assert len(authority.persistence.admissions.list(session_id=bot.chat, pending_only=False)) == 1

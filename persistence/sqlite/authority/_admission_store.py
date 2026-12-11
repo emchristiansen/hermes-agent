@@ -405,39 +405,44 @@ def retarget_local_automation(holder, *, epoch: int, session_id: str, principal_
     goes stale, and the drain refuses a stale one (``admission_conflict``), pausing the FIFO for
     good. Admission id, request id and seq are kept; the digest is re-keyed to the new payload.
     Nothing moves behind an ``unknown`` head. Returns changed admission ids in FIFO order, including derived retries cancelled at the epoch boundary."""
+    old_targets = tuple(old_targets)
     for value in (session_id, principal_id, new_target, *old_targets):
         _text(value)
-    old_targets = set(old_targets)
 
     def write(conn):
         _epoch(conn, epoch)
         _session(conn, new_target)
-        if conn.execute("SELECT 1 FROM session_admissions WHERE target_session_id=? AND status='unknown'",
-                        (session_id,)).fetchone():
-            return []
-        moved = []
-        for row in conn.execute("SELECT * FROM session_admissions WHERE target_session_id=? AND status='queued' "
-                                "AND principal_id=? ORDER BY seq", (session_id, principal_id)).fetchall():
-            payload = json.loads(row['payload_json'])
-            descriptor = payload.get('local_automation_v1') if isinstance(payload, dict) else None
-            if not isinstance(descriptor, dict) or descriptor.get('target') not in old_targets:
-                continue
-            if row['request_id'].startswith('bot:'):
-                if row['request_id'].endswith(':retry'):
-                    conn.execute(_CANCEL_QUEUED, (row['admission_id'],))
-                    moved.append(row['admission_id'])
-                    continue
-                descriptor.setdefault('admitted_target', descriptor['target'])
-            descriptor['target'] = new_target
-            digest = admission_fingerprint(canonical_target=session_id, payload={
-                'input': retry_input(payload), 'intent': row['intent']})
-            conn.execute("UPDATE session_admissions SET payload_json=?,payload_digest=? WHERE admission_id=? AND status='queued'",
-                         (_json(payload), digest, row['admission_id']))
-            moved.append(row['admission_id'])
-        if moved:
-            conn.execute('UPDATE sessions SET runtime_revision=runtime_revision+1 WHERE id=?', (session_id,))
-        return moved
+        return retarget_local_automation_on(conn, session_id=session_id, principal_id=principal_id,
+                                            old_targets=old_targets, new_target=new_target)
     return holder._execute_write(write)
+
+
+def retarget_local_automation_on(conn, *, session_id, principal_id, old_targets, new_target):
+    """Transfer queued execution targets inside the caller's write transaction."""
+    old_targets = set(old_targets)
+    if conn.execute("SELECT 1 FROM session_admissions WHERE target_session_id=? AND status='unknown'",
+                    (session_id,)).fetchone():
+        return []
+    moved = []
+    for row in conn.execute("SELECT * FROM session_admissions WHERE target_session_id=? AND status='queued' "
+                            "AND principal_id=? ORDER BY seq", (session_id, principal_id)).fetchall():
+        payload = json.loads(row['payload_json'])
+        descriptor = payload.get('local_automation_v1') if isinstance(payload, dict) else None
+        if not isinstance(descriptor, dict) or descriptor.get('target') not in old_targets:
+            continue
+        if row['request_id'].startswith('bot:') and row['request_id'].endswith(':retry'):
+            conn.execute(_CANCEL_QUEUED, (row['admission_id'],))
+            moved.append(row['admission_id'])
+            continue
+        descriptor['target'] = new_target
+        digest = admission_fingerprint(canonical_target=session_id, payload={
+            'input': retry_input(payload), 'intent': row['intent']})
+        conn.execute("UPDATE session_admissions SET payload_json=?,payload_digest=? WHERE admission_id=? AND status='queued'",
+                     (_json(payload), digest, row['admission_id']))
+        moved.append(row['admission_id'])
+    if moved:
+        conn.execute('UPDATE sessions SET runtime_revision=runtime_revision+1 WHERE id=?', (session_id,))
+    return moved
 
 
 def recover_session_inputs(holder, *, epoch: int) -> int:

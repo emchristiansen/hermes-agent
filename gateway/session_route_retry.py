@@ -2,6 +2,7 @@
 import asyncio
 
 from persistence.core.errors import AuthorityRefusal
+from tools.bot_failure_reasons import UNKNOWN_ADMISSION_OWNER
 
 
 class RouteAdvanced(AuthorityRefusal):
@@ -11,6 +12,13 @@ class RouteAdvanced(AuthorityRefusal):
 
 class OwnerReadAdvanced(RouteAdvanced):
     """A profile read lost its durable version before the ownership decision finished."""
+
+
+class UnknownAdmissionOwner(AuthorityRefusal):
+    """A derived retry needs a fresh delivery when the original epoch was never recorded."""
+
+    def __init__(self):
+        super().__init__(UNKNOWN_ADMISSION_OWNER, field='admitted_target')
 
 
 class DifferentRouteOwner(AuthorityRefusal):

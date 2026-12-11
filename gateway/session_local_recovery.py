@@ -470,11 +470,15 @@ def reopen_local_session(authority, ref):
         store.sessions.reopen(target)
 
 
-def reset_local_session(store, old_entry, session_id, now, display_name):
-    entry = SessionEntry(old_entry.session_key, session_id, now, now,
+def _new_reset_entry(old_entry, session_id, now, display_name):
+    return SessionEntry(old_entry.session_key, session_id, now, now,
         origin=old_entry.origin, platform=old_entry.platform, chat_type=old_entry.chat_type,
         display_name=display_name if display_name is not None else old_entry.display_name,
         is_fresh_reset=True)
+
+
+def reset_local_session(store, old_entry, session_id, now, display_name):
+    entry = _new_reset_entry(old_entry, session_id, now, display_name)
     handle = store._persistence_for_key(old_entry.session_key)
     epochs = getattr(store, '_local_authority_epochs', None) or {}
     epoch = (epochs.get(handle.scope.hermes_home_key, store._local_authority_epoch) if handle is not None
@@ -482,6 +486,25 @@ def reset_local_session(store, old_entry, session_id, now, display_name):
     handle.bindings.reset_target(epoch=epoch, parent_session_id=old_entry.session_id, entry=entry.to_dict())
     store._entries[old_entry.session_key] = entry
     return entry
+
+
+def reset_exhausted_local_session(authority, store, route, exhausted, owner):
+    """Publish the replacement route only after its reset and queue transfer commit together."""
+    from gateway.session_lifecycle import _new_session_id, _now
+    handle = authority_persistence(authority)
+    with routing_lock(store):
+        old = store._entry_locked(route)
+        if old is None:
+            return None, []
+        lineage = tuple(handle.lineage.lineage(exhausted))
+        if old.session_id not in lineage or old.origin is None or old.origin.chat_id != owner.session_id:
+            raise AuthorityRefusal('admission_conflict')
+        now = _now()
+        entry = _new_reset_entry(old, _new_session_id(now), now, None)
+        changed = handle.bindings.reset_exhausted_target(epoch=authority.epoch, parent_session_id=old.session_id,
+                                                        entry=entry.to_dict(), transfer_from=lineage)
+        store._entries[route] = entry
+        return entry, changed
 
 
 def restore_completion_route(runner, session_key):

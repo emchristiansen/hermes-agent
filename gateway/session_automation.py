@@ -722,6 +722,8 @@ async def snapshot_local_automation(authority, adapter, event, identity, entry):
     ref, _live = await _local_automation_owner(authority, adapter, event, entry)
     descriptor = {'identity': identity, 'owner': ref.session_id,
                   'route': entry.session_key, 'target': entry.session_id}
+    if identity.startswith('bot:'):
+        descriptor['admitted_target'] = entry.session_id
     descriptor.update(automation_notification_metadata(event.metadata))
     descriptor.update(automation_display_metadata(event.metadata))
     descriptor.update(_tick_metadata(event.metadata))
@@ -928,14 +930,8 @@ async def _reset_and_retarget_local(authority, runner, session_key, old_session_
     store = authority_persistence(authority)
 
     def rotate_and_retarget():
-        old_targets = store.lineage.lineage(old_session_id) or [old_session_id]
-        entry = runner.session_store.reset_session(session_key)
-        if entry is None or entry.session_id in old_targets:
-            return entry, [], []
-        changed = store.admissions.retarget_local_automation(
-            epoch=authority.epoch, session_id=owner.session_id,
-            principal_id='automation:' + session_key, old_targets=old_targets, new_target=entry.session_id)
-
+        from gateway.session_local_recovery import reset_exhausted_local_session
+        entry, changed = reset_exhausted_local_session(authority, runner.session_store, session_key, old_session_id, owner)
         cancelled = [key for key in changed if store.admissions.get(admission_id=key).outcome == 'cancelled']
         return entry, changed, cancelled
 
