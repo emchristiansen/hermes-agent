@@ -5,13 +5,15 @@ approval or clarify card; it waits out the bound and reports a silent timeout. T
 (and every same-id replay the waiting runner makes) carries this state instead. Read on the owner
 loop, never persisted: a receipt holds outcomes, not a snapshot that is stale a second later.
 """
+import asyncio
+
 from gateway.session_contract import SessionRef
 
 # Prompt kinds a running turn parks on, in the order a sender should hear about them.
 _WAITING_KINDS = ('approval', 'clarify')
 
 
-def bot_chat_state(authority, session_id):
+async def bot_chat_state(authority, session_id):
     """``paused`` (the owner admits nothing new: a drain for restart/update or retirement),
     ``idle``, ``working``, or ``waiting_approval`` / ``waiting_clarify`` while the running turn
     waits on its user."""
@@ -20,7 +22,14 @@ def bot_chat_state(authority, session_id):
     live = authority.sessions.get(session_id)
     if live is None:
         return 'idle'
-    handle = authority._handle(SessionRef(authority.profile_id, session_id))
+    ref = SessionRef(authority.profile_id, session_id)
+    row, pending = await asyncio.to_thread(authority._stored_handle, ref)
+    if authority.retiring or authority.runner._draining:
+        return 'paused'
+    live = authority.sessions.get(session_id)
+    if live is None:
+        return 'idle'
+    handle = authority._live_handle(ref, row, pending)
     if handle.execution_state != 'running':
         return 'idle'
     kinds = {prompt['kind'] for prompt in live.controls.snapshot(session_id, handle.execution_generation)}

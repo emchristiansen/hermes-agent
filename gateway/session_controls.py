@@ -165,6 +165,12 @@ async def _resume_transcript(authority, ref, snapshot, history, omit):
     return {'messages': [], 'messages_omitted': True, 'message_count': count, 'todo_state': todo_state}
 
 
+def _title_rows(sessions, session_id, title):
+    row = sessions.get(session_id)
+    root = sessions.get(sessions.resolve_by_title(title) or session_id)
+    return row, root or row
+
+
 class AuthorityConnection:
     def __init__(self, authority, transport, identity, *, operator=False):
         self.authority = authority
@@ -655,8 +661,7 @@ class AuthorityConnection:
             if found is None:
                 return {'sessions': [], 'scope': 'stored'}
             store = authority_persistence(self.authority)
-            row = store.sessions.get(found.session_id)
-            root = store.sessions.get(store.sessions.resolve_by_title(params['title']) or found.session_id) or row
+            row, root = await asyncio.to_thread(_title_rows, store.sessions, found.session_id, params['title'])
             return {'sessions': [{'session_id': found.session_id,
                                   'id': (root.session_id if root is not None else None) or found.session_id,
                                   'resolved_id': found.session_id, 'title': (row.title if row is not None else None) or '',

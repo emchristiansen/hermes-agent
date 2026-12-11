@@ -28,14 +28,14 @@ async def resolve_heartbeat_owner(runner, event, entry):
     # Keep a value, not the mutable routing entry: preparation and hooks can yield
     # to /new or /stop before the agent runner starts.
     event._heartbeat_resolved_session_id = resolved
-    return heartbeat_owner_is_current(runner, event, entry.session_key)
+    return await heartbeat_owner_is_current(runner, event, entry.session_key)
 
 
-def heartbeat_owner_is_current(runner, event, session_key):
+async def heartbeat_owner_is_current(runner, event, session_key):
     expected = getattr(event, "_heartbeat_resolved_session_id", None)
     if not expected:
         return True
-    current = runner.session_store.lookup_by_session_key(session_key)
+    current = await runner._run_in_executor_with_context(runner.session_store.lookup_by_session_key, session_key)
     return current is not None and not current.suspended and current.session_id == expected
 
 

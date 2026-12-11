@@ -2,6 +2,7 @@
 import asyncio
 from contextlib import asynccontextmanager
 from dataclasses import asdict
+from functools import partial
 
 from gateway.platforms.api_server_store import authority_store
 from persistence import AuthorityRefusal
@@ -151,7 +152,7 @@ async def admit_producer(adapter, event):
             # An identical delivery (provider retry, relay re-send) overlapping this one waits here, then
             # rechecks the ledger: the retry check, the hooks and the commit run once per delivery.
             async with _delivery_turn((authority.profile_id, principal, event.message_id)):
-                committed = payload, _committed(authority, principal, event.message_id)
+                committed = payload, await asyncio.to_thread(_committed, authority, principal, event.message_id)
                 return await _admit_once(authority, event, webhook, hooks, live, committed)
         except (Exception, asyncio.CancelledError) as exc:
             # Refused after preparing (a command-shaped rewrite, a drain during the hooks, a conflict),
@@ -266,7 +267,7 @@ async def _webhook_retry(authority, event, payload, rows):
     from gateway.session_ingress_media import ingress_fingerprint
     if not rows:
         return None
-    row = asdict(authority_store(authority).admissions.get(admission_id=rows[0].admission_id))
+    row = asdict(await asyncio.to_thread(authority_store(authority).admissions.get, admission_id=rows[0].admission_id))
     retained = row['payload']['native_text_v1']
     if 'ingress_sha256' in retained:
         # Committed rewritten: the provider resends the delivery as received.
@@ -284,17 +285,18 @@ async def _webhook_retry(authority, event, payload, rows):
         raise AuthorityRefusal('admission_conflict')
     event._webhook_duplicate = True
     receipt = authority._receipt(row)
-    finalize_webhook(authority, receipt)
+    await finalize_webhook(authority, receipt)
     return receipt
 
 
-def finalize_webhook(authority, receipt):
+async def finalize_webhook(authority, receipt):
     """End only the settled admitted generation, atomically with the epoch fence."""
     if receipt.status != 'terminal' or receipt.execution_generation is None:
         return False
-    return authority_store(authority).runtime.end_after_settlement(
+    from gateway.session_runtime_workers import tracked_write
+    return await tracked_write(authority, partial(authority_store(authority).runtime.end_after_settlement,
         authority.epoch, session_id=receipt.ref.session_id, admission_id=receipt.admission_id,
-        generation=receipt.execution_generation, admission_epoch=receipt.authority_epoch, reason='webhook_complete')
+        generation=receipt.execution_generation, admission_epoch=receipt.authority_epoch, reason='webhook_complete'))
 
 
 async def recover_webhook_finalizations(authority):
@@ -304,21 +306,21 @@ async def recover_webhook_finalizations(authority):
 
     admissions = authority_store(authority).admissions
     results = {}
-    for admission_id in admissions.unfinalized_webhook_admissions():
-        record = admissions.get(admission_id=admission_id)
+    for admission_id in await asyncio.to_thread(admissions.unfinalized_webhook_admissions):
+        record = await asyncio.to_thread(admissions.get, admission_id=admission_id)
         if record is None:
             continue
         row = asdict(record)
         sid = row['target_session_id']
         try:
             envelope = row['payload']['native_text_v1']
-            entry = authority.runner.session_store.lookup_by_session_key(envelope['route'])
-            if entry is None or authority.logical_owner(entry.session_id) != sid:
+            entry = await authority.runner.async_session_store.lookup_by_session_key(envelope['route'])
+            if entry is None or await asyncio.to_thread(authority.logical_owner, entry.session_id) != sid:
                 raise AuthorityRefusal('admission_conflict')
             adapter = authority.runner._adapter_for_source(entry.origin) if entry.origin is not None else None
-            target = authority.physical_target(SessionRef(authority.profile_id, sid))
+            target = await asyncio.to_thread(authority.physical_target, SessionRef(authority.profile_id, sid))
             await check_native_route(authority.runner, row['payload'], target, entry.origin, adapter)
-            results[sid] = 'finalized' if finalize_webhook(
+            results[sid] = 'finalized' if await finalize_webhook(
                 authority, authority._receipt(row)) else 'unchanged'
         except (KeyError, AuthorityRefusal):
             results[sid] = 'unavailable'

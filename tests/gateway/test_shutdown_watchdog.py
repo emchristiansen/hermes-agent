@@ -185,6 +185,7 @@ async def test_slow_state_db_routing_save_does_not_stall_event_loop_or_liveness_
     write_entered = threading.Event()
     release_write = threading.Event()
     saved_payloads = []
+    cleanup_tick = threading.Event()
 
     class _SlowRoutingDB:
         def load_gateway_routing_entries(self, scope=None):
@@ -193,6 +194,9 @@ async def test_slow_state_db_routing_save_does_not_stall_event_loop_or_liveness_
         def replace_routing_entries(self, entries, routing_scope=None):
             write_entered.set()
             assert release_write.wait(timeout=60), "test timed out waiting to release DB write"
+            # The delayed writer can finish only when the owner loop serves this callback.
+            loop.call_soon_threadsafe(cleanup_tick.set)
+            assert cleanup_tick.wait(60), "loop stalled while joining the routing writer"
             saved_payloads.append(dict(entries))
             return set()
 
@@ -247,10 +251,13 @@ async def test_slow_state_db_routing_save_does_not_stall_event_loop_or_liveness_
             assert not release_write.is_set()
             assert exit_codes == []
         finally:
-            release_write.set()
-            t.join(timeout=60)
             watchdog.stop()
-            watchdog.join()
+            release_write.set()
+            try:
+                await asyncio.to_thread(t.join, 60)
+                assert not t.is_alive()
+            finally:
+                await asyncio.to_thread(watchdog.join)
 
     assert not writer_errors
     assert saved_payloads, "routing save did not commit"
