@@ -5,6 +5,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from gateway.config import Platform
 from gateway.session_authority import admission_row
 from gateway.session_bot import _migrate, recover_bot_deliveries
 from gateway.session_results import retain_result
@@ -141,7 +142,7 @@ async def test_legacy_migration_skips_structurally_corrupt_neighbor(monkeypatch,
             persistence=SimpleNamespace(lineage=SimpleNamespace(lineage=lambda session_id: ("legacy-session", "tip"))),
         )
         ref = SimpleNamespace(session_id="tip")
-        live = object()
+        live = SimpleNamespace(source=SimpleNamespace(platform=Platform.LOCAL))
         entry = SimpleNamespace(session_id="tip")
         async def target(authority, actor):
             return ref, live, entry

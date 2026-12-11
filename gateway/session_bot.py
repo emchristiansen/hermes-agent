@@ -589,7 +589,9 @@ def _retry_eligible(authority, record):
     admission SETTLED ``failed`` with a committed result whose error classifies transient (429/5xx/
     context overflow). queued/started/unknown admissions never qualify — unknown execution is never
     replayed — and the retry itself is never retried."""
-    if (record.get('retry') or {}).get('refused') or _retry_admission(authority, record):
+    # Older receipts recorded route-read exhaustion as a terminal refusal before any retry row.
+    refused = (record.get('retry') or {}).get('refused')
+    if refused not in (None, 'session_busy') or _retry_admission(authority, record):
         return False
     store = authority_persistence(authority)
     row = store.admissions.get(admission_id=record['admission_id'])
@@ -624,26 +626,31 @@ async def _maybe_retry(authority, home, path, record):
     operator = {'session:operator'} if record.get('operator') is True else set()
     actor = SessionActor(record['principal_id'], authority.profile_id,
                       frozenset({'session:submit', 'session:read'} | operator), 'bot-delivery-retry')
+    from gateway.session_route_retry import DifferentRouteOwner, RouteAdvanced
+    expected = record['session_id']
     try:
         authority._require_admission_open()
         ref, live, entry = await _target(authority, actor)
         target = entry.session_id
-        if not await asyncio.to_thread(same_compression_owner, authority_persistence(authority),
-                                       ref.session_id, record['session_id']):
-            raise AuthorityRefusal('admission_conflict')
+
+        def owns_retry():
+            store = authority_persistence(authority)
+            return (same_compression_owner(store, expected, ref.session_id)
+                    and same_compression_owner(store, expected, target))
+
+        if not await asyncio.to_thread(owns_retry):
+            raise DifferentRouteOwner()
         if await asyncio.to_thread(authority_persistence(authority).messages.latest_conversation_role, target) == 'user':
             raise AuthorityRefusal('open_user_tail')
     except AuthorityRefusal as exc:
-        if exc.reason == 'runtime_draining':
-            # No retry was attempted. Keep the local projection pending until startup recovery
-            # can perform the same derived retry, rather than exposing an interim failure.
-            record.update(status='claimed', reply='')
-            return
-        record['retry'] = {'identity': identity, 'refused': exc.reason}
+        if isinstance(exc, RouteAdvanced) or exc.reason == 'runtime_draining':
+            record.update(status='claimed', reply='', retry={'identity': identity})
+        else:
+            record['retry'] = {'identity': identity, 'refused': exc.reason}
         await write_receipt(home, record)
         return
     event = MessageEvent(text=record['message'], source=live.source, internal=True,
-        message_id=identity, metadata={'gateway_session_key': live.route, 'gateway_session_id': target})
+        message_id=identity, metadata={'gateway_session_key': live.route, 'gateway_session_id': expected})
     from gateway.session_automation import automation_notification_metadata
     event.metadata.update(automation_notification_metadata(record))
     if record.get('author') is not None:
@@ -654,11 +661,16 @@ async def _maybe_retry(authority, home, path, record):
     try:
         await authority.admit_automation(authority.runner._adapter_for_source(live.source), event, identity)
     except AuthorityRefusal as exc:
-        if exc.reason != 'queue_full':
+        if await asyncio.to_thread(_retry_admission, authority, record):
+            raise  # The row owns the outcome of a write that committed before the refusal.
+        if isinstance(exc, RouteAdvanced) or exc.reason in {'runtime_draining', 'queue_full'}:
+            record.update(status='claimed', reply='', retry={'identity': identity})
+        elif isinstance(exc, DifferentRouteOwner):
+            record['status'] = 'failed'
+            record['retry'] = {'identity': identity, 'refused': exc.reason}
+        else:
             raise
-        # Nothing was admitted: keep the delivery pending (as for a drain) so the next wake or
-        # delivery performs the same derived retry once the FIFO has room.
-        record.update(status='claimed', reply='')
+        await write_receipt(home, record)
         return
     await _project_and_watch(authority, home, record)
     await write_receipt(home, record)
@@ -733,11 +745,14 @@ async def _migrate(authority, actor, home, root):
     if not legacy:
         return
     ref, live, entry = await _target(authority, actor)
+    target = entry.session_id
+    if live.source.platform != Platform.LOCAL and not await asyncio.to_thread(
+            same_compression_owner, authority_persistence(authority), ref.session_id, target):
+        return  # A handoff no longer owns this route; keep its unadmitted tickets for a fresh read.
     for path, record in sorted(legacy, key=lambda item: _legacy_order(*item)):
         owner = record['owner']
         if owner['profile_home'] != str(home):
             continue
-        target = entry.session_id
         if not await asyncio.to_thread(same_compression_owner, authority_persistence(authority),
                                        owner['session_id'], target):
             continue
