@@ -147,6 +147,12 @@ def watch_routes(runner, store) -> None:
     """Publish live lane changes on their owner loop after resolving durable lineage."""
     loop = asyncio.get_running_loop()
 
+    def on_owner_loop():
+        try:
+            return asyncio.get_running_loop() is loop
+        except RuntimeError:
+            return False
+
     def route_named(route, session_id, origin):
         authority = _route_authority(runner, store, route)
         if authority is None or origin is None or loop.is_closed():
@@ -179,17 +185,27 @@ def watch_routes(runner, store) -> None:
             from gateway.session_runtime_workers import track_mutation
             track_mutation(authority, resolve_on_worker())
 
-        try:
-            on_loop = asyncio.get_running_loop() is loop
-        except RuntimeError:
-            on_loop = False
-        if not on_loop:
+        if not on_owner_loop():
             # Queue publication before the writer returns to its awaiting coroutine.
             loop.call_soon_threadsafe(publish, resolve())
         elif session_id in authority.sessions and store.cached_session_id(route) == session_id:
             authority.name_lane(route, session_id, origin)
         else:
             reconcile()
+
+    def remember_detached(entry):
+        # Synchronous turn lookups can finish on a worker after the source has reattached.
+        def publish():
+            authority = _route_authority(runner, store, entry.session_key)
+            found = detached_live(authority, entry.session_key) if authority is not None else None
+            if found is not None and found[1].source is entry.origin:
+                _remember_detached_entry(store, entry)
+        if on_owner_loop():
+            publish()
+        elif not loop.is_closed():
+            loop.call_soon_threadsafe(publish)
+
+    store.remember_detached = remember_detached
     store.route_named = route_named
 
 
@@ -308,7 +324,41 @@ def route_entry(authority, route):
     return entry
 
 
+async def route_entry_async(authority, route):
+    """Read on a worker, then publish a detached tip only for the mount that requested it."""
+    from gateway.run_notifications_offload import owned_offload
+    runner = authority.runner
+    store = runner.session_store
+    if detached_session_id(route) is None:
+        return await owned_offload(runner, store.lookup_by_session_key, route)
+    found = detached_live(authority, route)
+    if found is None:
+        return None
+    ref, live = found
+    # Each detach installs a fresh source, including a second detach onto the same key.
+    source = live.source
+    entry = await owned_offload(runner, _read_detached_entry, store, source)
+    if authority.sessions.get(ref.session_id) is not live or live.source is not source or live.route != route:
+        return None
+    _remember_detached_entry(store, entry)
+    return entry
+
+
+def _remember_detached_entry(store, entry):
+    hints = store._lazy('_session_owner_hints', dict)
+    hints[detached_session_id(entry.session_key)] = hints[entry.session_id] = entry.session_key
+
+
 def detached_entry(store, source):
+    entry = _read_detached_entry(store, source)
+    if store.remember_detached is None:  # standalone store, without a gateway mount
+        _remember_detached_entry(store, entry)
+    else:
+        store.remember_detached(entry)
+    return entry
+
+
+def _read_detached_entry(store, source):
     """The routing entry a detached *source* resolves to: its own conversation, at the compression
     tip a turn writes to. Never stored: the chat's route stays the only one this conversation has."""
     from gateway.session import SessionEntry
@@ -317,10 +367,6 @@ def detached_entry(store, source):
     persistence = store._persistence_for_key(key)
     row = persistence.sessions.get(session_id) if persistence is not None else None
     tip = (persistence.lineage.tip(session_id) if persistence is not None else None) or session_id
-    # No route names it, so its by-id reads and writes (history, transcript, compression) find their
-    # profile's store through the key; ``forget_detached`` drops these.
-    hints = store._lazy('_session_owner_hints', dict)
-    hints[session_id] = hints[tip] = key
     now = datetime.now()
     # Never a new conversation (that would fire session:start and first-contact notes).
     started = datetime.fromtimestamp(row.started_at) if row and row.started_at else now - timedelta(seconds=1)

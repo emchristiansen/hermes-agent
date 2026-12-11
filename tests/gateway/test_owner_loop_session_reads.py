@@ -16,13 +16,15 @@ from tests.gateway.test_webhook_finalization_recovery import settled_before_fina
 bot = lifecycle.bot
 
 
-def hold_until_loop_callback(monkeypatch, reader, method):
+def hold_until_loop_callback(monkeypatch, reader, method, *, when=None):
     loop = asyncio.get_running_loop()
     owner = threading.get_ident()
     original = getattr(type(reader), method)
     observed = threading.Event()
 
     def held(self, *args, **kwargs):
+        if when is not None and not when(**kwargs):
+            return original(self, *args, **kwargs)
         release = threading.Event()
         loop.call_soon_threadsafe(release.set)
         assert threading.get_ident() != owner, f"{method} blocked the owner loop"
@@ -147,3 +149,93 @@ async def test_new_route_wins_while_previous_lineage_read_is_held(monkeypatch):
             release.set()
             await asyncio.gather(*resolving)
         assert published == [(route, new)]
+
+
+@pytest.mark.asyncio
+async def test_first_bot_delivery_serves_callbacks_during_local_binding_read(bot, monkeypatch):
+    from gateway.session_bot import _target
+
+    ref, _, _ = await _target(bot.authority, bot.owner)
+    monkeypatch.setattr(bot.authority, '_schedule', lambda ref: None)
+    held = hold_until_loop_callback(monkeypatch, bot.authority.persistence.bindings, 'validate_lineage')
+    connection = SimpleNamespace(authority=bot.authority, actor=bot.owner)
+    try:
+        answer = await deliver(connection, {'profile': 'default', 'id': 'c' * 32, 'message': 'hello'})
+        assert (answer['session_id'], answer['status']) == (ref.session_id, 'queued')
+        assert held.is_set()
+    finally:
+        tasks = list(getattr(bot.authority, '_bot_receipt_tasks', ()))
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('reader', ['automation', 'turn'])
+async def test_reattach_during_detached_tip_lookup_keeps_old_route_forgotten(monkeypatch, reader):
+    from gateway.session_detached import route_entry_async
+    from tests.gateway.test_detached_conversation_lifecycle import _moved_on
+
+    runner, _, authority, source, _, _, _, lane, ref = await _moved_on(monkeypatch)
+    key = authority.sessions[ref.session_id].route
+    entry = await route_entry_async(authority, key)
+    assert entry.session_id == ref.session_id
+    store = runner.session_store
+    assert store._session_owner_hints[ref.session_id] == key
+    loop = asyncio.get_running_loop()
+    entered = asyncio.Event()
+    release = threading.Event()
+    repo = type(authority.persistence.lineage)
+    tip = repo.tip
+
+    def held(self, sid):
+        if sid == ref.session_id:
+            loop.call_soon_threadsafe(entered.set)
+            assert release.wait(60)
+        return tip(self, sid)
+
+    monkeypatch.setattr(repo, 'tip', held)
+    source_at_detach = authority.sessions[ref.session_id].source
+    lookup = asyncio.create_task(route_entry_async(authority, key) if reader == 'automation'
+                                 else asyncio.to_thread(store.get_or_create_session, source_at_detach))
+    try:
+        await asyncio.wait_for(entered.wait(), 60)
+        authority.name_lane(lane, ref.session_id, source)
+        assert key not in store._session_owner_hints.values()
+    finally:
+        release.set()
+        result = await lookup
+    if reader == 'automation':
+        assert result is None
+    assert key not in store._session_owner_hints.values()
+
+
+@pytest.mark.asyncio
+async def test_first_handed_off_bot_delivery_serves_callbacks_while_reading_envelope(tmp_path, monkeypatch):
+    from gateway.platforms.event import MessageEvent
+    from gateway.session_contract import SessionActor
+    from gateway.session_local import create_local_session
+    from tests.gateway.test_automation_compression_media import _admit_human, _discord_owner
+    from tests.gateway.test_handoff_local_receipt import _handoff
+
+    runner, _, authority, source = await _discord_owner(tmp_path, monkeypatch)
+    actor = SessionActor('owner', authority.profile_id, frozenset({'session:create', 'session:read',
+                                                                 'session:control', 'session:submit'}), 'socket')
+    ref = create_local_session(authority, actor, {'request_id': 'bot-chat', 'source': 'gui',
+                                                'cwd': str(tmp_path), 'model': 'frozen', 'toolsets': []})
+    authority.persistence.sessions.set_title(ref.session_id, 'Bot Chat')
+    await _handoff(runner, authority, ref.session_id, source)
+    await _admit_human(runner, authority, MessageEvent(text='human', source=source, message_id='human'))
+    # Only the historical scan reads the settled as well as the pending admissions.
+    held = hold_until_loop_callback(monkeypatch, authority.persistence.admissions, 'list',
+                                    when=lambda **kwargs: kwargs.get('pending_only', True) is False)
+    try:
+        answer = await deliver(SimpleNamespace(authority=authority, actor=actor),
+                               {'profile': 'default', 'id': 'd' * 32, 'message': 'hello'})
+        assert (answer['session_id'], answer['status']) == (ref.session_id, 'queued')
+        assert held.is_set()
+    finally:
+        tasks = list(getattr(authority, '_bot_receipt_tasks', ()))
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
