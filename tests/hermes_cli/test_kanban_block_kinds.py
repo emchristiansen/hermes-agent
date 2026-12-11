@@ -20,6 +20,8 @@ forever. The fix gives ``block_task`` a typed ``kind`` and a persistent
 from __future__ import annotations
 
 import argparse
+import json
+import os
 from pathlib import Path
 
 import pytest
@@ -28,6 +30,7 @@ from hermes_cli import kanban as kanban_cli
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_connect as kbc
 from hermes_cli import kanban_db_dispatch as kbd
+from tools.process_registry import ProcessSession, process_registry
 
 
 @pytest.fixture
@@ -316,6 +319,230 @@ def test_dependency_block_with_open_parent_stays_parked_across_dispatch_tick(
         kb.complete_task(conn, parent, result="done")
         res2 = kbd.dispatch_once(conn, spawn_fn=fake_spawn)
         assert child in [row[0] for row in res2.spawned]
+
+
+# ---------------------------------------------------------------------------
+# Live fenced waiters and callbacks (must not trip block-loop triage)
+# ---------------------------------------------------------------------------
+
+
+def _register_live_waiter(
+    proc_id: str,
+    command: str,
+    *,
+    persist_on_release: bool = True,
+    exited: bool = False,
+) -> ProcessSession:
+    session = ProcessSession(
+        id=proc_id,
+        command=command,
+        pid=os.getpid(),
+        pid_scope="host",
+        host_start_time=process_registry._safe_host_start_time(os.getpid()),
+        persist_on_release=persist_on_release,
+        exited=exited,
+    )
+    with process_registry._lock:
+        process_registry._running[proc_id] = session
+    return session
+
+
+def _unregister_waiter(proc_id: str) -> None:
+    with process_registry._lock:
+        process_registry._running.pop(proc_id, None)
+
+
+def test_waiting_with_live_waiter_does_not_triage(kanban_home: Path) -> None:
+    """A card waiting on an open landing ticket with a live persistent waiter
+    must park in ``blocked`` without triggering ``block_loop_detected`` triage
+    (incident t_1922b04f run 30772)."""
+    proc_id = "proc_waiter_12944"
+    with kbc.connect_closing() as conn:
+        tid = _running_task(conn, title="landing-wait-ordinary")
+        assert kb.block_task(conn, tid, reason="earlier transient wait", kind="transient")
+        assert kb.get_task(conn, tid).block_recurrences == 1
+        assert kb.unblock_task(conn, tid)
+        _make_running_again(conn, tid)
+        run_id = kb.get_task(conn, tid).current_run_id
+        assert run_id is not None
+
+        _register_live_waiter(
+            proc_id,
+            f"landing-queue wait muninnai/muninn 5486; "
+            f"hermes kanban unblock {tid} --expected-terminal-run {run_id}",
+        )
+        try:
+            assert kb.block_task(
+                conn,
+                tid,
+                reason="Normal ticket 12944 still Waiting; persistent waiter active",
+                kind="transient",
+                expected_run_id=run_id,
+            )
+        finally:
+            _unregister_waiter(proc_id)
+
+        task = kb.get_task(conn, tid)
+        assert task.status == "blocked"
+        assert task.block_kind == "transient"
+        assert task.block_recurrences == 1
+        events = kb.list_events(conn, tid)
+        assert not [e for e in events if e.kind == "block_loop_detected"]
+        blocked = [e for e in events if e.kind == "blocked"][-1].payload
+        assert blocked["live_waiter"] == proc_id
+
+
+def test_waiting_with_fenced_callback_does_not_triage(kanban_home: Path) -> None:
+    """A card with a live fenced promote/unblock callback in the process
+    checkpoint must park in ``blocked`` rather than entering triage
+    (incident t_bb5984a1 run 30771 / comment 201643)."""
+    with kbc.connect_closing() as conn:
+        tid = _running_task(conn, title="landing-wait-callback")
+        assert kb.block_task(conn, tid, reason="earlier transient wait", kind="transient")
+        assert kb.unblock_task(conn, tid)
+        _make_running_again(conn, tid)
+        run_id = kb.get_task(conn, tid).current_run_id
+        assert run_id is not None
+
+        ckpt = kanban_home / "processes.json"
+        ckpt.write_text(
+            json.dumps(
+                [
+                    {
+                        "session_id": "proc_cb_30771",
+                        "command": (
+                            f"landing-queue wait muninnai/muninn 5484; "
+                            f"hermes kanban promote {tid} --expected-terminal-run {run_id}"
+                        ),
+                        "pid": os.getpid(),
+                        "pid_scope": "host",
+                        "host_start_time": process_registry._safe_host_start_time(os.getpid()),
+                        "persist_on_release": True,
+                        "guard_owner": {
+                            "board": str(kb._conn_db_path(conn)),
+                            "card": tid,
+                            "run": run_id,
+                        },
+                    }
+                ]
+            ),
+            encoding="utf-8",
+        )
+
+        assert kb.block_task(
+            conn,
+            tid,
+            reason="Normal ticket 12840 still Waiting; fenced callback active",
+            kind="transient",
+            expected_run_id=run_id,
+        )
+        task = kb.get_task(conn, tid)
+        assert task.status == "blocked"
+        assert task.block_kind == "transient"
+        assert task.block_recurrences == 1
+        events = kb.list_events(conn, tid)
+        assert not [e for e in events if e.kind == "block_loop_detected"]
+        blocked = [e for e in events if e.kind == "blocked"][-1].payload
+        assert blocked["live_waiter"] == "proc_cb_30771"
+
+
+def test_true_repeated_transient_block_still_triages(kanban_home: Path) -> None:
+    """Repeated transient blocks with no live waiter/callback — or only a stale,
+    exited, or non-persistent process — must still escalate to ``triage``."""
+    with kbc.connect_closing() as conn:
+        tid = _running_task(conn, title="true-loop")
+        assert kb.block_task(conn, tid, reason="flaky 1", kind="transient")
+        assert kb.get_task(conn, tid).status == "blocked"
+        assert kb.unblock_task(conn, tid)
+        _make_running_again(conn, tid)
+        run_id = kb.get_task(conn, tid).current_run_id
+        assert run_id is not None
+
+        # Register stale-run, exited, and non-persistent processes: none should exempt triage.
+        _register_live_waiter(
+            "proc_stale_run",
+            f"hermes kanban unblock {tid} --expected-terminal-run {run_id - 1}",
+        )
+        _register_live_waiter(
+            "proc_exited",
+            f"hermes kanban unblock {tid} --expected-terminal-run {run_id}",
+            exited=True,
+        )
+        _register_live_waiter(
+            "proc_non_persistent",
+            f"hermes kanban unblock {tid} --expected-terminal-run {run_id}",
+            persist_on_release=False,
+        )
+        try:
+            assert kb.block_task(
+                conn, tid, reason="flaky 2", kind="transient", expected_run_id=run_id
+            )
+        finally:
+            for pid_key in ("proc_stale_run", "proc_exited", "proc_non_persistent"):
+                _unregister_waiter(pid_key)
+
+        task = kb.get_task(conn, tid)
+        assert task.status == "triage"
+        assert task.block_recurrences == kb.BLOCK_RECURRENCE_LIMIT
+        loop_events = [e for e in kb.list_events(conn, tid) if e.kind == "block_loop_detected"]
+        assert len(loop_events) == 1
+        assert loop_events[0].payload["kind"] == "transient"
+        assert loop_events[0].payload["recurrences"] == kb.BLOCK_RECURRENCE_LIMIT
+
+
+def test_runtime_unavailable_at_intake_then_normal_wait_does_not_triage(
+    kanban_home: Path,
+) -> None:
+    """A prior ``runtime_unavailable`` transient block at intake leaves
+    ``block_recurrences=1`` across unblock; a subsequent normal wait backed by
+    a live waiter must stay ``blocked`` (no triage), while a later unbacked
+    transient block still escalates."""
+    proc_id = "proc_waiter_after_intake"
+    with kbc.connect_closing() as conn:
+        tid = _running_task(conn, title="intake-then-wait")
+        # 1. Intake hit runtime_unavailable and parked transient (no waiter).
+        assert kb.block_task(
+            conn, tid, reason="intake route refused delivery: runtime_unavailable", kind="transient"
+        )
+        assert kb.get_task(conn, tid).status == "blocked"
+        assert kb.get_task(conn, tid).block_recurrences == 1
+
+        # 2. Card unblocks, queues landing ticket, and blocks with a live waiter.
+        assert kb.unblock_task(conn, tid)
+        _make_running_again(conn, tid)
+        run_id = kb.get_task(conn, tid).current_run_id
+        assert run_id is not None
+
+        _register_live_waiter(
+            proc_id,
+            f"landing-queue wait muninnai/muninn 5484; "
+            f"hermes kanban unblock {tid} --expected-terminal-run {run_id}",
+        )
+        try:
+            assert kb.block_task(
+                conn,
+                tid,
+                reason="Normal queue ticket 12840 still Waiting",
+                kind="transient",
+                expected_run_id=run_id,
+            )
+        finally:
+            _unregister_waiter(proc_id)
+
+        task = kb.get_task(conn, tid)
+        assert task.status == "blocked"
+        assert task.block_recurrences == 1
+        assert not [e for e in kb.list_events(conn, tid) if e.kind == "block_loop_detected"]
+
+        # 3. Once the waiter is gone, a later unbacked transient block still trips triage.
+        assert kb.unblock_task(conn, tid)
+        _make_running_again(conn, tid)
+        run_id_3 = kb.get_task(conn, tid).current_run_id
+        assert kb.block_task(
+            conn, tid, reason="still failing with no waiter", kind="transient", expected_run_id=run_id_3
+        )
+        assert kb.get_task(conn, tid).status == "triage"
+        assert [e for e in kb.list_events(conn, tid) if e.kind == "block_loop_detected"]
 
 
 # ---------------------------------------------------------------------------
