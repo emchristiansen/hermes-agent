@@ -888,6 +888,7 @@ class SessionStore(
         # Called with (key, session id, origin) once a route names another conversation; the owner
         # wires it so a conversation its chat moved past detaches at once (gateway/session_detached.py).
         self.route_named = None
+        self.remember_detached = None
         from gateway.session_db_recovery import RecoverableHandleCache
 
         self._db_handle_cache = RecoverableHandleCache(
