@@ -17,6 +17,8 @@ from persistence.authority.admissions import (
     AdmissionRecord,
     ApiTargetClaim,
     CarrierRewind,
+    LocalRoutePin,
+    RouteAdvanced,
     QueuedFold,
     QueuedReplacement,
     RetryRewriteRefused,
@@ -31,6 +33,7 @@ from persistence.core.identity import MessageId, SessionId
 from session_rules.automation import folded_payload
 
 from . import admissions_rows as rows
+from .bindings_lineage import routed_entry
 from .admissions_rows import _identity_key, _terminal_key
 
 
@@ -73,7 +76,8 @@ class AdmitMixin:
 
     def admit(self, *, epoch: int, principal_id: str, session_id: str, request_id: str, payload: Mapping[str, Any], intent: str = "queue", gate: AdmissionGate = None,
               replaces: QueuedReplacement | None = None, supersedes: str | None = None, api_target: ApiTargetClaim | None = None,
-              rewrite: TranscriptRewrite | None = None, hosted: Any = None, fold: QueuedFold | None = None) -> tuple[AdmissionRecord, bool]:
+              rewrite: TranscriptRewrite | None = None, hosted: Any = None, fold: QueuedFold | None = None,
+              local_pin: LocalRoutePin | None = None) -> tuple[AdmissionRecord, bool]:
         for value in (principal_id, session_id, request_id):
             rows.text(value)
         if intent not in ("queue", "steer", "redirect"):
@@ -103,6 +107,10 @@ class AdmitMixin:
                    if row["status"] == "queued" and row["admission_id"] not in freed) >= ADMISSION_QUEUE_MAX:
                 raise AuthorityRefusal("queue_full")
             raise_gate(gate)
+            if local_pin is not None:
+                routed = routed_entry(self._tables(), local_pin.route, local_pin.target)
+                if routed is None or routed.get("suspended") or routed["origin"]["chat_id"] != session_id:
+                    raise RouteAdvanced()
             self._run_extras(authority, principal_id, session_id, request_id, replaces, supersedes, api_target, rewrite, hosted, fold)
             authority = state.snapshot
             meta = authority["meta"]
