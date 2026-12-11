@@ -6,7 +6,7 @@ import logging
 from gateway.config import Platform
 from gateway.session import SessionEntry, SessionSource, _is_path_unsafe
 from gateway.session_contract import SessionRef
-from gateway.session_persistence import authority_persistence
+from gateway.session_persistence import routing_lock, authority_persistence
 from persistence.core.errors import AuthorityRefusal, StoreUnavailable
 
 
@@ -288,7 +288,7 @@ def restore_api_session(authority, session_id):
     store = authority.runner.session_store
     target = authority.physical_target(SessionRef(authority.profile_id, session_id))
     entry.session_id = target
-    with store._lock:
+    with routing_lock(store):
         store._ensure_loaded_locked()
         current = store._entries.get(entry.session_key)
         if current is not None and current.session_id not in persistence.lineage.lineage(session_id):

@@ -26,7 +26,7 @@ from. LOCAL rows (cron, CLI, TUI) restore from their private receipt and API row
 from datetime import datetime
 
 from gateway.config import Platform
-from gateway.session_persistence import authority_persistence, owner_rule
+from gateway.session_persistence import routing_lock, authority_persistence, owner_rule
 from persistence.authority.vocabulary import LEGACY_LOCAL_SOURCES
 
 
@@ -43,7 +43,7 @@ def _messaging_platform(label):
 def _routed_entry(authority, sid, route):
     """The routing entry that still names *sid* under *route*, else None."""
     store = authority.runner.session_store
-    with store._lock:
+    with routing_lock(store):
         entry = store._entry_locked(route)
     if (entry is None or entry.origin is None or entry.session_key != route
             or authority.logical_owner(entry.session_id) != sid):
@@ -72,7 +72,7 @@ def _row_source(row, platform, profile):
 def _names_another_conversation(authority, sid, route):
     """The lane's current routing entry names a conversation other than *sid* (``/new``, reset)."""
     store = authority.runner.session_store
-    with store._lock:
+    with routing_lock(store):
         entry = store._entry_locked(route)
     return entry is not None and authority.logical_owner(entry.session_id) != sid
 

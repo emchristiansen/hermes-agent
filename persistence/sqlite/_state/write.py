@@ -5,6 +5,7 @@ import sqlite3
 import sys
 import threading
 import time
+from persistence.core.writer_activity import record_writer
 
 logger = logging.getLogger("hermes_state")
 
@@ -13,7 +14,6 @@ logger = logging.getLogger("hermes_state")
 _OWNER_LOG_INTERVAL_S = 30.0
 _owner_log_lock = threading.Lock()
 _owner_logged_at: dict[str, float] = {}
-
 
 class WriterMutexTimeout(sqlite3.OperationalError):
     """The local writer is busy, not a damaged database or a provider failure.
@@ -56,11 +56,26 @@ def _describe_code(code) -> str:
 
 def describe_site(site) -> str:
     """``module:qualname`` of the recorded caller (and callback): code locations, never arguments."""
+    if isinstance(site, str):
+        return site or "?"
     if not isinstance(site, tuple):
         return "?"
     caller, callback = site
     parts = [_describe_code(code) for code in (caller, callback) if code is not None]
     return " -> ".join(parts) or "?"
+
+
+@contextmanager
+def track_writer_mutex(lock, *, db=None, site=None):
+    """Acquire ``lock`` (unbounded) and register the holder in ``db._writer_owner`` and the
+    in-process active-writer registry so reads served on the writer connection, WAL checkpoints,
+    and maintenance are visible to both lock-contention logs and the liveness watchdog."""
+    lock.acquire()
+    try:
+        with _record_writer(lock, db, site):
+            yield
+    finally:
+        lock.release()
 
 
 @contextmanager
@@ -76,14 +91,27 @@ def writer_mutex_until(lock, deadline, *, db=None, site=None):
         raise WriterMutexTimeout(
             "database is locked (in-process state.db writer mutex exceeded write patience)"
         )
-    if db is not None:
-        db._writer_owner = (threading.current_thread().name, site, time.monotonic())
     try:
-        yield
+        with _record_writer(lock, db, site):
+            yield
+    finally:
+        lock.release()
+
+
+@contextmanager
+def _record_writer(lock, db, site):
+    acquired_at = time.monotonic()
+    thread = threading.current_thread()
+    path = getattr(db, "db_path", "state.db")
+    db_name = getattr(path, "name", str(path))
+    if db is not None:
+        db._writer_owner = (thread.name, site, acquired_at)
+    try:
+        with record_writer(lock, thread.name, db_name, describe_site(site), acquired_at):
+            yield
     finally:
         if db is not None:
             db._writer_owner = None
-        lock.release()
 
 
 def _log_writer_owner(db, waiter_site) -> None:

@@ -1687,6 +1687,7 @@ def _enter_fts_fail_open(
     ``_WRITE_PATIENCE_S``), like ``_execute_write``: the writer connection's busy
     timeout is only 1 s, and the usual holder is a sibling writer detaching the
     same corrupt index — giving up after 1 s cost that turn's canonical write."""
+    from persistence.sqlite._state.write import track_writer_mutex
     if not holder._fts_enabled or not _is_fts_write_corruption_error(exc):
         return False
     if patience_s is None:
@@ -1698,7 +1699,7 @@ def _enter_fts_fail_open(
         # lock, and nothing may be committed on a quarantined handle.
         holder._raise_if_db_corrupt(storage=True)
         try:
-            with holder._lock:
+            with track_writer_mutex(holder._lock, db=holder, site="_enter_fts_fail_open"):
                 holder._raise_if_db_replaced()
                 if holder._conn is None:
                     holder._reopen_after_close_locked(context="write")

@@ -152,6 +152,15 @@ def test_a_blocked_loop_on_a_quiet_host_is_killed_after_its_strikes(monkeypatch)
     assert exits == [(75, 3)]
 
 
+def test_stuck_writer_exhausts_its_grace_before_restarting(monkeypatch):
+    from gateway.shutdown_watchdog import DEFAULT_LOOP_WATCHDOG_WRITER_BUSY_MAX_MISSES
+
+    monkeypatch.setattr("gateway.shutdown_watchdog.writer_status", lambda: (1, True))
+    misses = DEFAULT_LOOP_WATCHDOG_WRITER_BUSY_MAX_MISSES + 3
+    exits, _ = _run(monkeypatch, _ScriptedMeter([]), probes=misses + 1, max_strikes=3)
+    assert exits == [(75, misses)]
+
+
 def test_a_host_stall_between_strikes_neither_counts_nor_clears_them(monkeypatch):
     meter = _ScriptedMeter([(0.0, 0.0), (1.0, 0.0), (1.0, 0.0), (0.0, 0.0)])
     exits, _ = _run(monkeypatch, meter, probes=20, max_strikes=2)

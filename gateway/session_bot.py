@@ -15,7 +15,7 @@ from agent.turn_author import parse_turn_author
 from gateway.session_contract import SessionActor, SessionRef
 from gateway.config import Platform
 from gateway.platforms.event import MessageEvent
-from gateway.session_persistence import authority_persistence, owner_rule
+from gateway.session_persistence import routing_lock, authority_persistence, owner_rule
 from persistence.authority.vocabulary import STEERING
 from persistence.core.errors import AuthorityRefusal
 from tools.bot_failure_reasons import HELD_NOT_SENT, UNKNOWN
@@ -223,12 +223,12 @@ async def _target(authority, actor):
         target = store.sessions.get(store.lineage.tip(row.session_id))
         if target is None:
             raise AuthorityRefusal('not_found')
-        from gateway.session_local_migration import resolve_local_target
+        from gateway.session_local_migration import resolve_local_target_async
         from gateway.session_route_recovery import handed_off_ref
         # A Bot Chat handed off to a messaging lane stays the bot's chat there: delivery follows it.
         ref = lane = handed_off_ref(authority, target.session_id)
         if ref is None:
-            ref = resolve_local_target(authority, actor, target.session_id)
+            ref = await resolve_local_target_async(authority, actor, target.session_id)
     authority.authorize(actor, ref, 'session:submit')
     live = authority.sessions[ref.session_id]
     entry = authority.runner.session_store.lookup_by_session_key(live.route)
@@ -288,7 +288,7 @@ def release_superseded_bot_chat(persistence, store, route, session_id):
     if (row is None or row.title != 'Bot Chat' or row.created_source not in LEGACY_LOCAL_SOURCES
             or _messaging_platform(row.source) is None):
         return
-    with store._lock:
+    with routing_lock(store):
         entry = store._entry_locked(route)
     if entry is None or (persistence.lineage.lineage(entry.session_id) or [entry.session_id])[0] == root:
         return  # the lane still holds it

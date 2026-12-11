@@ -97,7 +97,9 @@ async def run_task(connection, params):
     if not connection.native_owner or 'session:create' not in connection.actor.capabilities:
         raise AuthorityRefusal('permission_denied')
     from gateway.run import _load_gateway_config
-    from gateway.session_local import create_local_session
+    from gateway.session_local import commit_local_session, stage_local_session
+    from gateway.session_runtime_workers import tracked_write
+    from gateway.session_local_recovery import restore_local_session
     from gateway.session_contract import Submission
     from persistence.authority.bindings import local_session_id
     from gateway.session_persistence import authority_persistence
@@ -113,21 +115,30 @@ async def run_task(connection, params):
     # task closes. Retry checks the saved claim, never reinterprets updated cards.
     request_id = 'kanban:' + json.dumps([params.get('board'), params.get('task_id'), params.get('run_id')], separators=(',', ':'))
     sid = local_session_id(authority.profile_id, connection.actor.subject, request_id)
-    saved = store.bindings.receipt(sid) if store.sessions.get(sid) is not None else None
+    def saved_claim():
+        return store.bindings.receipt(sid) if store.sessions.get(sid) is not None else None
+
+    saved = await asyncio.to_thread(saved_claim)
     if saved is not None:
         policy = restore_policy(saved.policy)
         context = json.loads(policy.kanban_json or '{}')
         if (not connection.native_owner or set(params) not in ({'board', 'task_id', 'run_id', 'claim_lock'}, {'board', 'task_id', 'run_id', 'claim_lock', 'db'})
                 or any(params[k] != context.get(k) for k in params)):
             raise AuthorityRefusal('permission_denied')
-        from gateway.session_local_recovery import restore_local_session
         ref = restore_local_session(authority, sid)
     else:
         from hermes_cli.kanban_db_provider_wall import route_inputs
-        captured = route_inputs(authority.profile_id)  # before the config read it vouches for
-        policy, private = build_kanban_policy(connection, params, _load_gateway_config(), route_inputs=captured)
-        ref = create_local_session(authority, connection.actor, {'request_id': request_id},
+        def read_policy():
+            captured = route_inputs(authority.profile_id)
+            return build_kanban_policy(connection, params, _load_gateway_config(), route_inputs=captured)
+
+        policy, private = await asyncio.to_thread(read_policy)
+        ref = stage_local_session(authority, connection.actor, {'request_id': request_id},
                                    trusted_policy=policy, trusted_secrets=private)
+        if isinstance(ref, dict):
+            receipt = ref
+            await tracked_write(authority, lambda: commit_local_session(store, epoch=authority.epoch, receipt=receipt))
+            ref = restore_local_session(authority, receipt['session_id'])
     from hermes_cli.kanban_db_connect import connect_closing
     from hermes_cli import kanban_db as kb
     import os
@@ -177,7 +188,6 @@ async def run_task(connection, params):
         with claim_guard():
             pass
 
-    from gateway.session_runtime_workers import tracked_write
     note = None
     if 'continues' in context:
         # Before admission: every admitted attempt that asked to continue has its record, and the
