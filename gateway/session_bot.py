@@ -658,7 +658,7 @@ async def _maybe_retry(authority, home, path, record):
     record.update(status='queued', reply='')
     await write_receipt(home, record)
     try:
-        receipt = await authority.admit_automation(authority.runner._adapter_for_source(live.source), event, identity)
+        await authority.admit_automation(authority.runner._adapter_for_source(live.source), event, identity)
     except AuthorityRefusal as exc:
         if exc.reason != 'queue_full':
             raise
@@ -666,9 +666,7 @@ async def _maybe_retry(authority, home, path, record):
         # delivery performs the same derived retry once the FIFO has room.
         record.update(status='claimed', reply='')
         return
-    record.update(await asyncio.to_thread(_result, authority, record))
-    if record['status'] in {'queued', 'claimed'}:
-        _watch_reply(authority, home, record['delivery_id'], receipt.admission_id)
+    await _project_and_watch(authority, home, record)
     await write_receipt(home, record)
     remember_receipt(authority, home, record)
 
@@ -699,9 +697,7 @@ async def refresh_receipt(authority, home, key):
         root, record = await read_receipt(home, key)
         if record is None:
             return
-        record.update(await asyncio.to_thread(_result, authority, record))
-        if record['status'] in {'queued', 'claimed'}:
-            _watch_reply(authority, home, key, record.get('retry_admission_id') or record['admission_id'])
+        await _project_and_watch(authority, home, record)
         await _maybe_retry(authority, home, root / f'{key}.json', record)
         await write_receipt(home, record)
         remember_receipt(authority, home, record)
@@ -787,10 +783,7 @@ async def recover_bot_deliveries(authority):
                 # ``_admission_at`` scans per receipt that made startup quadratic in the mailbox.
                 continue
             try:
-                record.update(await asyncio.to_thread(_result, authority, record))
-                if record['status'] in {'queued', 'claimed'}:
-                    _watch_reply(authority, home, record['delivery_id'],
-                                 record.get('retry_admission_id') or record['admission_id'])
+                await _project_and_watch(authority, home, record)
                 if record['status'] not in {'queued', 'claimed'}:
                     await _maybe_retry(authority, home, path, record)
             except AuthorityRefusal as exc:
@@ -808,6 +801,24 @@ async def recover_bot_deliveries(authority):
         actor = SessionActor(target.user_id, authority.profile_id,
                           frozenset({'session:submit', 'session:read'}), 'bot-owner-recovery')
         await _migrate(authority, actor, home, root)
+
+
+async def _project_and_watch(authority, home, record):
+    """Register against the same pending state the worker observed."""
+    sid = record['session_id']
+    while True:
+        live = authority.sessions.get(sid)
+        sequence = live.event_stream.sequence if live is not None else None
+        result = await asyncio.to_thread(_result, authority, record)
+        if result['status'] not in {'queued', 'claimed'}:
+            break
+        # Settlement publishes before releasing waiters.
+        # If it overtook the read, a new waiter could miss its only wakeup.
+        if authority.sessions.get(sid) is not live or (live is not None and live.event_stream.sequence != sequence):
+            continue
+        _watch_reply(authority, home, record['delivery_id'], result.get('retry_admission_id') or result['admission_id'])
+        break
+    record.update(result)
 
 
 def _watch_reply(authority, home, key, admission_id):
@@ -1041,9 +1052,7 @@ async def _admit(authority, actor, home, root, key, message, ref, live, entry, a
             await refuse_pin(home, key)
         raise
     record.update(status='canonical', admission_id=receipt.admission_id)
-    record.update(await asyncio.to_thread(_result, authority, record))
-    if record['status'] in {'queued', 'claimed'}:
-        _watch_reply(authority, home, key, receipt.admission_id)
+    await _project_and_watch(authority, home, record)
     if record['status'] not in {'queued', 'claimed'}:
         await _maybe_retry(authority, home, path, record)
     return await _publish_result(authority, home, record)
