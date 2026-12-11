@@ -144,34 +144,52 @@ def _route_authority(runner, store, route):
 
 
 def watch_routes(runner, store) -> None:
-    """Wire *store*'s route announcements to the owning authority's ``name_lane``. A store write off
-    the owner loop (a worker thread) hands the move to the loop, ahead of the writer's own resumption,
-    so nothing on the loop sees the new route before the conversation it replaced has left it."""
+    """Publish live lane changes on their owner loop after resolving durable lineage."""
     loop = asyncio.get_running_loop()
 
     def route_named(route, session_id, origin):
         authority = _route_authority(runner, store, route)
-        if authority is None or origin is None:
+        if authority is None or origin is None or loop.is_closed():
             return
 
-        def name():
-            # Writers announce outside the store lock, so announcements can land out of order: one
-            # the store has since moved past (a worker's /resume overtaken by a /new) would hand the
-            # chat back a conversation it left; the newer write announces itself. Compared by logical
-            # owner: a compression repoint since (unannounced) is still the same conversation.
+        def resolve():
             current = store.lookup_by_session_key(route)
+            if current is None:
+                return None
+            physical = current.session_id
             owner = authority.logical_owner(session_id)
-            if current is None or authority.logical_owner(current.session_id) != owner:
+            if physical == session_id or authority.logical_owner(physical) == owner:
+                return physical, owner
+            return None
+
+        def publish(resolved):
+            if resolved is None:
                 return
-            authority.name_lane(route, owner, origin)
+            physical, owner = resolved
+            if store.cached_session_id(route) == physical:
+                authority.name_lane(route, owner, origin)
+            else:
+                # Compression may have advanced the physical target without announcing a new owner.
+                reconcile()
+
+        async def resolve_on_worker():
+            publish(await asyncio.to_thread(resolve))
+
+        def reconcile():
+            from gateway.session_runtime_workers import track_mutation
+            track_mutation(authority, resolve_on_worker())
+
         try:
             on_loop = asyncio.get_running_loop() is loop
         except RuntimeError:
             on_loop = False
-        if on_loop:
-            name()
-        elif not loop.is_closed():
-            loop.call_soon_threadsafe(name)
+        if not on_loop:
+            # Queue publication before the writer returns to its awaiting coroutine.
+            loop.call_soon_threadsafe(publish, resolve())
+        elif session_id in authority.sessions and store.cached_session_id(route) == session_id:
+            authority.name_lane(route, session_id, origin)
+        else:
+            reconcile()
     store.route_named = route_named
 
 

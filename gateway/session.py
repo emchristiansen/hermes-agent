@@ -1468,6 +1468,11 @@ class SessionStore(
         with routing_lock(self):
             return self._entry_locked(session_key)
 
+    def cached_session_id(self, session_key: str) -> Optional[str]:
+        """Sample the already-published route without locking or loading the index."""
+        entry = self._entries.get(session_key)
+        return entry.session_id if entry else None
+
     def peek_session_id(self, session_key: str) -> Optional[str]:
         """Lock-held accessor for the key -> session_id mapping (None if unknown)."""
         if not session_key:

@@ -97,3 +97,50 @@ async def test_successful_delivery_and_unsettled_recovery_serve_callbacks(bot, m
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_new_route_wins_while_previous_lineage_read_is_held(monkeypatch):
+    from gateway.session_detached import watch_routes
+    from tests.fixtures.storage_seed import seed_session
+
+    async with settled_before_finalizer() as (_, _, _, runner, authority, row):
+        old = row['target_session_id']
+        new = old + '-new'
+        store = runner.session_store
+        entry = store.lookup_by_session_id(old)
+        route = entry.session_key
+        seed_session(authority.persistence, new, 'webhook')
+        authority.sessions.pop(old, None)
+        loop = asyncio.get_running_loop()
+        entered = asyncio.Event()
+        release = threading.Event()
+        lineage = authority.persistence.lineage
+        lookup = type(lineage).lineage
+        published = []
+        owner_thread = threading.get_ident()
+
+        def held(repo, sid):
+            if sid == old:
+                loop.call_soon_threadsafe(entered.set)
+                assert threading.get_ident() != owner_thread
+                assert release.wait(60)
+            return lookup(repo, sid)
+
+        def publish(key, owner, origin):
+            assert threading.get_ident() == owner_thread
+            published.append((key, owner))
+
+        monkeypatch.setattr(type(lineage), 'lineage', held)
+        monkeypatch.setattr(authority, 'name_lane', publish)
+        watch_routes(runner, store)
+        store.route_named(route, old, entry.origin)
+        try:
+            await asyncio.wait_for(entered.wait(), 60)
+            assert await asyncio.to_thread(store.switch_session, route, new)
+            assert published == [(route, new)]
+        finally:
+            release.set()
+            while tasks := list(getattr(authority, '_mutation_tasks', ())):
+                await asyncio.gather(*tasks)
+        assert published == [(route, new)]
