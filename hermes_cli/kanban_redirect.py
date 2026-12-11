@@ -80,22 +80,17 @@ def _local_owner_home_from_db(raw_db: str) -> Path | None:
     from hermes_cli.profiles import profile_root_for_env_home
     from hermes_constants import (
         get_default_hermes_root,
-        named_profile_is_deleted,
         named_profile_is_live,
     )
     root = profile_root_for_env_home(os.environ.get("HERMES_HOME", ""), get_default_hermes_root()).resolve()
-    if resolved == root:
-        return resolved
-    profiles_dir = (root / "profiles").resolve()
-    if resolved.parent == profiles_dir:
-        return None if named_profile_is_deleted(resolved) else resolved
-    if named_profile_is_live(resolved):
-        return resolved
-    if db_path.suffix == ".db" and db_path.is_file():
-        return resolved
-    if (resolved / "gateway.lock").exists():
-        return resolved
-    return None
+    if resolved.parent == (root / "profiles").resolve():
+        return resolved if named_profile_is_live(resolved) else None
+
+    from persistence_assembly import profile_scope, store_location
+    store = store_location(profile_scope(home=resolved))
+    if store is None:
+        return resolved if db_path == resolved else None
+    return resolved if db_path == store and store.is_file() else None
 
 
 def _resolve_owner_home(conn: sqlite3.Connection, task, task_id: str, run_id: int) -> Path | None:
@@ -204,7 +199,7 @@ def cmd_redirect(args: argparse.Namespace) -> int:
         return 3
     board = kb.get_current_board()
     run_id = args.run
-    db_path = kb.kanban_db_path(board=board)
+    db_path = kb.kanban_db_path()
     if not db_path.is_file():
         _print({"status": "refused", "stage": "discovery", "reason": "not_found"})
         return 3

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+from contextlib import nullcontext
 import json
 import os
 from pathlib import Path
@@ -374,18 +375,45 @@ def test_steer_refuses_nonlocal_admission_marker_without_starting_or_dialing(tmp
     assert owner.rpc_calls == []
 
 
-def test_steer_refuses_unrelated_existing_dir_marker_without_profile_identity(tmp_path, monkeypatch, capsys):
-    unrelated = tmp_path / "unrelated-dir"
-    unrelated.mkdir()
-    task_id, run_id, _caller_home, target_home = _setup_board(
-        tmp_path, monkeypatch, admit=True, admit_db=str(unrelated / "state.db"),
-    )
-    assert target_home is not None
-    with _IsolatedOwnerServer(target_home) as owner:
-        rc = cmd_redirect(_args(task_id, run_id=run_id))
-    out = json.loads(capsys.readouterr().out)
-    assert rc == 3 and out == {"status": "refused", "stage": "discovery", "reason": "not_found"}
-    assert owner.ticket_requests == []
+@pytest.mark.parametrize(("marker", "existing_file"), [
+    ("unrelated/state.db", False),
+    ("unrelated/analytics.db", True),
+    ("hermes/profiles/ghost/state.db", False),
+])
+def test_steer_refuses_invalid_owner_before_socket_probe(tmp_path, monkeypatch, capsys, marker, existing_file):
+    db = tmp_path / marker
+    db.parent.mkdir(parents=True)
+    if existing_file:
+        db.touch()
+    task_id, run_id, _, _ = _setup_board(tmp_path, monkeypatch, admit_db=str(db))
+    monkeypatch.setattr(gr, "discover_gateway_endpoint", lambda home: pytest.fail(f"unexpected probe of {home}"))
+    rc = cmd_redirect(_args(task_id, run_id=run_id))
+    assert rc == 3
+    assert json.loads(capsys.readouterr().out) == {"status": "refused", "stage": "discovery", "reason": "not_found"}
+
+
+@pytest.mark.parametrize("scoped", [False, True])
+def test_steer_opens_selected_board_readonly(tmp_path, monkeypatch, scoped):
+    _setup_board(tmp_path, monkeypatch)
+    board_db = kb.kanban_db_path(board="theseus-active")
+    pinned_db = tmp_path / "pinned.db"
+    pinned_db.touch()
+    monkeypatch.setenv("HERMES_KANBAN_DB", str(pinned_db))
+    monkeypatch.delenv("HERMES_KANBAN_TASK", raising=False)
+    monkeypatch.delenv("HERMES_DELEGATED_CHILD_CONTEXT", raising=False)
+    opened = []
+    connect = sqlite3.connect
+
+    def record_open(database, **kwargs):
+        opened.append((database, kwargs))
+        return connect(database, **kwargs)
+
+    monkeypatch.setattr(sqlite3, "connect", record_open)
+    with kb.scoped_current_board("theseus-active") if scoped else nullcontext():
+        rc = cmd_redirect(_args("missing-task"))
+    assert rc == 3
+    expected = board_db if scoped else pinned_db
+    assert opened == [(expected.as_uri() + "?mode=ro", {"uri": True})]
 
 
 def test_steer_refuses_absent_board_with_explicit_run_without_starting_gateway(tmp_path, monkeypatch, capsys):
