@@ -287,7 +287,7 @@ def _legacy_retry_payload(runner, message_id, payload):
         if entry is not None:
             legacy = deepcopy(payload)
             legacy['native_text_v1'].pop('provenance')
-            for row in authority_persistence(authority).admissions.list(session_id=entry.session_id, pending_only=False):
+            for row in authority_persistence(authority).admissions.list(session_id=authority.logical_owner(entry.session_id), pending_only=False):
                 if row.request_id == message_id and row.payload == legacy:
                     return legacy
     return payload
@@ -353,8 +353,26 @@ async def check_native_route(runner, payload, session_id, available_source, adap
     if (store._generate_session_key(event.source) != route
             or store._generate_session_key(available_source) != route):
         raise AuthorityRefusal('admission_conflict')
-    entry = await asyncio.to_thread(store.lookup_by_session_key, route)
-    if entry is None or entry.session_id != session_id:
+    from gateway.session_persistence import same_compression_owner
+    from gateway.session_route_retry import RouteAdvanced, read_stable_route
+
+    def read_target():
+        entry = store.lookup_by_session_key(route)
+        if entry is None:
+            return None, False
+        target = entry.session_id
+        if target == session_id:
+            return target, True
+        persistence = store._persistence_for_key(route)
+        return target, persistence is not None and same_compression_owner(persistence, target, session_id)
+
+    async def check_target():
+        target, owned = await asyncio.to_thread(read_target)
+        if store.cached_session_id(route) != target:
+            raise RouteAdvanced()
+        return owned
+
+    if not await read_stable_route(check_target):
         raise AuthorityRefusal('admission_conflict')
     if adapter is None or runner._adapter_for_source(event.source) is not adapter:
         raise AuthorityRefusal('not_found')

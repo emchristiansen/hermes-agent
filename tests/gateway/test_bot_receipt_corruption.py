@@ -138,7 +138,7 @@ async def test_legacy_migration_skips_structurally_corrupt_neighbor(monkeypatch,
         _write(root / f"{damaged_key}.json", {"owner": {}})
 
         authority = SimpleNamespace(
-            persistence=SimpleNamespace(lineage=SimpleNamespace(tip=lambda session_id: "tip")),
+            persistence=SimpleNamespace(lineage=SimpleNamespace(lineage=lambda session_id: ("legacy-session", "tip"))),
         )
         ref = SimpleNamespace(session_id="tip")
         live = object()

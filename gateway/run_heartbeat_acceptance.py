@@ -16,14 +16,14 @@ async def resolve_heartbeat_owner(runner, event, entry):
         return True
     resolved = entry.session_id
     if resolved != expected:
-        def compression_tip():
+        def owns_target():
+            from gateway.session_persistence import same_compression_owner
             from persistence.core.errors import StoreUnavailable
             if (store := runner.session_store._persistence_for_key(entry.session_key)) is None:
                 raise StoreUnavailable(f"no storage handle for {entry.session_key}")
-            return store.lineage.tip(expected)
+            return same_compression_owner(store, expected, resolved)
 
-        tip = await runner._run_in_executor_with_context(compression_tip)
-        if tip != resolved:
+        if not await runner._run_in_executor_with_context(owns_target):
             return False
     # Keep a value, not the mutable routing entry: preparation and hooks can yield
     # to /new or /stop before the agent runner starts.

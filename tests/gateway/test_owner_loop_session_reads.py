@@ -423,3 +423,104 @@ async def test_exhausted_route_reads_leave_a_zero_row_delivery_retryable(bot, mo
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_same_pinned_delivery_after_compression_retry_exhaustion(bot, monkeypatch):
+    from gateway import session_automation, session_local_recovery
+    from gateway.session_bot import _target
+    from tests.gateway.test_local_resume_compression_child import _compress
+
+    authority = bot.authority
+    ref, live, entry = await _target(authority, bot.owner)
+    params = dict(profile="default", id="f" * 32, message="hello", session_id=entry.session_id)
+    conn = SimpleNamespace(authority=authority, actor=bot.owner)
+    monkeypatch.setattr(authority, "_schedule", lambda ref: None)
+    loop = asyncio.get_running_loop()
+    barriers = asyncio.Queue()
+    prepare = session_local_recovery.prepare_local_session
+    snapshot = session_automation.snapshot_local_automation
+    releases = []
+
+    def hold_after_prepare(*args, **kwargs):
+        result = prepare(*args, **kwargs)
+        release = threading.Event()
+        releases.append(release)
+        loop.call_soon_threadsafe(barriers.put_nowait, (result[3].session_id, release))
+        assert release.wait(60)
+        return result
+
+    async def hold_snapshot(*args, **kwargs):
+        monkeypatch.setattr(session_local_recovery, "prepare_local_session", hold_after_prepare)
+        return await snapshot(*args, **kwargs)
+
+    monkeypatch.setattr(session_automation, "snapshot_local_automation", hold_snapshot)
+    first = asyncio.create_task(deliver(conn, params))
+    try:
+        for index in range(3):
+            barrier = asyncio.create_task(barriers.get())
+            done, _ = await asyncio.wait((first, barrier), timeout=60, return_when=asyncio.FIRST_COMPLETED)
+            if first in done:
+                barrier.cancel()
+                await asyncio.gather(barrier, return_exceptions=True)
+                break
+            assert barrier in done
+            parent, release = barrier.result()
+            child = f"reader-child-{index}"
+            _compress(authority.persistence, parent, child, authority.persistence.sessions.get(parent).source)
+            assert authority.runner.session_store.advance_compression_session(live.route, parent, child)
+            release.set()
+        with pytest.raises(AuthorityRefusal) as exhausted:
+            await first
+        assert exhausted.value.reason == "session_busy"
+        assert not authority.persistence.admissions.list(session_id=ref.session_id, pending_only=False)
+        monkeypatch.setattr(session_local_recovery, "prepare_local_session", prepare)
+        monkeypatch.setattr(session_automation, "snapshot_local_automation", snapshot)
+        accepted = await deliver(conn, params)
+        replay = await deliver(conn, params)
+        assert accepted["admission_id"] == replay["admission_id"]
+        rows = authority.persistence.admissions.list(session_id=ref.session_id, pending_only=False)
+        assert [row.admission_id for row in rows] == [accepted["admission_id"]]
+        assert rows[0].payload["local_automation_v1"]["target"] == child
+    finally:
+        for release in releases:
+            release.set()
+        await asyncio.gather(first, return_exceptions=True)
+        tasks = list(getattr(authority, "_bot_receipt_tasks", ()))
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_bot_pin_can_name_a_child_before_the_route_publishes_it(bot, monkeypatch):
+    from gateway import session_bot
+    from tests.gateway.test_local_resume_compression_child import _compress
+
+    authority = bot.authority
+    ref, live, _ = await session_bot._target(authority, bot.owner)
+    monkeypatch.setattr(authority, '_schedule', lambda ref: None)
+    target = session_bot._target
+    child = 'pin-before-route'
+
+    async def publish_child(*args):
+        resolved = await target(*args)
+        db = authority.persistence
+        _compress(db, ref.session_id, child, db.sessions.get(ref.session_id).source)
+        assert authority.runner.session_store.cached_session_id(live.route) == ref.session_id
+        return resolved
+
+    conn = SimpleNamespace(authority=authority, actor=bot.owner)
+    params = dict(profile='default', id='c' * 32, message='hello', session_id=child)
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(session_bot, '_target', publish_child)
+            answer = await deliver(conn, params)
+        assert (await deliver(conn, params))['admission_id'] == answer['admission_id']
+        rows = authority.persistence.admissions.list(session_id=ref.session_id, pending_only=False)
+        assert [row.admission_id for row in rows] == [answer['admission_id']]
+    finally:
+        tasks = list(getattr(authority, '_bot_receipt_tasks', ()))
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)

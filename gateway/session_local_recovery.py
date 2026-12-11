@@ -8,7 +8,7 @@ from gateway.config import Platform
 from gateway.session import SessionEntry, SessionSource
 from gateway.session_contract import SessionRef
 from gateway.session_route_retry import RouteAdvanced, read_stable_route
-from gateway.session_persistence import routing_lock, authority_persistence
+from gateway.session_persistence import routing_lock, authority_persistence, same_compression_owner
 from persistence.authority.bindings import local_session_id
 from persistence.core.errors import AuthorityRefusal
 
@@ -222,8 +222,8 @@ async def restore_local_session_once(authority, sid, prior):
         with routing_lock(store):
             store._ensure_loaded_locked()
             snapshot = _route_snapshot(store, route)
-        if (snapshot and snapshot[0] != entry.session_id
-                and snapshot[0] in authority_persistence(authority).lineage.chain(entry.session_id)):
+        if (snapshot and snapshot[0] != entry.session_id and snapshot[0] not in receipt.get('lineage', [sid])
+                and same_compression_owner(authority_persistence(authority), snapshot[0], entry.session_id)):
             raise RouteAdvanced()
         stray = bool(snapshot and snapshot[0] != entry.session_id
                      and _stray_route_target(authority, receipt, snapshot[0]))
@@ -263,7 +263,7 @@ def publish_local_session(authority, sid, prepared, *, route_proof=None):
             if route_proof is None:
                 store._ensure_loaded_locked()
             current = store._entries.get(route)
-            if current is not None and current.session_id != target:
+            if current is not None and current.session_id != target and current.session_id not in receipt.get('lineage', [sid]):
                 if not (_stray_route_target(authority, receipt, current.session_id)
                         if route_proof is None else route_proof[1]):
                     raise AuthorityRefusal('admission_conflict')

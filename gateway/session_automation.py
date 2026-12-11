@@ -14,7 +14,7 @@ from gateway.config import Platform
 from gateway.platforms.event import MessageEvent, MessageType
 from gateway.session_contract import SessionRef
 from gateway.run_notifications_offload import owned_offload
-from gateway.session_persistence import authority_persistence
+from gateway.session_persistence import authority_persistence, compression_owner, same_compression_owner
 from persistence.authority.admissions import GateRefusal
 from gateway.session_route_retry import DifferentRouteOwner, RouteAdvanced, read_stable_route
 from persistence.core.errors import AuthorityRefusal
@@ -351,7 +351,7 @@ def _owned_by(store, session_id, current):
     Likewise a session closed at a user boundary (/new, a resume away) leads nowhere."""
     from gateway.run import _USER_BOUNDARY_END_REASONS
     lineage = [session_id]
-    while lineage[-1] != current and store.lineage.tip(lineage[-1]) != current:
+    while not same_compression_owner(store, lineage[-1], current):
         row = store.sessions.get(lineage[-1])
         parent = store.sessions.get_model_config_value(lineage[-1], '_delegate_from')
         if (row is not None and row.ended_at and row.end_reason in _USER_BOUNDARY_END_REASONS) or parent in (None, *lineage):
@@ -360,7 +360,7 @@ def _owned_by(store, session_id, current):
     return True
 
 
-async def _owner(runner, event, authority):
+async def _owner(runner, event, authority, identity):
     from gateway.session_detached import detached_live, detached_route_of, route_entry_async
     route = event.metadata.get('gateway_session_key') or runner.session_store._generate_session_key(event.source)
     entry = await route_entry_async(authority, route)
@@ -378,11 +378,13 @@ async def _owner(runner, event, authority):
 
         def read_ownership():
             store = authority_persistence(authority)
-            if _owned_by(store, expected, target):
+            # Bot Chat pins belong to one conversation; a process completion can also name a delegate.
+            owns = same_compression_owner if identity.startswith('bot:') else _owned_by
+            if owns(store, expected, target):
                 return None
-            pinned_lineage = store.lineage.lineage(expected)
-            current_lineage = store.lineage.lineage(target)
-            if pinned_lineage and current_lineage and pinned_lineage[0] != current_lineage[0]:
+            pinned_owner = compression_owner(store, expected)
+            current_owner = compression_owner(store, target)
+            if pinned_owner and current_owner and pinned_owner != current_owner:
                 return DifferentRouteOwner()
             return AuthorityRefusal('admission_conflict')
 
@@ -552,7 +554,7 @@ def wake_route_envelope(authority, entry, requester_user_id=None):
 
 async def snapshot_automation(authority, adapter, event, identity):
     if (not event.internal or event.message_type != MessageType.TEXT or event.is_command()
-            or not isinstance(event.text, str) or not identity
+            or not isinstance(event.text, str) or not isinstance(identity, str) or not identity
             or event.media_urls or event.prompt_response or event.source.platform == Platform.API_SERVER
             or set(event.metadata) - _AUTOMATION_METADATA):
         raise AuthorityRefusal('invalid_params')
@@ -563,7 +565,7 @@ async def snapshot_automation(authority, adapter, event, identity):
 
 async def _snapshot_route(authority, adapter, event, identity, notification):
     runner = authority.runner
-    entry = await _owner(runner, event, authority)
+    entry = await _owner(runner, event, authority, identity)
     from gateway.session_detached import detached_route_of
     if event.source.platform == Platform.LOCAL or detached_route_of(event.source):
         return await snapshot_local_automation(authority, adapter, event, identity, entry)
@@ -656,12 +658,15 @@ async def check_automation_route(runner, payload, session_id, available_source, 
 
 async def _check_automation_target(authority, event, envelope, session_id, available_source, adapter):
     runner = authority.runner
-    entry = await _owner(runner, event, authority)
+    identity = envelope['automation'].get('identity')
+    if not isinstance(identity, str) or not identity:
+        raise AuthorityRefusal('admission_conflict')
+    entry = await _owner(runner, event, authority, identity)
     target = entry.session_id
 
     def read_owner():
         # A queued row stays with its owner when the caller's physical target compresses.
-        if target != session_id and authority_persistence(authority).lineage.tip(session_id) != target:
+        if not same_compression_owner(authority_persistence(authority), target, session_id):
             return None
         return authority.logical_owner(target)
 
@@ -745,8 +750,8 @@ def check_local_automation(authority, ref, row, *, route=None):
             or descriptor['identity'] != row['request_id']):
         raise AuthorityRefusal('permission_denied')
     entry = route_entry(authority, route)
-    if (entry is None or entry.suspended or (entry.session_id != descriptor['target']
-            and authority_persistence(authority).lineage.tip(descriptor['target']) != entry.session_id)):
+    if (entry is None or entry.suspended or not same_compression_owner(
+            authority_persistence(authority), entry.session_id, descriptor['target'])):
         raise AuthorityRefusal('admission_conflict')
 
 

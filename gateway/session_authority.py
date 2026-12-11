@@ -21,7 +21,7 @@ from gateway.session_contract import (
 )
 from gateway.session_events import SessionEvents
 from gateway.session_pending_controls import PendingControls
-from gateway.session_persistence import authority_persistence
+from gateway.session_persistence import authority_persistence, compression_owner
 from gateway.session_producer_lifecycle import drop_producer_turn, mark_producer_admission
 from hermes_cli.observability.shared_metrics_busy import busy_row_settled
 from persistence.authority.admissions import GateRefusal
@@ -293,8 +293,7 @@ class SessionAuthority:
         store does not hold (another served profile's, under multiplex) keeps its own id."""
         if not session_id:
             return session_id
-        lineage = authority_persistence(self).lineage.lineage(session_id)
-        return lineage[0] if lineage else session_id
+        return compression_owner(authority_persistence(self), session_id) or session_id
 
     def physical_target(self, ref):
         return authority_persistence(self).lineage.tip(ref.session_id) or ref.session_id
