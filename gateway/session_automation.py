@@ -552,13 +552,17 @@ async def snapshot_automation(authority, adapter, event, identity):
         raise AuthorityRefusal('invalid_params')
     notification = (automation_notification_metadata(event.metadata) | automation_display_metadata(event.metadata)
                     | _tick_metadata(event.metadata))
-    # Retry only the pre-admission read; no delivery has been inserted at this point.
+    return await _read_stable_route(_snapshot_route, authority, adapter, event, identity, notification)
+
+
+async def _read_stable_route(read, *args):
+    """Repeat only a read invalidated by a route advance, before any admission or claim."""
     for delay in (0.01, 0.02):
         try:
-            return await _snapshot_route(authority, adapter, event, identity, notification)
+            return await read(*args)
         except _RouteAdvanced:
             await asyncio.sleep(delay)
-    return await _snapshot_route(authority, adapter, event, identity, notification)
+    return await read(*args)
 
 
 async def _snapshot_route(authority, adapter, event, identity, notification):
@@ -651,10 +655,24 @@ async def check_automation_route(runner, payload, session_id, available_source, 
     authority = active_authority(runner)
     if authority is None:  # a late preflight for a profile this runtime no longer serves
         raise AuthorityRefusal('not_found')
+    return await _read_stable_route(_check_automation_target, authority, event, envelope, session_id, available_source, adapter)
+
+
+async def _check_automation_target(authority, event, envelope, session_id, available_source, adapter):
+    runner = authority.runner
     entry = await _owner(runner, event, authority)
-    owner = await owned_offload(runner, authority.logical_owner, session_id)
-    if (entry.session_id != session_id or runner.session_store.cached_session_id(entry.session_key) != session_id
-            or envelope['automation']['owner'] != owner
+    target = entry.session_id
+
+    def read_owner():
+        # A queued row stays with its owner when the caller's physical target compresses.
+        if target != session_id and authority_persistence(authority).lineage.tip(session_id) != target:
+            return None
+        return authority.logical_owner(target)
+
+    owner = await owned_offload(runner, read_owner)
+    if runner.session_store.cached_session_id(entry.session_key) != target:
+        raise _RouteAdvanced()
+    if (owner is None or envelope['automation']['owner'] != owner
             or runner.session_store._generate_session_key(available_source) != entry.session_key
             or adapter is None or runner._adapter_for_source(event.source) is not adapter):
         raise AuthorityRefusal('admission_conflict')
@@ -675,11 +693,13 @@ async def _local_automation_owner(authority, adapter, event, entry):
     target = entry.session_id
     ref = await restore_local_session_async(authority, event.source.chat_id)
     live = authority.sessions[ref.session_id]
-    if live.route != entry.session_key or authority.runner.session_store.cached_session_id(live.route) != target:
+    if live.route != entry.session_key:
         raise AuthorityRefusal('admission_conflict')
     if (live.source is not event.source or not adapter.authorize_source(event.source)
             or authority.runner._adapter_for_source(live.source) is not adapter):
         raise AuthorityRefusal('permission_denied')
+    if authority.runner.session_store.cached_session_id(live.route) != target:
+        raise _RouteAdvanced()
     return ref, live
 
 

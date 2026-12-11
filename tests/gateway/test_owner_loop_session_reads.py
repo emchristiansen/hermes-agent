@@ -273,3 +273,97 @@ async def test_handed_off_bot_delivery_retries_envelope_after_compression(tmp_pa
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_local_bot_delivery_retries_binding_read_after_compression(bot, monkeypatch):
+    from gateway import session_automation, session_local_recovery
+    from gateway.session_bot import _target
+    from tests.gateway.test_local_resume_compression_child import _compress
+
+    authority = bot.authority
+    ref, live, _ = await _target(authority, bot.owner)
+    monkeypatch.setattr(authority, '_schedule', lambda ref: None)
+    snapshot = session_automation.snapshot_local_automation
+    prepare = session_local_recovery.prepare_local_session
+    loop = asyncio.get_running_loop()
+    entered = asyncio.Event()
+    release = threading.Event()
+
+    def held(*args, **kwargs):
+        loop.call_soon_threadsafe(entered.set)
+        assert release.wait(60)
+        return prepare(*args, **kwargs)
+
+    async def snapshot_with_hold(*args, **kwargs):
+        monkeypatch.setattr(session_local_recovery, 'prepare_local_session', held)
+        return await snapshot(*args, **kwargs)
+
+    monkeypatch.setattr(session_automation, 'snapshot_local_automation', snapshot_with_hold)
+    connection = SimpleNamespace(authority=authority, actor=bot.owner)
+    params = dict(profile='default', id='f' * 32, message='hello')
+    first = asyncio.create_task(deliver(connection, params))
+    try:
+        await asyncio.wait_for(entered.wait(), 60)
+        _compress(authority.persistence, ref.session_id, 'review-child', authority.persistence.sessions.get(ref.session_id).source)
+        assert authority.runner.session_store.advance_compression_session(live.route, ref.session_id, 'review-child')
+        release.set()
+        answer = await first
+        again = await deliver(connection, params)
+        assert answer['status'] == again['status'] == 'queued'
+        assert answer['session_id'] == ref.session_id
+        assert again['admission_id'] == answer['admission_id']
+        rows = authority.persistence.admissions.list(session_id=ref.session_id, pending_only=False)
+        assert [(row.admission_id, row.payload['local_automation_v1']['target']) for row in rows] == [
+            (answer['admission_id'], 'review-child')]
+        assert authority.persistence.admissions.list(session_id='review-child', pending_only=False) == []
+    finally:
+        release.set()
+        await asyncio.gather(first, return_exceptions=True)
+        tasks = list(getattr(authority, '_bot_receipt_tasks', ()))
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('read', ['lineage', 'owner'])
+async def test_queued_wake_rechecks_its_route_after_compression(tmp_path, monkeypatch, read):
+    from gateway import session_automation
+    from gateway.session_envelope import check_native_route
+    from tests.gateway.test_automation_wake_route import _compress, _resumed_delegate_route
+
+    runner, authority, source, key, root = await _resumed_delegate_route(tmp_path, monkeypatch)
+    target = _compress(runner, authority, key, root)
+    event = {'type': 'completion', 'session_id': 'proc', 'started_at': 1, 'session_key': key, 'parent_session_id': target}
+    assert await runner._inject_watch_notification('done', event)
+    row = authority.persistence.admissions.list(session_id=root)[-1]
+    loop = asyncio.get_running_loop()
+    entered = asyncio.Event()
+    release = threading.Event()
+    obj, method = (session_automation, '_owned_by') if read == 'lineage' else (authority, 'logical_owner')
+    original = getattr(obj, method)
+
+    def held(*args):
+        if not release.is_set() and threading.get_ident() != loop_thread:
+            loop.call_soon_threadsafe(entered.set)
+            assert release.wait(60)
+        return original(*args)
+
+    loop_thread = threading.get_ident()
+    monkeypatch.setattr(obj, method, held)
+    adapter = runner._adapter_for_source(source)
+    check = asyncio.create_task(check_native_route(runner, row.payload, target, source, adapter))
+    try:
+        await asyncio.wait_for(entered.wait(), 60)
+        _compress(runner, authority, key, target)
+        release.set()
+        _, route = await check
+        assert route == key
+        assert authority.persistence.admissions.get(admission_id=row.admission_id).status == 'queued'
+        with pytest.raises(AuthorityRefusal, match='admission_conflict'):
+            await check_native_route(runner, row.payload, 'unrelated-session', source, adapter)
+    finally:
+        release.set()
+        await asyncio.gather(check, return_exceptions=True)
+        runner.session_store.close_all_db_handles()
