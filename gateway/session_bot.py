@@ -15,7 +15,7 @@ from agent.turn_author import parse_turn_author
 from gateway.session_contract import SessionActor, SessionRef
 from gateway.config import Platform
 from gateway.platforms.event import MessageEvent
-from gateway.session_persistence import authority_persistence, owner_rule
+from gateway.session_persistence import routing_lock, authority_persistence, owner_rule
 from persistence.authority.vocabulary import STEERING
 from persistence.core.errors import AuthorityRefusal
 from tools.bot_failure_reasons import HELD_NOT_SENT, UNKNOWN
@@ -209,29 +209,32 @@ def _home(authority, actor, profile):
 async def _target(authority, actor):
     ref = lane = None
     store = authority_persistence(authority)
-    row = store.sessions.get_by_title('Bot Chat')
-    if row is None or (displaced := displaceable_bot_chat(authority, row, actor.subject)) is not None:
+    row = await asyncio.to_thread(store.sessions.get_by_title, 'Bot Chat')
+    if row is None or (displaced := await asyncio.to_thread(displaceable_bot_chat, authority, row, actor.subject)) is not None:
         # None: a concurrent delivery created it first. A title held by an API conversation no FIFO
         # can own is moved aside first, under the same lock (MSG-21, #140769).
         ref = await _create_bot_chat(authority, actor, displace=None if row is None else displaced)
-    if ref is None and (row := store.sessions.get_by_title('Bot Chat')) is None:
+    if ref is None and (row := await asyncio.to_thread(store.sessions.get_by_title, 'Bot Chat')) is None:
         # Moved aside since it was read: a lane's /new frees a handed-off Bot Chat's title off the
         # titled-create lock (``release_superseded_bot_chat``). None again: a concurrent delivery minted.
         if (ref := await _create_bot_chat(authority, actor)) is None:
-            row = store.sessions.get_by_title('Bot Chat')
+            row = await asyncio.to_thread(store.sessions.get_by_title, 'Bot Chat')
     if ref is None:
-        target = store.sessions.get(store.lineage.tip(row.session_id))
+        target = await asyncio.to_thread(lambda: store.sessions.get(store.lineage.tip(row.session_id)))
         if target is None:
             raise AuthorityRefusal('not_found')
-        from gateway.session_local_migration import resolve_local_target
+        from gateway.session_local_migration import resolve_local_target_async
         from gateway.session_route_recovery import handed_off_ref
         # A Bot Chat handed off to a messaging lane stays the bot's chat there: delivery follows it.
-        ref = lane = handed_off_ref(authority, target.session_id)
+        ref = lane = await asyncio.to_thread(handed_off_ref, authority, target.session_id)
         if ref is None:
-            ref = resolve_local_target(authority, actor, target.session_id)
+            ref = await resolve_local_target_async(authority, actor, target.session_id)
     authority.authorize(actor, ref, 'session:submit')
     live = authority.sessions[ref.session_id]
-    entry = authority.runner.session_store.lookup_by_session_key(live.route)
+    route = live.route
+    entry = await asyncio.to_thread(authority.runner.session_store.lookup_by_session_key, route)
+    if authority.sessions.get(ref.session_id) is not live or live.route != route:
+        raise AuthorityRefusal('admission_conflict')
     if (live.source.platform != Platform.LOCAL and lane is None) or entry is None:
         raise AuthorityRefusal('admission_conflict')
     return ref, live, entry
@@ -288,7 +291,7 @@ def release_superseded_bot_chat(persistence, store, route, session_id):
     if (row is None or row.title != 'Bot Chat' or row.created_source not in LEGACY_LOCAL_SOURCES
             or _messaging_platform(row.source) is None):
         return
-    with store._lock:
+    with routing_lock(store):
         entry = store._entry_locked(route)
     if entry is None or (persistence.lineage.lineage(entry.session_id) or [entry.session_id])[0] == root:
         return  # the lane still holds it
@@ -373,8 +376,8 @@ async def _create_bot_chat(authority, actor, *, displace=None):
     principal (owner recovery) still gets ``not_found``."""
     if 'session:create' not in actor.capabilities:
         raise AuthorityRefusal('not_found')
-    from gateway.session_local import commit_local_session, stage_local_session, staged_creation_follows
-    from gateway.session_local_recovery import restore_local_session
+    from gateway.session_local import commit_local_session, stage_local_session_async, staged_creation_follows
+    from gateway.session_local_recovery import restore_local_session_async
     from gateway.session_local_title import title_new_session
     from gateway.session_runtime_workers import tracked_write
     store = authority_persistence(authority)
@@ -382,30 +385,30 @@ async def _create_bot_chat(authority, actor, *, displace=None):
     if lock is None:
         lock = authority._titled_create_lock = asyncio.Lock()
     async with lock:
-        held = store.sessions.get_by_title('Bot Chat')
+        held = await asyncio.to_thread(store.sessions.get_by_title, 'Bot Chat')
         if held is not None:
             if (displace is None or held.session_id != displace
-                    or displaceable_bot_chat(authority, held, actor.subject) != displace):
+                    or await asyncio.to_thread(displaceable_bot_chat, authority, held, actor.subject) != displace):
                 return None
             logger.warning("Bot Chat title held by %s, a conversation no FIFO can own: moving it aside", displace)
             # False: the title moved since the check. A lane's ``/new`` frees a handed-off Bot Chat's
             # title from the store's worker thread, outside this lock (``release_superseded_bot_chat``):
             # nobody holds it then, so this delivery mints the replacement.
             if (not await tracked_write(authority, partial(_displace_bot_chat, store, displace))
-                    and store.sessions.get_by_title('Bot Chat') is not None):
+                    and await asyncio.to_thread(store.sessions.get_by_title, 'Bot Chat') is not None):
                 return None
         # The Bot Chat follows its profile whoever mints it (a Bot or cron delivery, a peer DM),
         # the same contract Desktop's create asks for. A later profile change reaches it.
-        request_id = _bot_chat_creation_id(authority, actor)
+        request_id = await asyncio.to_thread(_bot_chat_creation_id, authority, actor)
         params = {'request_id': request_id, 'source': 'cli', 'cwd': str(Path.home()),
                   'follow_profile_config': True}
         # A creation staged by an older build, before this flag, resumes as it was staged.
-        if not staged_creation_follows(authority, actor, request_id):
+        if not await asyncio.to_thread(staged_creation_follows, authority, actor, request_id):
             params.pop('follow_profile_config')
-        ref = stage_local_session(authority, actor, params)
+        ref = await stage_local_session_async(authority, actor, params)
         if isinstance(ref, dict):
             await tracked_write(authority, partial(commit_local_session, store, epoch=authority.epoch, receipt=ref))
-            ref = restore_local_session(authority, ref['session_id'])
+            ref = await restore_local_session_async(authority, ref['session_id'])
         await tracked_write(authority, partial(title_new_session, authority, ref, 'Bot Chat'))
         return ref
 

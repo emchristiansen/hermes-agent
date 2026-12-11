@@ -48,7 +48,7 @@ from persistence.sqlite._state.readpool import (
 from persistence.sqlite._state import holders as _state_holders
 from persistence.sqlite._state import lockguard as _lockguard
 from persistence.sqlite._state.lockowners import log_write_lock_holders
-from persistence.sqlite._state.write import WriterMutexTimeout, write_site, writer_mutex_until
+from persistence.sqlite._state.write import WriterMutexTimeout, track_writer_mutex, write_site, writer_mutex_until
 from persistence.sqlite._state.dbfile import (
     _chmod_pinned_inode, _connect_tracked_db, _fd_is_truly_unlinked, _is_operator_store_link, _prepare_connection_retirement,
     _read_sqlite_application_id, _stat_sqlite_sidecar_identity,
@@ -731,7 +731,9 @@ class StoreHolder:
         if pooled_only:
             yield None
             return
-        with self._lock:
+        # Match ordinary writer patience when the read pool falls back to the writer.
+        with writer_mutex_until(self._lock, time.monotonic() + self._WRITE_PATIENCE_S,
+                                db=self, site="StoreHolder._read_ctx"):
             if self._conn is None:  # close() raced a still-unwinding reader
                 if not reopen:
                     raise sqlite3.ProgrammingError(f"SessionDB for {self.db_path} is closed")
@@ -774,7 +776,7 @@ class StoreHolder:
         """What any committed or pending write moves: the writer connection (a reopen is a new one), its
         ``total_changes`` (this process's writes, all on it) and its ``PRAGMA data_version`` (every
         other connection's commits). A closed store has none: an object equal to nothing."""
-        with self._lock:
+        with track_writer_mutex(self._lock, db=self, site="StoreHolder._write_generation"):
             conn = self._conn
             if conn is None:
                 return object()
@@ -970,7 +972,7 @@ class StoreHolder:
                         "not a database" in err_msg or is_malformed_db_error(exc)
                         or _is_fts_write_corruption_error(exc)
                     ):
-                        with self._lock:
+                        with track_writer_mutex(self._lock, db=self, site="StoreHolder._execute_write"):
                             self._raise_if_db_replaced()
                     # Corrupt FTS shadow tables fail every write via the sync triggers while canonical
                     # rows are intact: detach the derived indexes atomically and retry (never rebuild here).
@@ -1042,7 +1044,7 @@ class StoreHolder:
             return
         token = uuid.uuid4().hex
         try:
-            with self._lock:
+            with track_writer_mutex(self._lock, db=self, site="StoreHolder._ensure_db_file_generation"):
                 # Read first: the stamp is minted once per file, and a no-op INSERT OR IGNORE
                 # still takes the write lock — under a sibling's transaction it blocked for the
                 # busy timeout and the except below then dropped the token entirely. First
@@ -1349,7 +1351,7 @@ class StoreHolder:
         if self._quarantine_reason() is not None:
             return
         try:
-            with self._lock:
+            with track_writer_mutex(self._lock, db=self, site="StoreHolder._try_wal_checkpoint"):
                 if self._conn is None:
                     return  # closed underneath the timer: nothing to checkpoint, nothing to re-guard
                 if self._wal_lock_guard:
@@ -1408,7 +1410,7 @@ class StoreHolder:
             self._read_conns_closed = True
         while self._evict_one_idle_read_conn():
             pass
-        with self._lock:
+        with track_writer_mutex(self._lock, db=self, site="StoreHolder.close"):
             if self._conn:
                 generation_lost = not self.read_only and (
                     self._db_wal_generation_lost
@@ -1478,7 +1480,7 @@ class StoreHolder:
     def get_meta(self, key: str) -> Optional[str]:
         """Read state_meta[key] on self._lock (not _read_ctx): fts_rebuild_step reads progress before its
         write transaction and a WAL reader would not see it."""
-        with self._lock:
+        with track_writer_mutex(self._lock, db=self, site="StoreHolder.get_meta"):
             row = self._conn.execute("SELECT value FROM state_meta WHERE key = ?", (key,)).fetchone()
         return None if row is None else row[0]
 

@@ -24,6 +24,7 @@ import uuid
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Optional, Sequence
 
+from persistence.sqlite._state.write import track_writer_mutex
 from hermes_constants import profile_name_for_home
 from hermes_startup_watchdog import startup_phase
 from utils import safe_json_loads
@@ -709,7 +710,7 @@ def retry_deferred_fts_recovery(holder: StoreHolder) -> bool:
         max(interval, _FTS_STALE_RETRY_SECONDS, 1.0) * 2.0, _FTS_STALE_RETRY_MAX_SECONDS,
     )
     try:
-        with holder._lock:
+        with track_writer_mutex(holder._lock, db=holder, site="retry_deferred_fts_recovery"):
             if holder._conn is None or not holder._fts_stale:
                 return False
             cursor = holder._conn.cursor()
@@ -1698,7 +1699,7 @@ def _enter_fts_fail_open(
         # lock, and nothing may be committed on a quarantined handle.
         holder._raise_if_db_corrupt(storage=True)
         try:
-            with holder._lock:
+            with track_writer_mutex(holder._lock, db=holder, site="_enter_fts_fail_open"):
                 holder._raise_if_db_replaced()
                 if holder._conn is None:
                     holder._reopen_after_close_locked(context="write")
@@ -1878,7 +1879,7 @@ def _merge_fts_incrementally(holder: StoreHolder, *, max_pages: int, max_command
         max_commands = holder._FTS_MERGE_COMMANDS_PER_PASS
     _positive_int("max_commands", max_commands)
     executed = 0
-    with holder._lock:
+    with track_writer_mutex(holder._lock, db=holder, site="_merge_fts_incrementally"):
         for tbl in _present_fts_tables(holder):
             if not holder._fts_usermerge_floor_applied:
                 holder._conn.execute(f"INSERT INTO {tbl}({tbl}, rank) VALUES('usermerge', 2)")

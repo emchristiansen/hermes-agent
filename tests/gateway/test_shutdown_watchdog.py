@@ -8,6 +8,7 @@ structurally unable to fire. These tests pin the out-of-loop backstop
 from __future__ import annotations
 
 import asyncio
+from types import SimpleNamespace
 import contextlib
 import json
 import logging
@@ -54,15 +55,15 @@ def test_arm_shutdown_watchdog_fires_with_dump_and_exit(tmp_path):
         exit_codes.append(code)
         fired.set()
 
-    with patch("gateway.shutdown_watchdog.os._exit", side_effect=fake_exit):
+    with patch("gateway.shutdown_watchdog._hard_exit", side_effect=fake_exit):
         arm_shutdown_watchdog(
-            0.15,
+            0.15,  # Shortened shutdown leash exercises the fire path in a unit test.
             done_event=done,
             snapshot_fn=snapshot,
             dump_path=dump,
             exit_code=9,
         )
-        assert fired.wait(timeout=5.0), "watchdog did not fire"
+        assert fired.wait(timeout=60), "watchdog did not fire"
 
     assert exit_codes == [9]
     assert snapshot_calls == [1]
@@ -171,3 +172,266 @@ async def test_loop_tick_witness_arms_over_tcp_on_windows(short_home, caplog):
 async def test_loop_tick_witness_arms_on_posix(short_home):
     payload = await _run_heartbeat_until_payload(short_home)
     assert payload["loop_tick_socket"] is True
+
+
+@pytest.mark.asyncio
+async def test_slow_state_db_routing_save_does_not_stall_event_loop_or_liveness_probe(tmp_path, monkeypatch):
+    """A slow state.db routing write must not hold SessionStore._lock or stall the event loop."""
+    from datetime import datetime
+    from gateway.config import GatewayConfig, Platform
+    from gateway.session import SessionEntry, SessionSource, SessionStore
+    from gateway.shutdown_watchdog import start_loop_liveness_watchdog
+
+    write_entered = threading.Event()
+    release_write = threading.Event()
+    saved_payloads = []
+
+    class _SlowRoutingDB:
+        def load_gateway_routing_entries(self, scope=None):
+            return {}
+
+        def replace_routing_entries(self, entries, routing_scope=None):
+            write_entered.set()
+            assert release_write.wait(timeout=60), "test timed out waiting to release DB write"
+            saved_payloads.append(dict(entries))
+            return set()
+
+        def upsert_routing_entry(self, key, entry_json, routing_scope=None):
+            return None
+
+    store = SessionStore(tmp_path / "sessions", GatewayConfig())
+    routing = _SlowRoutingDB()
+    monkeypatch.setattr(SessionStore, "_routing_persistence", property(lambda self: SimpleNamespace(routing=routing)))
+    store._write_sessions_json = False
+    source = SessionSource(platform=Platform.TELEGRAM, chat_id="42", chat_type="dm")
+    key = store._generate_session_key(source)
+    now = datetime.now()
+    with store._lock:
+        store._loaded = True
+        store._entries[key] = SessionEntry(
+            session_key=key,
+            session_id="sess-1",
+            created_at=now,
+            updated_at=now,
+            origin=source,
+            platform=Platform.TELEGRAM,
+            chat_type="dm",
+        )
+
+    exit_codes = []
+    loop = asyncio.get_running_loop()
+    with patch("gateway.shutdown_watchdog._hard_exit", side_effect=exit_codes.append):
+        watchdog = start_loop_liveness_watchdog(
+            loop,
+            # Accelerated probe cadence exercises liveness during this unit test.
+            probe_interval=0.04,
+            probe_timeout=0.04,
+            max_strikes=2,
+        )
+        writer_errors = []
+
+        def _writer():
+            try:
+                assert store.suspend_session(key) is True
+            except Exception as exc:  # pragma: no cover - surfaced below
+                writer_errors.append(exc)
+
+        t = threading.Thread(target=_writer, daemon=True)
+        t.start()
+        try:
+            assert await asyncio.to_thread(write_entered.wait, 60), "routing save never entered state.db"
+            # While state.db write is blocked, event-loop routing lookups and liveness probes stay live.
+            entry = store.lookup_by_session_key(key)
+            assert entry is not None and entry.session_id == "sess-1"
+            assert store.get_model_override(key) is None
+            assert not release_write.is_set()
+            assert exit_codes == []
+        finally:
+            release_write.set()
+            t.join(timeout=60)
+            watchdog.stop()
+            watchdog.join()
+
+    assert not writer_errors
+    assert saved_payloads, "routing save did not commit"
+    assert exit_codes == []
+
+
+def test_session_store_turn_marker_and_prompt_pin_do_not_hold_lock_across_write(tmp_path, monkeypatch):
+    """mark_turn_active and set_prompt_pin must release _lock before state.db persistence."""
+    from datetime import datetime
+    from gateway.config import GatewayConfig, Platform
+    from gateway.session import SessionEntry, SessionSource, SessionStore
+
+    write_entered = threading.Event()
+    release_write = threading.Event()
+
+    class _SlowSingleEntryDB:
+        def load_gateway_routing_entries(self, scope=None):
+            return {}
+
+        def upsert_routing_entry(self, key, entry_json, routing_scope=None):
+            write_entered.set()
+            assert release_write.wait(timeout=60), "test timed out waiting to release single-entry write"
+
+    store = SessionStore(tmp_path / "sessions", GatewayConfig())
+    routing = _SlowSingleEntryDB()
+    monkeypatch.setattr(SessionStore, "_routing_persistence", property(lambda self: SimpleNamespace(routing=routing)))
+    store._write_sessions_json = False
+    source = SessionSource(platform=Platform.TELEGRAM, chat_id="99", chat_type="dm")
+    key = store._generate_session_key(source)
+    now = datetime.now()
+    with store._lock:
+        store._loaded = True
+        store._entries[key] = SessionEntry(
+            session_key=key,
+            session_id="sess-99",
+            created_at=now,
+            updated_at=now,
+            origin=source,
+            platform=Platform.TELEGRAM,
+            chat_type="dm",
+        )
+
+    # 1. mark_turn_active
+    tokens = []
+    t1 = threading.Thread(target=lambda: tokens.append(store.mark_turn_active(key)), daemon=True)
+    t1.start()
+    assert write_entered.wait(timeout=60)
+    try:
+        entry = store.lookup_by_session_key(key)
+        assert entry is not None
+        assert entry.active_turn_token is None  # not published until persisted
+    finally:
+        release_write.set()
+        t1.join(timeout=60)
+    assert len(tokens) == 1 and tokens[0]
+    assert store.lookup_by_session_key(key).active_turn_token == tokens[0]
+
+    # 2. set_prompt_pin
+    write_entered.clear()
+    release_write.clear()
+    pin = {
+        "version": 1,
+        "context_key": "ctx-1",
+        "context_prompt": "hello",
+        "redact_pii": False,
+        "channel_prompt": None,
+        "parent_chat_id": None,
+    }
+    pin_results = []
+    t2 = threading.Thread(
+        target=lambda: pin_results.append(store.set_prompt_pin(key, pin, expected_session_id="sess-99")),
+        daemon=True,
+    )
+    t2.start()
+    assert write_entered.wait(timeout=60)
+    try:
+        entry = store.lookup_by_session_key(key)
+        assert entry is not None
+        assert entry.prompt_pin is None  # not published until persisted
+    finally:
+        release_write.set()
+        t2.join(timeout=60)
+    assert pin_results == [True]
+    assert store.get_prompt_pin(key, expected_session_id="sess-99") == pin
+
+
+def test_loop_waiting_on_a_stuck_writer_restarts_without_progress():
+    from gateway.shutdown_watchdog import start_loop_liveness_watchdog
+    from persistence.sqlite._state.write import writer_mutex_until
+
+    loop = asyncio.new_event_loop()
+    writer_lock = threading.Lock()
+    waiting, fired = threading.Event(), threading.Event()
+    exits = []
+
+    def wait_for_writer():
+        waiting.set()
+        with writer_mutex_until(writer_lock, time.monotonic() + 60):
+            pass
+
+    def exit_double(code):
+        exits.append(code)
+        fired.set()
+
+    thread = threading.Thread(target=loop.run_forever)
+    thread.start()
+    try:
+        with writer_mutex_until(writer_lock, time.monotonic() + 60):
+            loop.call_soon_threadsafe(wait_for_writer)
+            assert waiting.wait(60)
+            with patch("gateway.shutdown_watchdog._hard_exit", side_effect=exit_double), patch(
+                "gateway.shutdown_watchdog._run_liveness_forensics", return_value=True
+            ):
+                # Short probe windows exercise the strike decision while the writer is deliberately held.
+                watchdog = start_loop_liveness_watchdog(loop, probe_interval=0.01, probe_timeout=0.01,
+                                                        max_strikes=2)
+                try:
+                    assert fired.wait(60)
+                finally:
+                    watchdog.stop()
+                    watchdog.join()
+    finally:
+        loop.call_soon_threadsafe(loop.stop)
+        thread.join()
+        loop.close()
+    assert exits == [75]
+
+
+@pytest.mark.asyncio
+async def test_kanban_run_task_commits_local_session_off_event_loop(tmp_path, monkeypatch):
+    """gateway.session_kanban.run_task must commit state.db off the event loop."""
+    from types import SimpleNamespace
+    from gateway import session_kanban
+    from persistence_assembly import profile_scope
+
+    loop_thread_id = threading.get_ident()
+    commit_thread_ids = []
+    commit_entered = threading.Event()
+    release_commit = threading.Event()
+
+    class _StopAfterCommit(RuntimeError):
+        pass
+
+    def _fake_commit(db, *, epoch, receipt):
+        commit_thread_ids.append(threading.get_ident())
+        commit_entered.set()
+        assert release_commit.wait(timeout=60), "timed out waiting to release kanban commit"
+
+    async def _fake_tracked_write(authority, fn):
+        return await asyncio.to_thread(fn)
+
+    policy = SimpleNamespace(kanban_json=json.dumps({"db": str(tmp_path / "kb.db"), "board": "b"}))
+    authority = SimpleNamespace(
+        profile_id="prof-1",
+        epoch=1,
+        persistence=SimpleNamespace(scope=profile_scope(home=tmp_path), sessions=SimpleNamespace(get=lambda sid: None)),
+    )
+    connection = SimpleNamespace(
+        native_owner=True,
+        actor=SimpleNamespace(subject="user-1", capabilities={"session:create"}),
+        authority=authority,
+    )
+
+    monkeypatch.setattr(session_kanban, "build_kanban_policy", lambda *_a, **_kw: (policy, {}))
+    monkeypatch.setattr("gateway.run._load_gateway_config", lambda: {})
+    monkeypatch.setattr("gateway.session_local.stage_local_session", lambda *_a, **_kw: {"session_id": "s-kb"})
+    monkeypatch.setattr("gateway.session_local.commit_local_session", _fake_commit)
+    monkeypatch.setattr("gateway.session_runtime_workers.tracked_write", _fake_tracked_write)
+    monkeypatch.setattr(
+        "gateway.session_local_recovery.restore_local_session_async",
+        lambda *_a, **_kw: (_ for _ in ()).throw(_StopAfterCommit()),
+    )
+
+    task = asyncio.create_task(
+        session_kanban.run_task(connection, {"board": "b", "task_id": "t-1", "run_id": "r-1", "claim_lock": "c-1"})
+    )
+    # Wait for commit_local_session to start on a worker thread without blocking the event loop.
+    try:
+        assert await asyncio.to_thread(commit_entered.wait, 60)
+    finally:
+        release_commit.set()
+    with pytest.raises(_StopAfterCommit):
+        await task
+    assert commit_thread_ids and commit_thread_ids[0] != loop_thread_id

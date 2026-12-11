@@ -7,7 +7,8 @@ carries that snapshot so a gateway restart does not flip it (#125793).
 
 from __future__ import annotations
 
-from dataclasses import replace
+from gateway.session_persistence import routing_lock
+
 from typing import Any, Dict, Optional
 
 PROMPT_PIN_VERSION = 1
@@ -58,21 +59,16 @@ class SessionPromptPinMixin:
         cleaned = sanitize_prompt_pin(pin)
         if cleaned is None:
             return False
-        with self._lock:
-            entry = self._entry_locked(session_key)
-            if entry is None or (expected_session_id is not None and entry.session_id != expected_session_id):
-                return False
-            if entry.prompt_pin != cleaned:
-                self._save_entry(
-                    session_key, entry_data=replace(entry, prompt_pin=cleaned).to_dict(), lock_held=True)
-                entry.prompt_pin = cleaned
-            return True
+        return self._commit_entry_fields(
+            session_key, lambda entry: {} if entry.prompt_pin == cleaned else {"prompt_pin": cleaned},
+            expected_session_id=expected_session_id,
+        )
 
     def get_prompt_pin(
         self, session_key: str, *, expected_session_id: Optional[str] = None,
     ) -> Optional[dict[str, Any]]:
         """Return the prompt pin only while the route still owns the caller's session."""
-        with self._lock:
+        with routing_lock(self):
             entry = self._entry_locked(session_key)
             if entry is None:
                 return None

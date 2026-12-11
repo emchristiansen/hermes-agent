@@ -4,7 +4,7 @@ import logging
 
 from gateway.config import Platform
 from gateway.session_contract import SessionRef
-from gateway.session_persistence import authority_persistence
+from gateway.session_persistence import routing_lock, authority_persistence
 from persistence.core.errors import AuthorityRefusal
 
 logger = logging.getLogger(__name__)
@@ -28,7 +28,7 @@ def _prepare(authority, schedule):
         try:
             item = prepare_local_session(authority, sid, catch_up=False)
             receipt, _, route, _, _ = item
-            with store._lock:
+            with routing_lock(store):
                 store._ensure_loaded_locked()
                 snapshot = _route_snapshot(store, route)
                 stray = snapshot is not None and _stray_route_target(authority, receipt, snapshot[0])

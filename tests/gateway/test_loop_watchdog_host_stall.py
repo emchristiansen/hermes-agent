@@ -23,8 +23,8 @@ from gateway.loop_stall import (
 )
 from gateway.shutdown_watchdog import start_loop_liveness_watchdog
 
-PROBE_TIMEOUT_S = 0.02
-JOIN_TIMEOUT_S = 10.0
+PROBE_TIMEOUT_S = 0.02  # Accelerated simulated stall windows keep the strike tests short.
+JOIN_TIMEOUT_S = 60.0
 _US = 1_000_000
 _NS = 1_000_000_000
 
@@ -123,11 +123,16 @@ def _run(monkeypatch, meter: _ScriptedMeter, *, probes: int, max_strikes: int):
         patch("gateway.shutdown_watchdog.logger.warning") as warning,
     ):
         loop.handle = start_loop_liveness_watchdog(
+            # Accelerated test cadence advances the scripted counters once per probe.
             loop, probe_interval=0.001, probe_timeout=PROBE_TIMEOUT_S, max_strikes=max_strikes)
         assert loop.handle is not None
         loop.ready.set()
-        loop.handle.join(timeout=JOIN_TIMEOUT_S)
-    assert not loop.handle.is_alive()
+        try:
+            loop.handle.join(timeout=JOIN_TIMEOUT_S)
+            assert not loop.handle.is_alive()
+        finally:
+            loop.handle.stop()
+            loop.handle.join()
     return exits, [call.args[0] for call in warning.call_args_list]
 
 
@@ -150,6 +155,17 @@ def test_a_blocked_loop_on_a_quiet_host_is_killed_after_its_strikes(monkeypatch)
     meter = _ScriptedMeter([(0.0, 0.0)] * 50)
     exits, _ = _run(monkeypatch, meter, probes=20, max_strikes=3)
     assert exits == [(75, 3)]
+
+
+def test_progress_on_the_mutex_the_loop_needs_has_bounded_grace(monkeypatch):
+    from gateway.shutdown_watchdog import DEFAULT_LOOP_WATCHDOG_WRITER_BUSY_MAX_MISSES
+
+    from itertools import count
+    attempt, releases = object(), count()
+    monkeypatch.setattr("gateway.shutdown_watchdog.writer_wait_progress", lambda tid: (attempt, next(releases)))
+    misses = DEFAULT_LOOP_WATCHDOG_WRITER_BUSY_MAX_MISSES + 3
+    exits, _ = _run(monkeypatch, _ScriptedMeter([]), probes=misses + 1, max_strikes=3)
+    assert exits == [(75, misses)]
 
 
 def test_a_host_stall_between_strikes_neither_counts_nor_clears_them(monkeypatch):

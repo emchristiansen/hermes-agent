@@ -7,7 +7,7 @@ import logging
 from gateway.config import Platform
 from gateway.session import SessionEntry, SessionSource
 from gateway.session_contract import SessionRef
-from gateway.session_persistence import authority_persistence
+from gateway.session_persistence import routing_lock, authority_persistence
 from persistence.authority.bindings import local_session_id
 from persistence.core.errors import AuthorityRefusal
 
@@ -204,6 +204,40 @@ def restore_local_session(authority, sid):
     return publish_local_session(authority, sid, prepared)
 
 
+async def restore_local_session_async(authority, sid):
+    from gateway.session_local_adoption import adopt_before_restore
+    from gateway.session_local_startup import _route_snapshot
+
+    store = authority.runner.session_store
+    prior = authority.sessions.get(sid)
+
+    def prepare():
+        item = prepare_local_session(authority, sid, catch_up=False)
+        receipt, _, route, entry, _ = item
+        with routing_lock(store):
+            store._ensure_loaded_locked()
+            snapshot = _route_snapshot(store, route)
+        stray = bool(snapshot and snapshot[0] != entry.session_id
+                     and _stray_route_target(authority, receipt, snapshot[0]))
+        return item, (snapshot, stray)
+
+    while True:
+        try:
+            item, proof = await asyncio.to_thread(prepare)
+        except _CatchUpPending:
+            if not await adopt_before_restore(authority, sid):
+                raise
+            continue
+        if authority.retiring or authority.retired or (prior is not None and authority.sessions.get(sid) is not prior):
+            raise AuthorityRefusal('runtime_draining')
+        if store._lock.acquire(blocking=False):
+            try:
+                if _route_snapshot(store, item[2]) == proof[0]:
+                    return publish_local_session(authority, sid, item, route_proof=proof)
+            finally:
+                store._lock.release()
+
+
 def publish_local_session(authority, sid, prepared, *, route_proof=None):
     """Publish on the owner loop. Startup supplies a locked, read-only route proof."""
     from gateway.session_authority import LiveSession
@@ -217,7 +251,7 @@ def publish_local_session(authority, sid, prepared, *, route_proof=None):
     from gateway.session_history_mount import is_history_mount
     if live is None or is_history_mount(live):
         source = adapter.kept_source(source)
-        with store._lock if route_proof is None else contextlib.nullcontext():
+        with routing_lock(store) if route_proof is None else contextlib.nullcontext():
             if route_proof is None:
                 store._ensure_loaded_locked()
             current = store._entries.get(route)
@@ -249,7 +283,7 @@ def publish_local_session(authority, sid, prepared, *, route_proof=None):
     elif _route_already_restored(store, route, target, receipt.get('lineage', [sid])):
         pass  # every claim of a live session lands here: no write, so no wait on the store lock
     else:
-        with store._lock if route_proof is None else contextlib.nullcontext():
+        with routing_lock(store) if route_proof is None else contextlib.nullcontext():
             current = store._entry_locked(route) if route_proof is None else store._entries.get(route)
             if current is None:
                 # A route the loaded store cannot see (an older release's scope, a pruned row) is the
