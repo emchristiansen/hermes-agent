@@ -121,7 +121,7 @@ async def test_new_route_wins_while_previous_lineage_read_is_held(monkeypatch):
         owner_thread = threading.get_ident()
 
         def held(repo, sid):
-            if sid == old:
+            if sid == old and not entered.is_set():
                 loop.call_soon_threadsafe(entered.set)
                 assert threading.get_ident() != owner_thread
                 assert release.wait(60)
@@ -134,13 +134,14 @@ async def test_new_route_wins_while_previous_lineage_read_is_held(monkeypatch):
         monkeypatch.setattr(type(lineage), 'lineage', held)
         monkeypatch.setattr(authority, 'name_lane', publish)
         watch_routes(runner, store)
+        previous = set(authority._mutation_tasks)
         store.route_named(route, old, entry.origin)
+        resolving = authority._mutation_tasks - previous
         try:
             await asyncio.wait_for(entered.wait(), 60)
             assert await asyncio.to_thread(store.switch_session, route, new)
             assert published == [(route, new)]
         finally:
             release.set()
-            while tasks := list(getattr(authority, '_mutation_tasks', ())):
-                await asyncio.gather(*tasks)
+            await asyncio.gather(*resolving)
         assert published == [(route, new)]
