@@ -211,7 +211,8 @@ async def test_reattach_during_detached_tip_lookup_keeps_old_route_forgotten(mon
 
 
 @pytest.mark.asyncio
-async def test_handed_off_bot_delivery_retries_envelope_after_compression(tmp_path, monkeypatch):
+@pytest.mark.parametrize('move', ['compression', 'new_owner'])
+async def test_handed_off_bot_delivery_resolves_owner_after_envelope_read(tmp_path, monkeypatch, move):
     from gateway import session_automation
     from persistence.conversation.lineage import CompressionChild
     from persistence.conversation.messages import NewMessage
@@ -254,6 +255,19 @@ async def test_handed_off_bot_delivery_retries_envelope_after_compression(tmp_pa
     delivery = asyncio.create_task(deliver(connection, params))
     try:
         await asyncio.wait_for(entered.wait(), 60)
+        if move == 'new_owner':
+            replacement = await asyncio.to_thread(runner.session_store.reset_session, route)
+            assert replacement.session_id != root
+            release.set()
+            from gateway.session_route_retry import DifferentRouteOwner
+            with pytest.raises(DifferentRouteOwner):
+                await delivery
+            refused = await deliver(connection, params)
+            assert refused['status'] == 'failed' and refused['refused'] is True
+            for owner in (root, replacement.session_id):
+                assert not any(row.request_id == 'bot:' + params['id']
+                               for row in db.admissions.list(session_id=owner, pending_only=False))
+            return
         db.lineage.publish_compression_child(root, CompressionChild(session_id=child, source='discord'),
                                              [NewMessage.from_live({'role': 'user', 'content': 'summary'})],
                                              require_compression_lease=False)
@@ -276,7 +290,8 @@ async def test_handed_off_bot_delivery_retries_envelope_after_compression(tmp_pa
 
 
 @pytest.mark.asyncio
-async def test_local_bot_delivery_retries_binding_read_after_compression(bot, monkeypatch):
+@pytest.mark.parametrize('prepared_before_advance', [False, True])
+async def test_local_bot_delivery_retries_binding_read_after_compression(bot, monkeypatch, prepared_before_advance):
     from gateway import session_automation, session_local_recovery
     from gateway.session_bot import _target
     from tests.gateway.test_local_resume_compression_child import _compress
@@ -291,9 +306,10 @@ async def test_local_bot_delivery_retries_binding_read_after_compression(bot, mo
     release = threading.Event()
 
     def held(*args, **kwargs):
+        prepared = prepare(*args, **kwargs) if prepared_before_advance else None
         loop.call_soon_threadsafe(entered.set)
         assert release.wait(60)
-        return prepare(*args, **kwargs)
+        return prepared if prepared_before_advance else prepare(*args, **kwargs)
 
     async def snapshot_with_hold(*args, **kwargs):
         monkeypatch.setattr(session_local_recovery, 'prepare_local_session', held)
@@ -367,3 +383,43 @@ async def test_queued_wake_rechecks_its_route_after_compression(tmp_path, monkey
         release.set()
         await asyncio.gather(check, return_exceptions=True)
         runner.session_store.close_all_db_handles()
+
+
+@pytest.mark.asyncio
+async def test_exhausted_route_reads_leave_a_zero_row_delivery_retryable(bot, monkeypatch):
+    from gateway import session_automation
+    from gateway.session_bot import _target
+    from gateway.session_route_retry import RouteAdvanced
+
+    authority = bot.authority
+    ref, _, _ = await _target(authority, bot.owner)
+    monkeypatch.setattr(authority, '_schedule', lambda ref: None)
+    connection = SimpleNamespace(authority=authority, actor=bot.owner)
+    params = dict(profile='default', id='e' * 32, message='hello')
+    attempts = 0
+
+    async def refuse_snapshot(*args):
+        nonlocal attempts
+        attempts += 1
+        raise RouteAdvanced()
+
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(session_automation, '_snapshot_route', refuse_snapshot)
+            with pytest.raises(AuthorityRefusal) as first:
+                await deliver(connection, params)
+        assert first.value.reason == 'session_busy'
+        assert attempts == 3
+        admissions = authority.persistence.admissions
+        assert admissions.list(session_id=ref.session_id, pending_only=False) == []
+        second = await deliver(connection, params)
+        again = await deliver(connection, params)
+        assert second['status'] == again['status'] == 'queued'
+        assert second['admission_id'] == again['admission_id']
+        rows = admissions.list(session_id=ref.session_id, pending_only=False)
+        assert [row.admission_id for row in rows] == [second['admission_id']]
+    finally:
+        tasks = list(getattr(authority, '_bot_receipt_tasks', ()))
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)

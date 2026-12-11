@@ -29,15 +29,6 @@ _CANONICAL_RECEIPT_STATUSES = frozenset({
     'canonical', 'queued', 'claimed', 'ambiguous', 'settled', 'failed', 'cancelled',
 })
 _BOT_DM_MAX_CHARS = 16200
-# Admission refusals about the owner's state, not the delivery: with nothing committed the pin is
-# withdrawn and a same-id resend admits once it clears (a full FIFO, a drain for restart/update or
-# retirement, a fenced epoch or generation, storage, a live CLI holding the session, or a target
-# that moved before the write: the resend resolves it again). Every other refusal (permission_denied,
-# invalid_params, admission_conflict, profile_mismatch, ...) is final for that delivery: ``refuse_pin``.
-_OWNER_STATE_REFUSALS = frozenset({
-    'queue_full', 'runtime_draining', 'runtime_retired', 'stale_epoch', 'stale_generation',
-    'storage_unavailable', 'runtime_coordination_required', 'session_busy', 'not_found',
-})
 _PRODUCER_MAX_CHARS = 1024 * 1024
 
 
@@ -1015,6 +1006,7 @@ async def _held_by_another_writer(home, key, exc):
 async def _admit(authority, actor, home, root, key, message, ref, live, entry, author=None, legacy=None,
                  notification_category='result'):
     from gateway.session_automation import automation_notification_metadata
+    from gateway.session_route_retry import DifferentRouteOwner
     notification = automation_notification_metadata({'notification_category': notification_category})
     path = root / f'{key}.json'
     event = MessageEvent(text=message, source=live.source, internal=True,
@@ -1042,14 +1034,11 @@ async def _admit(authority, actor, home, root, key, message, ref, live, entry, a
     except AuthorityRefusal as exc:
         if await asyncio.to_thread(_admission_at, authority, ref.session_id, 'bot:' + key) is not None:
             raise  # committed after all: the pin stays the explicit unknown record
-        if exc.reason in _OWNER_STATE_REFUSALS:
-            if legacy is None:
-                # Refused before any INSERT, not for the delivery itself: the same-id resend admits.
-                await withdraw_pin(home, key)
-        else:
-            # Refused for good with nothing committed: a terminal receipt, not an unknown pin.
-            logging.getLogger(__name__).info('Bot Chat delivery %s refused (%s)', key, exc.reason)
+        if isinstance(exc, DifferentRouteOwner):
             await refuse_pin(home, key)
+        elif legacy is None:
+            # No admission exists and no different owner was established: resolve again on resend.
+            await withdraw_pin(home, key)
         raise
     record.update(status='canonical', admission_id=receipt.admission_id)
     await _project_and_watch(authority, home, record)

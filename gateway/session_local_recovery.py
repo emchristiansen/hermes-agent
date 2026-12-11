@@ -7,6 +7,7 @@ import logging
 from gateway.config import Platform
 from gateway.session import SessionEntry, SessionSource
 from gateway.session_contract import SessionRef
+from gateway.session_route_retry import RouteAdvanced, read_stable_route
 from gateway.session_persistence import routing_lock, authority_persistence
 from persistence.authority.bindings import local_session_id
 from persistence.core.errors import AuthorityRefusal
@@ -205,11 +206,15 @@ def restore_local_session(authority, sid):
 
 
 async def restore_local_session_async(authority, sid):
+    return await read_stable_route(restore_local_session_once, authority, sid, authority.sessions.get(sid))
+
+
+async def restore_local_session_once(authority, sid, prior):
+    """One binding/route read within the caller's retry budget."""
     from gateway.session_local_adoption import adopt_before_restore
     from gateway.session_local_startup import _route_snapshot
 
     store = authority.runner.session_store
-    prior = authority.sessions.get(sid)
 
     def prepare():
         item = prepare_local_session(authority, sid, catch_up=False)
@@ -217,25 +222,28 @@ async def restore_local_session_async(authority, sid):
         with routing_lock(store):
             store._ensure_loaded_locked()
             snapshot = _route_snapshot(store, route)
+        if (snapshot and snapshot[0] != entry.session_id
+                and snapshot[0] in authority_persistence(authority).lineage.chain(entry.session_id)):
+            raise RouteAdvanced()
         stray = bool(snapshot and snapshot[0] != entry.session_id
                      and _stray_route_target(authority, receipt, snapshot[0]))
         return item, (snapshot, stray)
 
-    while True:
+    try:
+        item, proof = await asyncio.to_thread(prepare)
+    except _CatchUpPending:
+        if not await adopt_before_restore(authority, sid):
+            raise
+        raise RouteAdvanced()
+    if authority.retiring or authority.retired or (prior is not None and authority.sessions.get(sid) is not prior):
+        raise AuthorityRefusal('runtime_draining')
+    if store._lock.acquire(blocking=False):
         try:
-            item, proof = await asyncio.to_thread(prepare)
-        except _CatchUpPending:
-            if not await adopt_before_restore(authority, sid):
-                raise
-            continue
-        if authority.retiring or authority.retired or (prior is not None and authority.sessions.get(sid) is not prior):
-            raise AuthorityRefusal('runtime_draining')
-        if store._lock.acquire(blocking=False):
-            try:
-                if _route_snapshot(store, item[2]) == proof[0]:
-                    return publish_local_session(authority, sid, item, route_proof=proof)
-            finally:
-                store._lock.release()
+            if _route_snapshot(store, item[2]) == proof[0]:
+                return publish_local_session(authority, sid, item, route_proof=proof)
+        finally:
+            store._lock.release()
+    raise RouteAdvanced()
 
 
 def publish_local_session(authority, sid, prepared, *, route_proof=None):

@@ -1,10 +1,11 @@
-"""A Bot Chat delivery the FIFO definitely refused (nothing committed, e.g. ``permission_denied``)
-turns its pre-admission pin into a terminal ``failed`` receipt the bulk scan reads without a
-warning and never re-sends (#139138). A pin with no such proof stays a malformed record."""
+"""A verified change of owner leaves a terminal Bot Chat receipt.
+Other pre-admission refusals leave the delivery ID retryable.
+"""
 import logging
 
 import pytest
 
+from gateway.session_route_retry import DifferentRouteOwner
 from persistence.core.errors import AuthorityRefusal
 
 pytest_plugins = ['tests.gateway.test_session_bot_retry']
@@ -18,7 +19,7 @@ def _refuse(monkeypatch, reason):
     real, refusing = session_automation.snapshot_automation, [True]
     def snapshot(*args, **kwargs):
         if refusing:
-            raise AuthorityRefusal(reason)
+            raise reason if isinstance(reason, AuthorityRefusal) else AuthorityRefusal(reason)
         return real(*args, **kwargs)
     monkeypatch.setattr(session_automation, 'snapshot_automation', snapshot)
     return refusing
@@ -34,8 +35,8 @@ async def test_refused_delivery_leaves_a_terminal_receipt_the_scan_accepts(bot, 
     from gateway.session_bot_mailbox import scan_receipts
     from tools.bot_live_delivery import read_delivery_result
     params = dict(id=KEY, profile='default', message='ping')
-    refusing = _refuse(monkeypatch, 'permission_denied')
-    with pytest.raises(AuthorityRefusal, match='permission_denied'):
+    refusing = _refuse(monkeypatch, DifferentRouteOwner())
+    with pytest.raises(AuthorityRefusal, match='admission_conflict'):
         await deliver(bot.connection, params)
     receipt = read_delivery_result(bot.home, KEY)
     assert (receipt['status'], receipt['reason']) == ('failed', 'agent_blocked'), receipt
@@ -52,22 +53,8 @@ async def test_refused_delivery_leaves_a_terminal_receipt_the_scan_accepts(bot, 
     assert bot.authority.persistence.admissions.list(session_id=bot.chat, pending_only=False) == []
 
 
-@pytest.mark.parametrize('reason', ['invalid_params', 'admission_conflict'])
-@pytest.mark.asyncio
-async def test_a_final_refusal_answers_every_resend_with_its_receipt(bot, monkeypatch, reason):
-    """A refusal about the delivery itself is final for that id, like ``permission_denied``."""
-    from gateway.session_bot import deliver
-    params = dict(id=KEY, profile='default', message='ping')
-    refusing = _refuse(monkeypatch, reason)
-    with pytest.raises(AuthorityRefusal, match=reason):
-        await deliver(bot.connection, params)
-    refusing.clear()
-    again = await deliver(bot.connection, params)
-    assert (again['status'], again['refused'], again['reason']) == ('failed', True, 'agent_blocked'), again
-    assert bot.authority.persistence.admissions.list(session_id=bot.chat, pending_only=False) == []
-
-
-@pytest.mark.parametrize('reason', ['runtime_draining', 'storage_unavailable', 'stale_epoch'])
+@pytest.mark.parametrize('reason', ['runtime_draining', 'storage_unavailable', 'stale_epoch',
+                                    'invalid_params', 'admission_conflict', 'permission_denied'])
 @pytest.mark.asyncio
 async def test_a_transient_refusal_leaves_the_same_id_resendable(bot, monkeypatch, reason):
     """An owner-state refusal (a drain for restart/update, storage, a fenced epoch) says nothing
@@ -82,6 +69,7 @@ async def test_a_transient_refusal_leaves_the_same_id_resendable(bot, monkeypatc
     refusing.clear()
     again = await deliver(bot.connection, params)
     assert not again.get('refused') and again['admission_id'], again
+    assert (await deliver(bot.connection, params))['admission_id'] == again['admission_id']
     rows = bot.authority.persistence.admissions.list(session_id=bot.chat, pending_only=False)
     assert [row.request_id for row in rows] == ['bot:' + KEY]
 
@@ -133,9 +121,9 @@ async def test_a_refused_delivery_answers_through_the_deliver_contract(bot, monk
     # The fixture's profile_id is no home path: route ``profile`` to this authority, as for a real home.
     monkeypatch.setattr(connection, '_sibling_for', lambda profile: None)
     request = {'id': 1, 'method': 'bot_relay.deliver', 'params': dict(id=KEY, profile='default', message='ping')}
-    refusing = _refuse(monkeypatch, 'permission_denied')
+    refusing = _refuse(monkeypatch, DifferentRouteOwner())
     first = await connection.dispatch(request)
-    assert first['error']['data']['reason'] == 'permission_denied', first
+    assert first['error']['data']['reason'] == 'admission_conflict', first
     refusing.clear()
     again = await connection.dispatch(request)
     assert 'result' in again, again
@@ -159,8 +147,8 @@ async def test_a_refused_receipt_keeps_the_whole_delivery_identity(bot, monkeypa
     category or message conflicts, exactly as an admission-backed receipt does."""
     from gateway.session_bot import deliver
     params = dict(id=KEY, profile='default', message='ping', author=AUTHOR)
-    refusing = _refuse(monkeypatch, 'permission_denied')
-    with pytest.raises(AuthorityRefusal, match='permission_denied'):
+    refusing = _refuse(monkeypatch, DifferentRouteOwner())
+    with pytest.raises(AuthorityRefusal, match='admission_conflict'):
         await deliver(bot.connection, params)
     refusing.clear()
     with pytest.raises(AuthorityRefusal, match='admission_conflict'):

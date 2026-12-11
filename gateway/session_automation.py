@@ -3,7 +3,6 @@
 Reuse the private native route envelope and FIFO, retaining nonhuman turn semantics.
 A producer ACK means committed input, not successful inference or outbound delivery.
 """
-import asyncio
 from copy import deepcopy
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -17,6 +16,7 @@ from gateway.session_contract import SessionRef
 from gateway.run_notifications_offload import owned_offload
 from gateway.session_persistence import authority_persistence
 from persistence.authority.admissions import GateRefusal
+from gateway.session_route_retry import DifferentRouteOwner, RouteAdvanced, read_stable_route
 from persistence.core.errors import AuthorityRefusal
 from session_rules.automation import automation_descriptor as _descriptor
 
@@ -360,13 +360,6 @@ def _owned_by(store, session_id, current):
     return True
 
 
-class _RouteAdvanced(AuthorityRefusal):
-    """The route changed while its persisted owner or envelope was being read."""
-
-    def __init__(self):
-        super().__init__('session_busy', field='route')
-
-
 async def _owner(runner, event, authority):
     from gateway.session_detached import detached_live, detached_route_of, route_entry_async
     route = event.metadata.get('gateway_session_key') or runner.session_store._generate_session_key(event.source)
@@ -380,15 +373,28 @@ async def _owner(runner, event, authority):
     # conversation, but never /new or an unrelated resume.
     target = entry.session_id
     if expected != target:
-        owned = expected and await owned_offload(runner, _owned_by, authority_persistence(authority), expected, target)
+        if not expected:
+            raise AuthorityRefusal('admission_conflict')
+
+        def read_ownership():
+            store = authority_persistence(authority)
+            if _owned_by(store, expected, target):
+                return None
+            pinned_lineage = store.lineage.lineage(expected)
+            current_lineage = store.lineage.lineage(target)
+            if pinned_lineage and current_lineage and pinned_lineage[0] != current_lineage[0]:
+                return DifferentRouteOwner()
+            return AuthorityRefusal('admission_conflict')
+
+        refusal = await owned_offload(runner, read_ownership)
         if detached_route_of(entry.origin):
             found = detached_live(authority, route)
             if found is None or found[1].source is not entry.origin:
                 raise AuthorityRefusal('admission_conflict')
         elif runner.session_store.cached_session_id(route) != target:
-            raise _RouteAdvanced()
-        if not owned:
-            raise AuthorityRefusal('admission_conflict')
+            raise RouteAdvanced()
+        if refusal is not None:
+            raise refusal
     return entry
 
 
@@ -552,17 +558,7 @@ async def snapshot_automation(authority, adapter, event, identity):
         raise AuthorityRefusal('invalid_params')
     notification = (automation_notification_metadata(event.metadata) | automation_display_metadata(event.metadata)
                     | _tick_metadata(event.metadata))
-    return await _read_stable_route(_snapshot_route, authority, adapter, event, identity, notification)
-
-
-async def _read_stable_route(read, *args):
-    """Repeat only a read invalidated by a route advance, before any admission or claim."""
-    for delay in (0.01, 0.02):
-        try:
-            return await read(*args)
-        except _RouteAdvanced:
-            await asyncio.sleep(delay)
-    return await read(*args)
+    return await read_stable_route(_snapshot_route, authority, adapter, event, identity, notification)
 
 
 async def _snapshot_route(authority, adapter, event, identity, notification):
@@ -580,7 +576,7 @@ async def _snapshot_route(authority, adapter, event, identity, notification):
 
     owner, envelope = await owned_offload(runner, read_envelope)
     if runner.session_store.cached_session_id(entry.session_key) != target:
-        raise _RouteAdvanced()
+        raise RouteAdvanced()
     if envelope is None:
         raise AuthorityRefusal('not_found')
     # Persisted origins deliberately omit relay trust. Borrow only an exact
@@ -655,7 +651,7 @@ async def check_automation_route(runner, payload, session_id, available_source, 
     authority = active_authority(runner)
     if authority is None:  # a late preflight for a profile this runtime no longer serves
         raise AuthorityRefusal('not_found')
-    return await _read_stable_route(_check_automation_target, authority, event, envelope, session_id, available_source, adapter)
+    return await read_stable_route(_check_automation_target, authority, event, envelope, session_id, available_source, adapter)
 
 
 async def _check_automation_target(authority, event, envelope, session_id, available_source, adapter):
@@ -671,7 +667,7 @@ async def _check_automation_target(authority, event, envelope, session_id, avail
 
     owner = await owned_offload(runner, read_owner)
     if runner.session_store.cached_session_id(entry.session_key) != target:
-        raise _RouteAdvanced()
+        raise RouteAdvanced()
     if (owner is None or envelope['automation']['owner'] != owner
             or runner.session_store._generate_session_key(available_source) != entry.session_key
             or adapter is None or runner._adapter_for_source(event.source) is not adapter):
@@ -689,9 +685,9 @@ async def _local_automation_owner(authority, adapter, event, entry):
                 or authority.runner._adapter_for_source(found[1].source) is not adapter):
             raise AuthorityRefusal('permission_denied')
         return found
-    from gateway.session_local_recovery import restore_local_session_async
+    from gateway.session_local_recovery import restore_local_session_once
     target = entry.session_id
-    ref = await restore_local_session_async(authority, event.source.chat_id)
+    ref = await restore_local_session_once(authority, event.source.chat_id, authority.sessions.get(event.source.chat_id))
     live = authority.sessions[ref.session_id]
     if live.route != entry.session_key:
         raise AuthorityRefusal('admission_conflict')
@@ -699,7 +695,7 @@ async def _local_automation_owner(authority, adapter, event, entry):
             or authority.runner._adapter_for_source(live.source) is not adapter):
         raise AuthorityRefusal('permission_denied')
     if authority.runner.session_store.cached_session_id(live.route) != target:
-        raise _RouteAdvanced()
+        raise RouteAdvanced()
     return ref, live
 
 
