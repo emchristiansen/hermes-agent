@@ -4,6 +4,7 @@ Source and supported launch settings are frozen per route, never process env.
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import uuid
@@ -304,8 +305,28 @@ def staged_creation_follows(authority, actor, request_id):
     return isinstance(request, dict) and request.get('follow_profile_config') is True
 
 
+_LOOK_UP_RECEIPT = object()
+
+
+async def stage_local_session_async(authority, actor, params, **options):
+    from gateway.session_local_recovery import restore_local_session_async
+    from persistence.authority.bindings import local_session_id
+    request_id = params.get('request_id', uuid.uuid4().hex)
+    saved = None
+    if isinstance(request_id, str) and request_id and len(request_id) <= 256:
+        sid = local_session_id(authority.profile_id, actor.subject, request_id)
+        store = authority_persistence(authority)
+        def lookup():
+            return store.bindings.receipt(sid) if store.sessions.get(sid) is not None else None
+        saved = await asyncio.to_thread(lookup)
+    staged = stage_local_session(authority, actor, params, saved_receipt=saved, request_id=request_id, **options)
+    if saved is not None:
+        return await restore_local_session_async(authority, staged.session_id)
+    return staged
+
+
 def stage_local_session(authority, actor, params, *, trusted_policy=None, trusted_secrets=None, skills_prompt=None,
-                        client_local=False, desktop_local=False):
+                        client_local=False, desktop_local=False, saved_receipt=_LOOK_UP_RECEIPT, request_id=None):
     """Everything before the creation commit: the existing session's ref on an exact retry, else the
     receipt ``commit_local_session`` writes (the async RPC commits it off the owner loop).
     ``client_local``: the gateway's own proof that the client is on this host (its connection redeemed a
@@ -353,7 +374,7 @@ def stage_local_session(authority, actor, params, *, trusted_policy=None, truste
         if marks:
             import json
             policy = replace(policy, config_json=json.dumps({**json.loads(policy.config_json), **marks}))
-    request_id = params.get('request_id', uuid.uuid4().hex)
+    request_id = params.get('request_id', request_id or uuid.uuid4().hex)
     if not isinstance(request_id, str) or not request_id or len(request_id) > 256:
         raise AuthorityRefusal('invalid_params', field='request_id',
                                detail='must be a non-empty string of at most 256 characters')
@@ -366,8 +387,10 @@ def stage_local_session(authority, actor, params, *, trusted_policy=None, truste
     sid = local_session_id(authority.profile_id, actor.subject, request_id)
     from gateway.session_policy import bind_launch_key, restore_policy, launch_key
     store = authority_persistence(authority)
-    if store.sessions.get(sid) is not None:
-        saved = store.bindings.receipt(sid)
+    saved = saved_receipt
+    if saved is _LOOK_UP_RECEIPT:
+        saved = store.bindings.receipt(sid) if store.sessions.get(sid) is not None else None
+    if saved is not None:
         original = restore_policy(saved.policy)
         from session_rules.local_create import same_create_retry
         if not same_create_retry(saved.policy, policy.request_json, params):
@@ -384,6 +407,9 @@ def stage_local_session(authority, actor, params, *, trusted_policy=None, truste
             key = launch_key(authority, original)
             if key is None or not hmac.compare_digest(key, params.get('api_key') or ''):
                 raise AuthorityRefusal('admission_conflict')
+        if saved_receipt is not _LOOK_UP_RECEIPT:
+            from gateway.session_contract import SessionRef
+            return SessionRef(authority.profile_id, sid)
         return restore_local_session(authority, sid)
     from gateway.session_policy import launch_skills
     if launch_skills(params) and skills_prompt is None:

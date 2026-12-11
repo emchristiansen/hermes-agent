@@ -5,7 +5,7 @@ import sqlite3
 import sys
 import threading
 import time
-from persistence.core.writer_activity import record_writer
+from persistence.core.writer_activity import record_writer, waiting_for_writer
 
 logger = logging.getLogger("hermes_state")
 
@@ -70,7 +70,9 @@ def track_writer_mutex(lock, *, db=None, site=None):
     """Acquire ``lock`` (unbounded) and register the holder in ``db._writer_owner`` and the
     in-process active-writer registry so reads served on the writer connection, WAL checkpoints,
     and maintenance are visible to both lock-contention logs and the liveness watchdog."""
-    lock.acquire()
+    if not lock.acquire(blocking=False):
+        with waiting_for_writer(lock):
+            lock.acquire()
     try:
         with _record_writer(lock, db, site):
             yield
@@ -85,7 +87,11 @@ def writer_mutex_until(lock, deadline, *, db=None, site=None):
     With ``db``, the holder (thread name, write callback, acquire time) is recorded on
     ``db._writer_owner`` while held, so a refused waiter can name it. Only code locations are
     recorded: no SQL, parameters or frame locals."""
-    if not lock.acquire(timeout=max(0.0, deadline - time.monotonic())):
+    acquired = lock.acquire(blocking=False)
+    if not acquired:
+        with waiting_for_writer(lock):
+            acquired = lock.acquire(timeout=max(0.0, deadline - time.monotonic()))
+    if not acquired:
         if db is not None:
             _log_writer_owner(db, site)
         raise WriterMutexTimeout(

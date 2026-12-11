@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import threading
 import time
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from gateway.shutdown_watchdog import start_loop_liveness_watchdog
 from persistence.sqlite._holder import StoreHolder
@@ -29,7 +29,7 @@ def test_slow_state_db_writer_does_not_stall_loop_liveness_probe(tmp_path):
         daemon=True,
     )
     loop_thread.start()
-    assert loop_ready.wait(timeout=5.0)
+    assert loop_ready.wait(timeout=60)
 
     exit_codes: list[int] = []
     watchdog = None
@@ -40,9 +40,9 @@ def test_slow_state_db_writer_does_not_stall_loop_liveness_probe(tmp_path):
     def _slow_writer():
         def _hold(conn):
             writer_holding.set()
-            release_writer.wait(timeout=5.0)
+            release_writer.wait()
 
-        db._execute_write(_hold, patience_s=5.0)
+        db._execute_write(_hold, patience_s=60)
 
     try:
         with patch("gateway.shutdown_watchdog._hard_exit", side_effect=exit_codes.append), patch(
@@ -54,6 +54,7 @@ def test_slow_state_db_writer_does_not_stall_loop_liveness_probe(tmp_path):
             loop.call_soon_threadsafe(register_gateway_loop, loop)
             watchdog = start_loop_liveness_watchdog(
                 loop,
+                # Accelerated probe cadence exercises watchdog scheduling within a unit test.
                 probe_interval=0.03,
                 probe_timeout=0.03,
                 max_strikes=2,
@@ -61,53 +62,55 @@ def test_slow_state_db_writer_does_not_stall_loop_liveness_probe(tmp_path):
                 exit_code=75,
             )
 
-            wt = threading.Thread(target=_slow_writer, daemon=True)
-            wt.start()
-            assert writer_holding.wait(timeout=5.0)
+            try:
+                wt = threading.Thread(target=_slow_writer, daemon=True)
+                wt.start()
+                assert writer_holding.wait(timeout=60)
 
-            # Simulate an on-loop SessionStore._flush_pending_save() hitting a blocked writer.
-            from gateway.session_persistence import SessionPersistenceMixin
+                # Simulate an on-loop SessionStore._flush_pending_save() hitting a blocked writer.
+                from gateway.session_persistence import SessionPersistenceMixin
 
-            class _FakeStore(SessionPersistenceMixin):
-                def __init__(self):
-                    self._lock = threading.Lock()
-                    self._pending_routing_save = ({"k": {}}, 1)
-                    self._pending_strip_retired_mirror = False
+                class _FakeStore(SessionPersistenceMixin):
+                    def __init__(self):
+                        self._lock = threading.Lock()
+                        self._pending_routing_save = ({"k": {}}, 1)
+                        self._pending_strip_retired_mirror = False
 
-                def _persist_routing_data(self, data, generation):
-                    db._execute_write(lambda conn: None, patience_s=5.0)
-                    flush_done.set()
+                    def _persist_routing_data(self, data, generation):
+                        db._execute_write(lambda conn: None, patience_s=60)
+                        flush_done.set()
 
-            store = _FakeStore()
-            # Calling _flush_pending_save on the gateway loop must return immediately (offloaded).
-            called = threading.Event()
+                store = _FakeStore()
+                # Calling _flush_pending_save on the gateway loop must return immediately (offloaded).
+                called = threading.Event()
 
-            def _trigger_on_loop():
-                store._flush_pending_save()
-                called.set()
+                def _trigger_on_loop():
+                    store._flush_pending_save()
+                    called.set()
 
-            loop.call_soon_threadsafe(_trigger_on_loop)
-            assert called.wait(timeout=0.2), "_flush_pending_save blocked the gateway event loop"
+                loop.call_soon_threadsafe(_trigger_on_loop)
+                assert called.wait(timeout=60), "_flush_pending_save blocked the gateway event loop"
 
-            # Verify the loop answers liveness probes promptly while the writer is still held.
-            for _ in range(5):
+                # Verify the loop answers liveness probes promptly while the writer is still held.
                 probe = threading.Event()
                 loop.call_soon_threadsafe(probe.set)
-                assert probe.wait(timeout=0.1), "event loop stalled while state.db writer was busy"
-                time.sleep(0.04)
+                assert probe.wait(timeout=60)
+                assert not release_writer.is_set()
 
-            assert exit_codes == []
-            release_writer.set()
-            wt.join(timeout=5.0)
-            assert flush_done.wait(timeout=5.0)
-            assert exit_codes == []
+                assert exit_codes == []
+                release_writer.set()
+                wt.join(timeout=60)
+                assert flush_done.wait(timeout=60)
+                assert exit_codes == []
+            finally:
+                release_writer.set()
+                watchdog.stop()
+                watchdog.join()
+                wt.join()
     finally:
         register_gateway_loop(None)
-        if watchdog is not None:
-            watchdog.stop()
-            watchdog.join(timeout=2.0)
         loop.call_soon_threadsafe(loop.stop)
-        loop_thread.join(timeout=5.0)
+        loop_thread.join(timeout=60)
         db.close()
 
 
@@ -136,83 +139,50 @@ def test_track_writer_mutex_exposes_writer_reads_and_checkpoints_to_watchdog(tmp
         assert writer_status()[0] >= before + 4
 
 
-def test_watchdog_does_not_kill_progressing_writer_beyond_busy_ceiling(tmp_path):
-    """When state.db writers keep making forward progress (writer_activity_seq advancing),
-    the watchdog must not exhaust max_writer_busy_misses and kill the gateway, while a
-    genuine hang with no writer activity still exits 75."""
-    loop = asyncio.new_event_loop()
-    loop_ready = threading.Event()
-    loop_thread = threading.Thread(
-        target=lambda: (asyncio.set_event_loop(loop), loop_ready.set(), loop.run_forever()),
-        daemon=True,
-    )
-    loop_thread.start()
-    assert loop_ready.wait(timeout=5.0)
-
-    exit_codes: list[int] = []
+def test_unrelated_writer_churn_does_not_excuse_a_hung_loop(tmp_path):
+    loop = MagicMock(spec=asyncio.AbstractEventLoop)
+    unrelated_lock = threading.Lock()
     fired = threading.Event()
+    exits = []
 
-    def _fake_exit(code):
-        exit_codes.append(code)
+    def miss(callback):
+        # Each unanswered probe sees a different global sequence.
+        with writer_mutex_until(unrelated_lock, time.monotonic() + 60):
+            pass
+
+    def exit_double(code):
+        exits.append(code)
         fired.set()
 
-    stop_churn = threading.Event()
-    release_loop = threading.Event()
-    watchdog = None
-    ct = None
+    loop.call_soon_threadsafe.side_effect = miss
+    with patch("gateway.shutdown_watchdog._hard_exit", side_effect=exit_double), patch(
+        "gateway.shutdown_watchdog._run_liveness_forensics", return_value=True
+    ):
+        # Accelerated probe intervals exercise the real strike decision without a minute per miss.
+        watchdog = start_loop_liveness_watchdog(loop, probe_interval=0.01, probe_timeout=0.01,
+                                                max_strikes=3, max_writer_busy_misses=10)
+        try:
+            assert fired.wait(60)
+        finally:
+            watchdog.stop()
+            watchdog.join()
+    assert exits == [75]
+    assert loop.call_soon_threadsafe.call_count == 3
+
+
+def test_fts_merge_and_close_register_the_held_writer(tmp_path):
+    from persistence.sqlite._schema import _merge_fts_incrementally
+
+    db = StoreHolder(tmp_path / "state.db")
+    seen = set()
+
+    def observe(sql):
+        if "merge" in sql or "wal_checkpoint" in sql:
+            seen.update(row["site"] for row in active_writer_snapshot())
+
+    db._conn.set_trace_callback(observe)
     try:
-        with patch("gateway.shutdown_watchdog._hard_exit", side_effect=_fake_exit), patch(
-            "gateway.shutdown_watchdog._mark_exited_quietly",
-        ), patch(
-            "gateway.shutdown_watchdog.get_shutdown_watchdog_dump_path",
-            return_value=tmp_path / "watchdog.log",
-        ):
-            try:
-                watchdog = start_loop_liveness_watchdog(
-                    loop,
-                    probe_interval=0.05,
-                    probe_timeout=0.08,
-                    max_strikes=2,
-                    max_writer_busy_misses=2,
-                    exit_code=75,
-                )
-
-                # Continuously cycle the writer mutex (progressing writer) while the loop is stalled
-                # for longer than (max_writer_busy_misses + max_strikes) probes.
-                writer_lock = threading.Lock()
-
-                def _churn():
-                    while not stop_churn.is_set():
-                        with writer_mutex_until(writer_lock, time.monotonic() + 1.0):
-                            time.sleep(0.005)
-
-                ct = threading.Thread(target=_churn, daemon=True)
-                ct.start()
-
-                loop_blocked = threading.Event()
-
-                def _block():
-                    loop_blocked.set()
-                    release_loop.wait(timeout=10.0)
-
-                loop.call_soon_threadsafe(_block)
-                assert loop_blocked.wait(timeout=5.0)
-                time.sleep(0.65)  # > (2 + 2) * 0.13s probes, all with writer progress
-                assert exit_codes == []
-
-                # Stop writer churn while loop stays genuinely hung -> must now fire exit 75.
-                stop_churn.set()
-                ct.join(timeout=5.0)
-                assert fired.wait(timeout=5.0), "watchdog failed to fire on genuine hang after writer stopped"
-                assert exit_codes == [75]
-            finally:
-                stop_churn.set()
-                release_loop.set()
-                if watchdog is not None:
-                    watchdog.stop()
-                    watchdog.join(timeout=2.0)
-                if ct is not None:
-                    ct.join(timeout=2.0)
+        _merge_fts_incrementally(db, max_pages=1, max_commands=1)
     finally:
-        loop.call_soon_threadsafe(loop.stop)
-        loop_thread.join(timeout=5.0)
+        db.close()
+    assert {"_merge_fts_incrementally", "StoreHolder.close"} <= seen

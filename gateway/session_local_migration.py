@@ -5,6 +5,7 @@ native control ticket, or the owner signed in to the Webapp: gateway.owner_ident
 The historical ID becomes the stable logical owner without copying its messages.
 Compression and reset may later advance the physical target, never FIFO identity.
 """
+import asyncio
 from dataclasses import asdict, replace
 from datetime import datetime
 import json
@@ -42,7 +43,7 @@ def legacy_row(row):
             'origin_json': None if row.origin is None else json.dumps(row.origin), 'profile_name': row.profile_name}
 
 
-def _resolve_or_adopt(authority, actor, sid):
+def _read_target(authority, sid):
     """Resolve physical history IDs without silently adopting canonical corruption."""
     store = authority_persistence(authority)
     row = store.sessions.get(sid)
@@ -55,26 +56,42 @@ def _resolve_or_adopt(authority, actor, sid):
         raise AuthorityRefusal('storage_unavailable')
     if bound or str(row.chat_id or '').startswith('local-'):
         ref = SessionRef(authority.profile_id, row.chat_id)
-        authority.authorize(actor, ref, 'session:read')
-        from gateway.session_local_recovery import restore_local_session
-        return (restore_local_session(authority, ref.session_id) if bound else ref), None
-    return None, row
+        return ref, bound, None
+    return None, False, row
 
 
 def resolve_local_target(authority, actor, sid):
-    ref, row = _resolve_or_adopt(authority, actor, sid)
-    return ref if ref is not None else adopt_legacy_session(authority, actor, row)
+    from gateway.session_local_recovery import restore_local_session
+    ref, bound, row = _read_target(authority, sid)
+    if ref is None:
+        return adopt_legacy_session(authority, actor, row)
+    authority.authorize(actor, ref, 'session:read')
+    return restore_local_session(authority, ref.session_id) if bound else ref
 
 
 async def resolve_local_target_async(authority, actor, sid):
-    from gateway.session_local_recovery import restore_local_session
+    from gateway.session_local_recovery import restore_local_session_async
     from gateway.session_runtime_workers import tracked_write
-    ref, row = _resolve_or_adopt(authority, actor, sid)
+    from gateway.session_authorities import require_serving
+    ref, bound, row = await asyncio.to_thread(_read_target, authority, sid)
     if ref is not None:
+        require_serving(authority)
+        if actor.profile_id != authority.profile_id:
+            raise AuthorityRefusal('profile_mismatch')
+        if 'session:read' not in actor.capabilities:
+            raise AuthorityRefusal('permission_denied')
+        if ref.session_id in authority.sessions:
+            authority.authorize(actor, ref, 'session:read')
+            return await restore_local_session_async(authority, ref.session_id) if bound else ref
+        if not bound and await asyncio.to_thread(authority_persistence(authority).sessions.get, ref.session_id) is None:
+            raise AuthorityRefusal('not_found')
+        await restore_local_session_async(authority, ref.session_id)
+        authority.authorize(actor, ref, 'session:read')
         return ref
-    receipt = _legacy_receipt(authority, actor, row)
+    store_owner = await asyncio.to_thread(authority_persistence(authority).sessions.store_owner)
+    receipt = _legacy_receipt(authority, actor, row, store_owner=store_owner)
     await tracked_write(authority, lambda: _commit_legacy(authority, receipt))
-    return restore_local_session(authority, receipt['session_id'])
+    return await restore_local_session_async(authority, receipt['session_id'])
 
 
 def legacy_launch_params(row):
@@ -272,7 +289,7 @@ def adopts_client_history(authority, actor, row):
     return True
 
 
-def _legacy_receipt(authority, actor, row):
+def _legacy_receipt(authority, actor, row, *, store_owner=...):
     if actor.profile_id != authority.profile_id:
         raise AuthorityRefusal('profile_mismatch')
     if (getattr(authority, '_native_legacy_transports', {}).get(actor.transport_id) != actor
@@ -280,7 +297,7 @@ def _legacy_receipt(authority, actor, row):
         raise AuthorityRefusal('not_found')
     from session_rules.legacy_local import legacy_creation_source, validate_legacy_row
     store, rule = authority_persistence(authority), owner_rule()
-    validate_legacy_row(store.sessions.store_owner(), legacy_row(row), subject=actor.subject, rule=rule)
+    validate_legacy_row(store.sessions.store_owner() if store_owner is ... else store_owner, legacy_row(row), subject=actor.subject, rule=rule)
     authority._require_admission_open()
     from gateway.run import _load_gateway_config, _resolve_gateway_model
     from gateway.session_policy import build_policy, bind_launch_key

@@ -9,6 +9,26 @@ from contextlib import contextmanager
 _active_writers_lock = threading.Lock()
 _active_writers: dict[int, tuple[str, str, str, float]] = {}
 _writer_activity_seq = 0
+# A waiter exists only for the duration of a contended acquisition.
+_waiters = {}
+
+
+@contextmanager
+def waiting_for_writer(lock):
+    ident = threading.get_ident()
+    with _active_writers_lock:
+        _waiters[ident] = (lock, object(), 0)
+    try:
+        yield
+    finally:
+        with _active_writers_lock:
+            del _waiters[ident]
+
+
+def writer_wait_progress(ident):
+    with _active_writers_lock:
+        wait = _waiters.get(ident)
+        return wait[1:] if wait else None
 
 
 def writer_status() -> tuple[int, bool]:
@@ -38,5 +58,8 @@ def record_writer(lock, thread_name, db_name, site, acquired_at):
         yield
     finally:
         with _active_writers_lock:
+            for ident, (wanted, attempt, releases) in _waiters.items():
+                if wanted is lock:
+                    _waiters[ident] = (wanted, attempt, releases + 1)
             del _active_writers[id(lock)]
             _writer_activity_seq += 1

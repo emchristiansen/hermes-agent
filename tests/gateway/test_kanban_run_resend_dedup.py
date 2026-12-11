@@ -395,3 +395,39 @@ def test_a_failed_first_ledger_write_leaves_a_receipt_the_ended_run_records_lost
             await owner.close()
 
     asyncio.run(scenario())
+
+@pytest.mark.parametrize("resumed", [False, True])
+def test_blocked_receipt_validation_leaves_owner_loop_responsive(kanban_owner, monkeypatch, resumed):
+    import threading
+    from gateway.session_kanban import run_task
+
+    owner = kanban_owner(_CONFIG)
+
+    async def scenario():
+        try:
+            if resumed:
+                await run_task(owner.connection, owner.params)
+            loop = asyncio.get_running_loop()
+            callback = asyncio.Event()
+            release = threading.Event()
+            bindings = owner.authority.persistence.bindings
+            original = type(bindings).validate_lineage
+
+            def validate(repo, binding):
+                loop.call_soon_threadsafe(callback.set)
+                assert release.wait(60), "the loop did not release the suspended database read"
+                return original(repo, binding)
+
+            with monkeypatch.context() as patch:
+                patch.setattr(type(bindings), "validate_lineage", validate)
+                request = asyncio.create_task(run_task(owner.connection, owner.params))
+                try:
+                    await asyncio.wait_for(callback.wait(), 60)
+                    assert not request.done()
+                finally:
+                    release.set()
+                assert (await request)["session_id"]
+        finally:
+            await owner.close()
+
+    asyncio.run(scenario())

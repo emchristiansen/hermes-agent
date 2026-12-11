@@ -546,9 +546,9 @@ class AuthorityConnection:
             return await self._create(params, title)
 
     async def _create(self, params, title):
-        from gateway.session_local import commit_local_session, stage_local_session, staged_creation_follows
-        from gateway.session_local_recovery import restore_local_session
-        from gateway.session_local_title import resolve_titled_session, title_new_session
+        from gateway.session_local import commit_local_session, stage_local_session_async, staged_creation_follows
+        from gateway.session_local_recovery import restore_local_session_async
+        from gateway.session_local_title import resolve_titled_session_async, title_new_session
         from gateway.session_policy import BYPASS_FIELDS
         from gateway.session_runtime_workers import tracked_write
         store = authority_persistence(self.authority)
@@ -557,10 +557,10 @@ class AuthorityConnection:
         hidden = params.pop('hidden', False)
         if type(hidden) is not bool:
             raise AuthorityRefusal('invalid_params', field='hidden', detail='must be a boolean')
-        ref = title and resolve_titled_session(self.authority, self.actor, title, missing_ok=True)
+        ref = title and await resolve_titled_session_async(self.authority, self.actor, title, missing_ok=True)
         if (not ref and title == 'Bot Chat'
                 and not any(params.get(name) is True for name in BYPASS_FIELDS)
-                and staged_creation_follows(self.authority, self.actor, params.get('request_id'))):
+                and await asyncio.to_thread(staged_creation_follows, self.authority, self.actor, params.get('request_id'))):
             # ``chat -c "Bot Chat" --create-if-missing`` and any other titled create. A safe-mode
             # or ignore-user-config launch never reads the profile, so it stays frozen. An exact
             # retry of a creation staged without the flag keeps that frozen request.
@@ -574,10 +574,10 @@ class AuthorityConnection:
                 from gateway.session_policy import render_launch_skills
                 params.setdefault('request_id', uuid.uuid4().hex)
                 sid = local_session_id(self.authority.profile_id, self.actor.subject, params['request_id'])
-                if store.sessions.get(sid) is None:
+                if await asyncio.to_thread(store.sessions.get, sid) is None:
                     skills_prompt = await asyncio.to_thread(render_launch_skills, params, sid)
             # Host-bound client values apply only over the gateway's own ticketed attach (run_api).
-            ref = stage_local_session(self.authority, self.actor, params, skills_prompt=skills_prompt,
+            ref = await stage_local_session_async(self.authority, self.actor, params, skills_prompt=skills_prompt,
                                       client_local=self.native_owner,
                                       desktop_local=getattr(self.transport, 'desktop_local', False))
             if isinstance(ref, dict):
@@ -586,11 +586,11 @@ class AuthorityConnection:
                 receipt = ref
                 await tracked_write(self.authority, partial(
                     commit_local_session, store, epoch=self.authority.epoch, receipt=receipt))
-                ref = restore_local_session(self.authority, receipt['session_id'])
+                ref = await restore_local_session_async(self.authority, receipt['session_id'])
             # `--accept-hooks`: record this launch's consent; ``resume`` below registers the hooks.
             if params.get('accept_hooks') is True:
                 from gateway.session_policy import accept_launch_hooks, restore_policy
-                policy = restore_policy(store.bindings.receipt(ref.session_id).policy)
+                policy = restore_policy((await asyncio.to_thread(store.bindings.receipt, ref.session_id)).policy)
                 await asyncio.to_thread(accept_launch_hooks, policy)
             if title:
                 await tracked_write(self.authority, partial(title_new_session, self.authority, ref, title))
@@ -650,8 +650,8 @@ class AuthorityConnection:
             # instead of being re-minted. Never confirms another principal's titles.
             # A deliberately archived Bot Chat is skipped inside sessions.get_by_title /
             # resolve_by_title (#139779); recoverable auto-archives still resolve.
-            from gateway.session_local_title import resolve_titled_session
-            found = resolve_titled_session(self.authority, self.actor, params['title'], missing_ok=True)
+            from gateway.session_local_title import resolve_titled_session_async
+            found = await resolve_titled_session_async(self.authority, self.actor, params['title'], missing_ok=True)
             if found is None:
                 return {'sessions': [], 'scope': 'stored'}
             store = authority_persistence(self.authority)
@@ -698,35 +698,36 @@ class AuthorityConnection:
             from gateway.session_local_title import resolve_latest_session
             ref = resolve_latest_session(self.authority, self.actor, params['latest'], params.get('workspace'))
         elif 'title' in params:
-            from gateway.session_local_title import resolve_titled_session
-            ref = resolve_titled_session(self.authority, self.actor, params['title'])
+            from gateway.session_local_title import resolve_titled_session_async
+            ref = await resolve_titled_session_async(self.authority, self.actor, params['title'])
         else:
             # The TUI exit hint abbreviates canonical local IDs to ``local-`` plus 16 hex
             # characters. Resolve only that family before authorization so a unique hint reaches
             # the same durable local route as its full ID; ambiguous and missing prefixes retain
             # the normal not_found result.
             if re.fullmatch(r'local-[0-9a-f]{16}', ref.session_id):
-                resolved_id = authority_persistence(self.authority).sessions.resolve_id(ref.session_id)
+                resolved_id = await asyncio.to_thread(authority_persistence(self.authority).sessions.resolve_id, ref.session_id)
                 if resolved_id is not None:
                     ref = SessionRef(ref.profile_id, resolved_id)
-            from gateway.session_local_migration import adopts_client_history, resolve_local_target
+            from gateway.session_local_migration import adopts_client_history, resolve_local_target_async
             from gateway.session_policy_refresh import refresh_settled
             from persistence.authority.vocabulary import LEGACY_LOCAL_SOURCES
             # Another viewer's refresh mid-cleanup has committed a policy it has not published yet.
             await refresh_settled(self.authority, ref.session_id)
             store = authority_persistence(self.authority)
-            row = store.sessions.get(ref.session_id)
+            row = await asyncio.to_thread(store.sessions.get, ref.session_id)
             # Canonical LOCAL compression/reset segments keep the receipt on their logical
             # owner, not on the physical transcript ID the history picker / Desktop supplies
             # after list_sessions projects the tip (#139306).
             if row and (row.source in LEGACY_LOCAL_SOURCES | {Platform.LOCAL.value}
-                        or adopts_client_history(self.authority, self.actor, row)):
-                ref = resolve_local_target(self.authority, self.actor, store.lineage.tip(ref.session_id))
+                        or await asyncio.to_thread(adopts_client_history, self.authority, self.actor, row)):
+                tip = await asyncio.to_thread(store.lineage.tip, ref.session_id)
+                ref = await resolve_local_target_async(self.authority, self.actor, tip)
             elif row:
                 # A messaging compression continuation attaches to its lineage root, the session
                 # its lane's turns stream to; the reply names that root.
                 from gateway.session_route_recovery import messaging_owner_ref
-                ref = messaging_owner_ref(self.authority, ref)
+                ref = await asyncio.to_thread(messaging_owner_ref, self.authority, ref)
         if params.get('editor') is not None:
             self.authority.authorize(self.actor, ref, 'session:control')
             from gateway.session_local_mcp import resume_editor_mcp

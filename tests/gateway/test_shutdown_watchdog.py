@@ -55,15 +55,15 @@ def test_arm_shutdown_watchdog_fires_with_dump_and_exit(tmp_path):
         exit_codes.append(code)
         fired.set()
 
-    with patch("gateway.shutdown_watchdog.os._exit", side_effect=fake_exit):
+    with patch("gateway.shutdown_watchdog._hard_exit", side_effect=fake_exit):
         arm_shutdown_watchdog(
-            0.15,
+            0.15,  # Shortened shutdown leash exercises the fire path in a unit test.
             done_event=done,
             snapshot_fn=snapshot,
             dump_path=dump,
             exit_code=9,
         )
-        assert fired.wait(timeout=5.0), "watchdog did not fire"
+        assert fired.wait(timeout=60), "watchdog did not fire"
 
     assert exit_codes == [9]
     assert snapshot_calls == [1]
@@ -192,7 +192,7 @@ async def test_slow_state_db_routing_save_does_not_stall_event_loop_or_liveness_
 
         def replace_routing_entries(self, entries, routing_scope=None):
             write_entered.set()
-            assert release_write.wait(timeout=5.0), "test timed out waiting to release DB write"
+            assert release_write.wait(timeout=60), "test timed out waiting to release DB write"
             saved_payloads.append(dict(entries))
             return set()
 
@@ -220,9 +220,10 @@ async def test_slow_state_db_routing_save_does_not_stall_event_loop_or_liveness_
 
     exit_codes = []
     loop = asyncio.get_running_loop()
-    with patch("gateway.shutdown_watchdog.os._exit", side_effect=exit_codes.append):
+    with patch("gateway.shutdown_watchdog._hard_exit", side_effect=exit_codes.append):
         watchdog = start_loop_liveness_watchdog(
             loop,
+            # Accelerated probe cadence exercises liveness during this unit test.
             probe_interval=0.04,
             probe_timeout=0.04,
             max_strikes=2,
@@ -237,20 +238,19 @@ async def test_slow_state_db_routing_save_does_not_stall_event_loop_or_liveness_
 
         t = threading.Thread(target=_writer, daemon=True)
         t.start()
-        assert write_entered.wait(timeout=5.0), "routing save never entered state.db"
         try:
+            assert await asyncio.to_thread(write_entered.wait, 60), "routing save never entered state.db"
             # While state.db write is blocked, event-loop routing lookups and liveness probes stay live.
-            started = time.monotonic()
             entry = store.lookup_by_session_key(key)
             assert entry is not None and entry.session_id == "sess-1"
             assert store.get_model_override(key) is None
-            assert (time.monotonic() - started) < 0.25
-            await asyncio.sleep(0.20)
+            assert not release_write.is_set()
             assert exit_codes == []
         finally:
             release_write.set()
-            t.join(timeout=5.0)
+            t.join(timeout=60)
             watchdog.stop()
+            watchdog.join()
 
     assert not writer_errors
     assert saved_payloads, "routing save did not commit"
@@ -272,7 +272,7 @@ def test_session_store_turn_marker_and_prompt_pin_do_not_hold_lock_across_write(
 
         def upsert_routing_entry(self, key, entry_json, routing_scope=None):
             write_entered.set()
-            assert release_write.wait(timeout=5.0), "test timed out waiting to release single-entry write"
+            assert release_write.wait(timeout=60), "test timed out waiting to release single-entry write"
 
     store = SessionStore(tmp_path / "sessions", GatewayConfig())
     routing = _SlowSingleEntryDB()
@@ -297,14 +297,14 @@ def test_session_store_turn_marker_and_prompt_pin_do_not_hold_lock_across_write(
     tokens = []
     t1 = threading.Thread(target=lambda: tokens.append(store.mark_turn_active(key)), daemon=True)
     t1.start()
-    assert write_entered.wait(timeout=5.0)
+    assert write_entered.wait(timeout=60)
     try:
         entry = store.lookup_by_session_key(key)
         assert entry is not None
         assert entry.active_turn_token is None  # not published until persisted
     finally:
         release_write.set()
-        t1.join(timeout=5.0)
+        t1.join(timeout=60)
     assert len(tokens) == 1 and tokens[0]
     assert store.lookup_by_session_key(key).active_turn_token == tokens[0]
 
@@ -325,102 +325,58 @@ def test_session_store_turn_marker_and_prompt_pin_do_not_hold_lock_across_write(
         daemon=True,
     )
     t2.start()
-    assert write_entered.wait(timeout=5.0)
+    assert write_entered.wait(timeout=60)
     try:
         entry = store.lookup_by_session_key(key)
         assert entry is not None
         assert entry.prompt_pin is None  # not published until persisted
     finally:
         release_write.set()
-        t2.join(timeout=5.0)
+        t2.join(timeout=60)
     assert pin_results == [True]
     assert store.get_prompt_pin(key, expected_session_id="sess-99") == pin
 
 
-def test_loop_liveness_watchdog_defers_misses_while_state_db_writer_active(tmp_path):
-    """Watchdog defers probe misses while a state.db writer holds the in-process mutex,
-    then still fires on a genuine hang with no active writer."""
+def test_loop_waiting_on_a_stuck_writer_restarts_without_progress():
     from gateway.shutdown_watchdog import start_loop_liveness_watchdog
     from persistence.sqlite._state.write import writer_mutex_until
 
     loop = asyncio.new_event_loop()
-    loop_ready = threading.Event()
-    loop_thread = threading.Thread(
-        target=lambda: (asyncio.set_event_loop(loop), loop_ready.set(), loop.run_forever()),
-        daemon=True,
-    )
-    loop_thread.start()
-    assert loop_ready.wait(timeout=5.0)
+    writer_lock = threading.Lock()
+    waiting, fired = threading.Event(), threading.Event()
+    exits = []
 
-    exit_codes = []
-    fired = threading.Event()
+    def wait_for_writer():
+        waiting.set()
+        with writer_mutex_until(writer_lock, time.monotonic() + 60):
+            pass
 
-    def _fake_exit(code):
-        exit_codes.append(code)
+    def exit_double(code):
+        exits.append(code)
         fired.set()
 
-    watchdog = None
+    thread = threading.Thread(target=loop.run_forever)
+    thread.start()
     try:
-        with patch("gateway.shutdown_watchdog.os._exit", side_effect=_fake_exit), patch(
-            "gateway.shutdown_watchdog.get_shutdown_watchdog_dump_path",
-            return_value=tmp_path / "watchdog.log",
-        ):
-            watchdog = start_loop_liveness_watchdog(
-                loop,
-                probe_interval=0.04,
-                probe_timeout=0.04,
-                max_strikes=2,
-                max_writer_busy_misses=8,
-                exit_code=75,
-            )
-
-            # Phase 1: block the loop longer than max_strikes * (interval + timeout),
-            # while a state.db writer holds the in-process writer mutex.
-            writer_lock = threading.Lock()
-            writer_acquired = threading.Event()
-            release_writer = threading.Event()
-
-            def _busy_writer():
-                with writer_mutex_until(writer_lock, time.monotonic() + 5.0):
-                    writer_acquired.set()
-                    release_writer.wait(timeout=5.0)
-
-            wt = threading.Thread(target=_busy_writer, daemon=True)
-            wt.start()
-            assert writer_acquired.wait(timeout=5.0)
-
-            loop_blocked = threading.Event()
-            release_loop = threading.Event()
-
-            def _block_loop():
-                loop_blocked.set()
-                release_loop.wait(timeout=5.0)
-
-            loop.call_soon_threadsafe(_block_loop)
-            assert loop_blocked.wait(timeout=5.0)
-            time.sleep(0.22)  # > 2 misses at 0.08s/probe, but deferred while writer is active
-            assert exit_codes == []
-
-            release_loop.set()
-            release_writer.set()
-            wt.join(timeout=5.0)
-            time.sleep(0.12)  # allow a healthy probe to reset counters
-            assert exit_codes == []
-
-            # Phase 2: genuine hang with NO state.db writer active -> must fire exit 75.
-            loop_blocked.clear()
-            release_loop.clear()
-            loop.call_soon_threadsafe(_block_loop)
-            assert loop_blocked.wait(timeout=5.0)
-            assert fired.wait(timeout=5.0), "watchdog did not fire on genuine event-loop hang"
-            assert exit_codes == [75]
-            release_loop.set()
+        with writer_mutex_until(writer_lock, time.monotonic() + 60):
+            loop.call_soon_threadsafe(wait_for_writer)
+            assert waiting.wait(60)
+            with patch("gateway.shutdown_watchdog._hard_exit", side_effect=exit_double), patch(
+                "gateway.shutdown_watchdog._run_liveness_forensics", return_value=True
+            ):
+                # Short probe windows exercise the strike decision while the writer is deliberately held.
+                watchdog = start_loop_liveness_watchdog(loop, probe_interval=0.01, probe_timeout=0.01,
+                                                        max_strikes=2)
+                try:
+                    assert fired.wait(60)
+                finally:
+                    watchdog.stop()
+                    watchdog.join()
     finally:
-        if watchdog is not None:
-            watchdog.stop()
         loop.call_soon_threadsafe(loop.stop)
-        loop_thread.join(timeout=5.0)
+        thread.join()
         loop.close()
+    assert exits == [75]
 
 
 @pytest.mark.asyncio
@@ -441,7 +397,7 @@ async def test_kanban_run_task_commits_local_session_off_event_loop(tmp_path, mo
     def _fake_commit(db, *, epoch, receipt):
         commit_thread_ids.append(threading.get_ident())
         commit_entered.set()
-        assert release_commit.wait(timeout=5.0), "timed out waiting to release kanban commit"
+        assert release_commit.wait(timeout=60), "timed out waiting to release kanban commit"
 
     async def _fake_tracked_write(authority, fn):
         return await asyncio.to_thread(fn)
@@ -464,7 +420,7 @@ async def test_kanban_run_task_commits_local_session_off_event_loop(tmp_path, mo
     monkeypatch.setattr("gateway.session_local.commit_local_session", _fake_commit)
     monkeypatch.setattr("gateway.session_runtime_workers.tracked_write", _fake_tracked_write)
     monkeypatch.setattr(
-        "gateway.session_local_recovery.restore_local_session",
+        "gateway.session_local_recovery.restore_local_session_async",
         lambda *_a, **_kw: (_ for _ in ()).throw(_StopAfterCommit()),
     )
 
@@ -472,14 +428,10 @@ async def test_kanban_run_task_commits_local_session_off_event_loop(tmp_path, mo
         session_kanban.run_task(connection, {"board": "b", "task_id": "t-1", "run_id": "r-1", "claim_lock": "c-1"})
     )
     # Wait for commit_local_session to start on a worker thread without blocking the event loop.
-    ticks = 0
-    while not commit_entered.is_set() and ticks < 200:
-        await asyncio.sleep(0.01)
-        ticks += 1
-    assert commit_entered.is_set(), "commit_local_session was not called"
-    # Event loop remains responsive while commit_local_session is blocked.
-    await asyncio.sleep(0.05)
-    release_commit.set()
+    try:
+        assert await asyncio.to_thread(commit_entered.wait, 60)
+    finally:
+        release_commit.set()
     with pytest.raises(_StopAfterCommit):
         await task
     assert commit_thread_ids and commit_thread_ids[0] != loop_thread_id

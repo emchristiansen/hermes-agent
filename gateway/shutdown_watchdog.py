@@ -25,7 +25,7 @@ from typing import Any, Awaitable, Callable, Dict, Iterator, Optional, Sequence
 
 # Top-level, not lazy: at fire time the host may be thrashing, and a first import reads disk.
 from gateway.lifecycle_ledger import sample_memory, sample_oom_kills, sample_pressure_stall
-from persistence.core.writer_activity import active_writer_snapshot, writer_status
+from persistence.core.writer_activity import active_writer_snapshot, writer_wait_progress
 from gateway.loop_stall import MissAssessment, MissVerdict, StallMeter, assess_miss
 from gateway.memory_status import PRESSURE_CRITICAL, _mb, classify_pressure
 from gateway.restart import GATEWAY_SERVICE_RESTART_EXIT_CODE
@@ -182,6 +182,7 @@ def start_loop_liveness_watchdog(
     if not isinstance(loop_thread_id, int):
         loop_thread_id = threading.get_ident()
 
+    exit_process = _hard_exit
     required_opportunity_s = probe_timeout * LOOP_WATCHDOG_REQUIRED_OPPORTUNITY_SHARE
 
     def _watchdog() -> None:
@@ -193,7 +194,7 @@ def start_loop_liveness_watchdog(
             if answers.observe_new():  # answered between probes: the next miss starts a fresh sequence
                 strikes = []
                 writer_busy_misses = 0
-            writer_before, _ = writer_status()
+            writer_before = writer_wait_progress(loop_thread_id)
             counters_before = meter.sample()
             probe_event = answers.issue()
             try:
@@ -224,11 +225,9 @@ def start_loop_liveness_watchdog(
                 # Not a strike, and no answer either: the strikes so far stand.
                 _log_host_stall_miss(miss, strikes=len(strikes), max_strikes=max_strikes)
                 continue
-            writer_after, active = writer_status()
-            if writer_after != writer_before:
-                writer_busy_misses = 0
-                continue
-            if active and writer_busy_misses < max_writer_busy_misses:
+            writer_after = writer_wait_progress(loop_thread_id)
+            if (writer_busy_misses < max_writer_busy_misses and writer_before and writer_after
+                    and writer_after[0] is writer_before[0] and writer_after[1] > writer_before[1]):
                 writer_busy_misses += 1
                 continue
             strikes.append(miss)
@@ -240,7 +239,8 @@ def start_loop_liveness_watchdog(
                                        probe_interval=probe_interval, probe_timeout=probe_timeout,
                                        loop_thread_id=loop_thread_id, answers=answers,
                                        strike_assessments=strikes, writer_busy_misses=writer_busy_misses):
-                _hard_exit(exit_code)
+                exit_process(exit_code)
+                return
             # Stood down: a stop() won (the wait above then ends the loop), or the loop answered a probe while
             # the forensics ran, which withdraws the restart; the next miss starts a fresh strike sequence.
             strikes = []
@@ -585,6 +585,7 @@ def arm_shutdown_watchdog(
     ``done_event`` is set within ``delay_s``, else dumps diagnostics and ``os._exit(exit_code)``,
     recording ``reason``. Never raises; returns ``done_event`` for disarming."""
     done = done_event if done_event is not None else threading.Event()
+    exit_process = _hard_exit
     delay = _coerce_float(delay_s, DEFAULT_SHUTDOWN_WATCHDOG_GRACE_S)
     if delay <= 0:
         return done
@@ -619,7 +620,7 @@ def arm_shutdown_watchdog(
             release_gateway_runtime_lock()
         _drain_log_queue_quietly()
         _mark_exited_quietly(exit_code, reason, runtime_status=runtime_status)
-        _hard_exit(exit_code)
+        exit_process(exit_code)
     try:
         threading.Thread(target=_watchdog, daemon=True, name=name).start()
     except Exception:
