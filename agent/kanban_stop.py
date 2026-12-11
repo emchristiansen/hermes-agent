@@ -9,6 +9,8 @@ instead of exiting.
 from __future__ import annotations
 
 import os
+import sqlite3
+from pathlib import Path
 from typing import Any, Iterable, Optional
 
 from agent.delegation_context import owned_kanban_task
@@ -61,6 +63,82 @@ def session_called_kanban_terminal(messages: Iterable[dict] | None) -> bool:
     return False
 
 
+def card_persisted_scheduled_handoff(
+    task_id: Optional[str] = None,
+    *,
+    db_path: Optional[str] = None,
+    run_id: Optional[int | str] = None,
+    claim_lock: Optional[str] = None,
+) -> bool:
+    """True when this worker's fenced run persisted a ``scheduled`` handoff in the board DB
+    (e.g. via ``hermes kanban schedule`` in the terminal rather than the ``kanban_schedule`` tool).
+
+    Fail-closed: requires a task id, an existing ``HERMES_KANBAN_DB``, and a fenced
+    ``HERMES_KANBAN_RUN_ID`` whose latest ``task_runs`` row is terminal with
+    ``status='scheduled'`` and ``outcome='scheduled'``, while ``tasks`` is ``scheduled`` with
+    ``current_run_id IS NULL``. When ``HERMES_KANBAN_CLAIM_LOCK`` is present it must also match
+    the closed run's ``claim_lock``.
+    """
+    tid = (task_id if task_id is not None else owned_kanban_task() or "").strip()
+    if not tid:
+        return False
+
+    raw_db = db_path if db_path is not None else os.environ.get("HERMES_KANBAN_DB")
+    db = (raw_db or "").strip()
+    if not db or not Path(db).is_file():
+        return False
+
+    raw_run_id = run_id if run_id is not None else os.environ.get("HERMES_KANBAN_RUN_ID")
+    run_id_str = str(raw_run_id if raw_run_id is not None else "").strip()
+    if not run_id_str:
+        return False
+    try:
+        expected_run_id = int(run_id_str)
+    except ValueError:
+        return False
+
+    raw_lock = claim_lock if claim_lock is not None else os.environ.get("HERMES_KANBAN_CLAIM_LOCK")
+    lock_env = str(raw_lock if raw_lock is not None else "").strip()
+
+    try:
+        conn = sqlite3.connect(f"{Path(db).absolute().as_uri()}?mode=ro", uri=True)
+        try:
+            conn.row_factory = sqlite3.Row
+            task_row = conn.execute(
+                "SELECT status, current_run_id FROM tasks WHERE id = ?",
+                (tid,),
+            ).fetchone()
+            if task_row is None:
+                return False
+            if (task_row["status"] or "") != "scheduled":
+                return False
+            if task_row["current_run_id"] is not None:
+                return False
+
+            latest = conn.execute(
+                "SELECT id, status, outcome, ended_at, claim_lock "
+                "FROM task_runs WHERE task_id = ? ORDER BY id DESC LIMIT 1",
+                (tid,),
+            ).fetchone()
+            if latest is None:
+                return False
+            if int(latest["id"]) != expected_run_id:
+                return False
+            if latest["ended_at"] is None:
+                return False
+            if (latest["status"] or "") != "scheduled":
+                return False
+            if (latest["outcome"] or "") != "scheduled":
+                return False
+            if lock_env and (latest["claim_lock"] or "") != lock_env:
+                return False
+            return True
+        finally:
+            conn.close()
+    except Exception:
+        return False
+
+
 def build_kanban_stop_nudge(
     *,
     messages: Iterable[dict] | None = None,
@@ -69,11 +147,12 @@ def build_kanban_stop_nudge(
     task_id: Optional[str] = None,
 ) -> Optional[str]:
     """Synthetic follow-up when a kanban worker exits without a terminal tool; ``None`` when
-    the guard should not fire (not a kanban worker, already completed/blocked, budget exhausted)."""
+    the guard should not fire (not a kanban worker, already completed/blocked/scheduled, budget exhausted)."""
     if (
         not kanban_stop_nudge_enabled()
         or attempts >= max_attempts
         or session_called_kanban_terminal(messages)
+        or card_persisted_scheduled_handoff(task_id=task_id)
     ):
         return None
 
@@ -106,4 +185,9 @@ def build_kanban_stop_nudge(
     )
 
 
-__all__ = ["build_kanban_stop_nudge", "kanban_stop_nudge_enabled", "session_called_kanban_terminal"]
+__all__ = [
+    "build_kanban_stop_nudge",
+    "card_persisted_scheduled_handoff",
+    "kanban_stop_nudge_enabled",
+    "session_called_kanban_terminal",
+]
