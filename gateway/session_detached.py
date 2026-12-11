@@ -181,7 +181,8 @@ def watch_routes(runner, store) -> None:
                 reconcile()
 
         async def resolve_on_worker():
-            publish(await asyncio.to_thread(resolve))
+            from gateway.session_route_retry import read_owner_version
+            publish(await read_owner_version(resolve))
 
         def reconcile():
             from gateway.session_runtime_workers import track_mutation
@@ -189,7 +190,13 @@ def watch_routes(runner, store) -> None:
 
         if not on_owner_loop():
             # Queue publication before the writer returns to its awaiting coroutine.
-            loop.call_soon_threadsafe(publish, resolve())
+            from gateway.session_route_retry import OwnerReadAdvanced
+            try:
+                resolved = resolve()
+            except OwnerReadAdvanced:
+                loop.call_soon_threadsafe(reconcile)
+            else:
+                loop.call_soon_threadsafe(publish, resolved)
         elif session_id in authority.sessions and store.cached_session_id(route) == session_id:
             authority.name_lane(route, session_id, origin)
         else:
@@ -268,6 +275,7 @@ async def follow_detached_pin(runner, evt):
     entry = await asyncio.to_thread(store.lookup_by_session_key, key) if authority is not None else None
     if authority is None or entry is None:
         return evt
+    physical = entry.session_id
     verdict, _owner, target = await runner._classify_completion_owner(pinned, key)
     if verdict != 'deliver':
         return evt
@@ -281,8 +289,8 @@ async def follow_detached_pin(runner, evt):
             row = authority.persistence.sessions.get(target)
             return owner if row is not None and not row.ended_at else None
 
-    physical = entry.session_id
-    session_id = await asyncio.to_thread(detached_owner)
+    from gateway.session_route_retry import read_owner_version
+    session_id = await read_owner_version(detached_owner)
     if session_id is None or store.cached_session_id(key) != physical:
         return evt
     live = _mounted(authority, session_id)

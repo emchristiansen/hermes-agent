@@ -200,13 +200,15 @@ def prepare_local_route(authority, sid):
     """Prepare a binding and the route sample that publication must still match."""
     from gateway.session_local_startup import _route_snapshot
     store = authority.runner.session_store
-    item = prepare_local_session(authority, sid, catch_up=False)
-    receipt, _, route, entry, _ = item
+    # A local DM's route is keyed by its chat ID, including for legacy-adopted receipts.
+    route = store._generate_session_key(local_source(authority, sid, None))
     with routing_lock(store):
         store._ensure_loaded_locked()
         snapshot = _route_snapshot(store, route)
     with owner_snapshot(authority_persistence(authority)):
-        if _stored_receipt(authority, sid) != receipt:
+        item = prepare_local_session(authority, sid, catch_up=False)
+        receipt, _, validated_route, entry, _ = item
+        if validated_route != route:
             raise RouteAdvanced()
         if (snapshot and snapshot[0] != entry.session_id and snapshot[0] not in receipt.get('lineage', [sid])
                 and same_compression_owner(authority_persistence(authority), snapshot[0], entry.session_id)):

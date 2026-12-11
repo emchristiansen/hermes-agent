@@ -70,16 +70,10 @@ def authority_persistence(authority):
     return authority.persistence
 
 
-@contextlib.contextmanager
 def owner_snapshot(store):
-    """Read one generation of this profile, including when the pool has no reader to pin."""
-    from gateway.session_route_retry import RouteAdvanced
-    with store.messages.read_snapshot() as consistent:
-        try:
-            yield
-        finally:
-            if not consistent():
-                raise RouteAdvanced()
+    """Reject an ownership decision if its profile read crossed durable versions."""
+    from gateway.session_route_retry import OwnerReadAdvanced
+    return store.messages.read_snapshot(on_change=OwnerReadAdvanced)
 
 
 def compression_owner(store, session_id):

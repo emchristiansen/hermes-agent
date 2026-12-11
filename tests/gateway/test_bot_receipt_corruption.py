@@ -141,7 +141,7 @@ async def test_legacy_migration_skips_structurally_corrupt_neighbor(monkeypatch,
         authority = SimpleNamespace(
             persistence=SimpleNamespace(
                 sessions=SimpleNamespace(get_by_title=lambda title: SimpleNamespace(session_id="tip")),
-                messages=SimpleNamespace(read_snapshot=lambda: nullcontext(lambda: True)),
+                messages=SimpleNamespace(read_snapshot=lambda **kwargs: nullcontext(lambda: True)),
                 lineage=SimpleNamespace(lineage=lambda session_id: ("legacy-session", "tip"))),
         )
         ref = SimpleNamespace(session_id="tip")

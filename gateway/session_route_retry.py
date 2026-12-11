@@ -9,6 +9,10 @@ class RouteAdvanced(AuthorityRefusal):
         super().__init__('session_busy', field='route')
 
 
+class OwnerReadAdvanced(RouteAdvanced):
+    """A profile read lost its durable version before the ownership decision finished."""
+
+
 class DifferentRouteOwner(AuthorityRefusal):
     """Durable evidence identifies another owner on the still-current route."""
 
@@ -26,3 +30,8 @@ async def read_stable_route(read, *args, advanced=RouteAdvanced):
         except advanced:
             await asyncio.sleep(delay)
     return await read(*args)
+
+
+async def read_owner_version(read, *args):
+    """Repeat only a read invalidated by a concurrent commit, off the owner loop."""
+    return await read_stable_route(asyncio.to_thread, read, *args, advanced=OwnerReadAdvanced)

@@ -1186,8 +1186,13 @@ class MessageRepository(Protocol):
         """``(content, api_content)`` of every row that references spilled-over tool results or proactive-prune originals (``session_rules.media.ARCHIVE_POINTER_MARKERS``), in no defined order, streamed in batches inside one read that ends when the iterator is exhausted or closed: no row cap, so memory is bounded by what the caller keeps."""
         ...
 
-    def read_snapshot(self) -> ContextManager[ReadCheck]:
-        """Every read this thread makes through this store inside the block sees one generation of the scope: one read transaction where the backend has one to give (``ReadCheck.pinned``), whose ``consistent()`` turns false when it ended early, so the caller reads again. Without one each read is its own and ``consistent()`` is false once any write landed since the block began, so the reads saw one generation exactly when it is true. No lock is held across the block, and a write from inside it never waits on the block. Re-entrant."""
+    def read_snapshot(self, *, on_change: Callable[[], Exception] | None = None) -> ContextManager[ReadCheck]:
+        """Group this thread's reads of the store at one durable generation.
+        A pinned reader uses one transaction and remains consistent while that transaction is open.
+        Without a pinned reader, consistency requires that no write occurred during the read.
+        Nested reads share the snapshot, and writes never wait on a lock held across the block.
+        Supply on_change to reject a result or exception obtained from mixed generations.
+        """
         ...
 
     def display_index_complete(self, session_id: SessionId) -> bool:

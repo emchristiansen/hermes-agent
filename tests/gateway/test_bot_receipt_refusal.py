@@ -285,7 +285,8 @@ async def test_automatic_retry_refuses_a_target_owned_by_another_conversation(bo
 
 
 @pytest.mark.asyncio
-async def test_retry_validates_the_binding_at_one_generation(bot, monkeypatch):
+@pytest.mark.parametrize('pooled', [True, False])
+async def test_retry_validates_the_binding_at_one_generation(bot, monkeypatch, pooled):
     from concurrent.futures import ThreadPoolExecutor
     from gateway import session_bot
     from tests.gateway.test_local_resume_compression_child import _compress
@@ -312,6 +313,9 @@ async def test_retry_validates_the_binding_at_one_generation(bot, monkeypatch):
     async def retry_target(authority, actor):
         if actor.transport_id == 'bot-delivery-retry':
             with monkeypatch.context() as patch:
+                if not pooled:
+                    from tests.fixtures.storage_holder import raw_holder
+                    patch.setattr(raw_holder(db), '_checkout_read_conn', lambda: None)
                 patch.setattr(db.bindings, 'compression_adoptable', advance)
                 return await target(authority, actor)
         return await target(authority, actor)

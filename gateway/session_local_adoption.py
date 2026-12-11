@@ -10,6 +10,7 @@ import asyncio
 import logging
 from functools import partial
 
+from gateway.session_route_retry import OwnerReadAdvanced, read_owner_version
 from persistence.core.errors import AuthorityRefusal
 
 logger = logging.getLogger(__name__)
@@ -41,6 +42,8 @@ def _due(authority, sid):
         with owner_snapshot(store):
             receipt = owned_receipt(authority, sid)[0]
             return receipt if store.bindings.compression_adoptable(_binding(receipt)) else None
+    except OwnerReadAdvanced:
+        raise
     except (KeyError, TypeError, ValueError, AttributeError):
         return None  # the restore refuses this receipt and logs the check that failed
 
@@ -55,7 +58,7 @@ async def adopt_before_restore(authority, sid, *, tracked=True):
     """Commit *sid*'s due catch-up in a worker, so the restore that follows only reads.
 
     ``tracked=False``: an authority still being built, not yet published for retirement to join."""
-    receipt = await asyncio.to_thread(_due, authority, sid)
+    receipt = await read_owner_version(_due, authority, sid)
     if receipt is None:
         return True
     write = partial(_adopt, authority, sid, receipt)

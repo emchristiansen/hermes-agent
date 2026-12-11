@@ -14,7 +14,7 @@ import time
 from agent.turn_author import parse_turn_author
 
 from gateway.session_contract import SessionActor, SessionRef
-from gateway.session_route_retry import DifferentRouteOwner, RouteAdvanced, read_stable_route
+from gateway.session_route_retry import DifferentRouteOwner, RouteAdvanced, read_owner_version, read_stable_route
 from gateway.config import Platform
 from gateway.platforms.event import MessageEvent
 from gateway.session_persistence import (authority_persistence, compression_owner, owner_rule, owner_snapshot,
@@ -238,7 +238,7 @@ async def _target(authority, actor):
     routes = authority.runner.session_store
 
     async def resolve():
-        holder, tip, lane = await asyncio.to_thread(_titled_bot_target, authority, actor.subject)
+        holder, tip, lane = await read_owner_version(_titled_bot_target, authority, actor.subject)
         if tip is None:
             ref, displaced = await _create_bot_chat(authority, actor, displace=holder)
             if ref is None:
@@ -413,7 +413,7 @@ async def _create_bot_chat(authority, actor, *, displace=None):
                 return (held, displaceable_bot_chat(authority, held, actor.subject)
                         if held is not None and displace == held.session_id else None)
 
-        held, eligible = await asyncio.to_thread(current_holder)
+        held, eligible = await read_owner_version(current_holder)
         if held is not None:
             if displace is None or eligible != displace:
                 return None, None
@@ -427,7 +427,7 @@ async def _create_bot_chat(authority, actor, *, displace=None):
                 return None, None
         # The Bot Chat follows its profile whoever mints it (a Bot or cron delivery, a peer DM),
         # the same contract Desktop's create asks for. A later profile change reaches it.
-        request_id = await asyncio.to_thread(_bot_chat_creation_id, authority, actor)
+        request_id = await read_owner_version(_bot_chat_creation_id, authority, actor)
         params = {'request_id': request_id, 'source': 'cli', 'cwd': str(Path.home()),
                   'follow_profile_config': True}
         # A creation staged by an older build, before this flag, resumes as it was staged.
@@ -680,7 +680,7 @@ async def _maybe_retry(authority, home, path, record):
                     return AuthorityRefusal('open_user_tail')
                 return None
 
-        refusal = await asyncio.to_thread(retry_refusal)
+        refusal = await read_owner_version(retry_refusal)
         if authority.runner.session_store.cached_session_id(live.route) != target:
             raise RouteAdvanced()
         if refusal:
@@ -800,7 +800,7 @@ async def _migrate(authority, actor, home, root):
         owner = record['owner']
         if owner['profile_home'] != str(home):
             continue
-        if not await asyncio.to_thread(owns_ticket, owner['session_id']):
+        if not await read_owner_version(owns_ticket, owner['session_id']):
             continue
         from hermes_cli.active_sessions import active_session_liveness_guard
         with active_session_liveness_guard(owner['session_id'], registry_home=home) as active:
@@ -853,7 +853,7 @@ async def recover_bot_deliveries(authority):
                 continue
             await write_receipt(home, record)
             remember_receipt(authority, home, record)
-        target = await asyncio.to_thread(_owned_recovery_target, store)
+        target = await read_owner_version(_owned_recovery_target, store)
         if target is None:
             return  # Unowned history requires a native ticket, never the first remote sender.
         actor = SessionActor(target.user_id, authority.profile_id,
@@ -999,7 +999,7 @@ async def _deliver(connection, params):
                             or (owns_target and title.displaced is not None
                                 and same_compression_owner(store, pinned, title.displaced)))
 
-            accepted = await asyncio.to_thread(accepts_pin)
+            accepted = await read_owner_version(accepts_pin)
             if authority.runner.session_store.cached_session_id(entry.session_key) != target:
                 raise RouteAdvanced()
             if not accepted:
@@ -1042,7 +1042,7 @@ async def _settle(connection, params):
     async with mailbox_lock(authority):
         _, record = await read_receipt(home, key)
         if record is None:
-            record = await asyncio.to_thread(_not_sent_record, authority, actor, home, key, message, author, category)
+            record = await read_owner_version(_not_sent_record, authority, actor, home, key, message, author, category)
             await write_receipt(home, record)
             logging.getLogger(__name__).info('Bot Chat delivery %s settled as not sent (%s)', key, record['reason'])
         _require_same_delivery(record, actor, message, author, category)
