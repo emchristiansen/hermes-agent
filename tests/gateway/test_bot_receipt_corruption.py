@@ -5,6 +5,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from gateway.config import Platform
 from gateway.session_authority import admission_row
 from gateway.session_bot import _migrate, recover_bot_deliveries
 from gateway.session_results import retain_result
@@ -68,7 +69,7 @@ async def test_recovery_skips_structurally_corrupt_canonical_neighbor(tmp_path):
                 },
             )
 
-        await recover_bot_deliveries(SimpleNamespace(db=db, persistence=db, waiters={}))
+        await recover_bot_deliveries(SimpleNamespace(db=db, persistence=db, sessions={}, waiters={}))
 
         with _locked(tmp_path) as root:
             recovered = _read(root / f"{healthy_key}.json")
@@ -104,7 +105,7 @@ async def test_recovery_does_not_hide_real_admission_lookup_failure(tmp_path, ca
                 },
             )
 
-        await recover_bot_deliveries(SimpleNamespace(db=db, persistence=db, waiters={}))
+        await recover_bot_deliveries(SimpleNamespace(db=db, persistence=db, sessions={}, waiters={}))
         assert f"Bot delivery {key} not recovered: storage_unavailable" in caplog.text
         with _locked(tmp_path) as root:
             assert _read(root / f"{key}.json")["status"] == "canonical"
@@ -138,10 +139,10 @@ async def test_legacy_migration_skips_structurally_corrupt_neighbor(monkeypatch,
         _write(root / f"{damaged_key}.json", {"owner": {}})
 
         authority = SimpleNamespace(
-            persistence=SimpleNamespace(lineage=SimpleNamespace(tip=lambda session_id: "tip")),
+            persistence=SimpleNamespace(lineage=SimpleNamespace(lineage=lambda session_id: ("legacy-session", "tip"))),
         )
         ref = SimpleNamespace(session_id="tip")
-        live = object()
+        live = SimpleNamespace(source=SimpleNamespace(platform=Platform.LOCAL))
         entry = SimpleNamespace(session_id="tip")
         async def target(authority, actor):
             return ref, live, entry

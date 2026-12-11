@@ -15,7 +15,8 @@ from agent.turn_author import parse_turn_author
 from gateway.session_contract import SessionActor, SessionRef
 from gateway.config import Platform
 from gateway.platforms.event import MessageEvent
-from gateway.session_persistence import routing_lock, authority_persistence, owner_rule
+from gateway.session_persistence import (authority_persistence, compression_owner, owner_rule,
+                                         routing_lock, same_compression_owner)
 from persistence.authority.vocabulary import STEERING
 from persistence.core.errors import AuthorityRefusal
 from tools.bot_failure_reasons import HELD_NOT_SENT, UNKNOWN
@@ -277,14 +278,14 @@ def release_superseded_bot_chat(persistence, store, route, session_id):
     interface handle of the store holding *session_id*."""
     from gateway.session_route_recovery import _messaging_platform
     from persistence.authority.vocabulary import LEGACY_LOCAL_SOURCES
-    root = (persistence.lineage.lineage(session_id) or [session_id])[0]
+    root = compression_owner(persistence, session_id) or session_id
     row = persistence.sessions.get(root)
     if (row is None or row.title != 'Bot Chat' or row.created_source not in LEGACY_LOCAL_SOURCES
             or _messaging_platform(row.source) is None):
         return
     with routing_lock(store):
         entry = store._entry_locked(route)
-    if entry is None or (persistence.lineage.lineage(entry.session_id) or [entry.session_id])[0] == root:
+    if entry is None or same_compression_owner(persistence, entry.session_id, root):
         return  # the lane still holds it
     if _displace_bot_chat(persistence, root):
         logger.info("Bot Chat %s was handed off to %s and that lane moved on: moved it aside", root, route)
@@ -338,7 +339,7 @@ def _moved_aside_by_this_door(authority, holder, pinned):
     if holder is None:
         return False
     store = authority_persistence(authority)
-    if pinned not in (holder.session_id, store.lineage.tip(holder.session_id)):
+    if not same_compression_owner(store, pinned, holder.session_id):
         return False
     current = store.sessions.get(holder.session_id)
     return str((current.title if current is not None else None) or '').startswith('Bot Chat (')
@@ -588,7 +589,9 @@ def _retry_eligible(authority, record):
     admission SETTLED ``failed`` with a committed result whose error classifies transient (429/5xx/
     context overflow). queued/started/unknown admissions never qualify — unknown execution is never
     replayed — and the retry itself is never retried."""
-    if (record.get('retry') or {}).get('refused') or _retry_admission(authority, record):
+    # Older receipts recorded route-read exhaustion as a terminal refusal before any retry row.
+    refused = (record.get('retry') or {}).get('refused')
+    if refused not in (None, 'session_busy') or _retry_admission(authority, record):
         return False
     store = authority_persistence(authority)
     row = store.admissions.get(admission_id=record['admission_id'])
@@ -623,24 +626,31 @@ async def _maybe_retry(authority, home, path, record):
     operator = {'session:operator'} if record.get('operator') is True else set()
     actor = SessionActor(record['principal_id'], authority.profile_id,
                       frozenset({'session:submit', 'session:read'} | operator), 'bot-delivery-retry')
+    from gateway.session_route_retry import DifferentRouteOwner, RouteAdvanced
+    expected = record['session_id']
     try:
         authority._require_admission_open()
         ref, live, entry = await _target(authority, actor)
-        if ref.session_id != record['session_id']:
-            raise AuthorityRefusal('admission_conflict')
-        if await asyncio.to_thread(authority_persistence(authority).messages.latest_conversation_role, entry.session_id) == 'user':
+        target = entry.session_id
+
+        def owns_retry():
+            store = authority_persistence(authority)
+            return (same_compression_owner(store, expected, ref.session_id)
+                    and same_compression_owner(store, expected, target))
+
+        if not await asyncio.to_thread(owns_retry):
+            raise DifferentRouteOwner()
+        if await asyncio.to_thread(authority_persistence(authority).messages.latest_conversation_role, target) == 'user':
             raise AuthorityRefusal('open_user_tail')
     except AuthorityRefusal as exc:
-        if exc.reason == 'runtime_draining':
-            # No retry was attempted. Keep the local projection pending until startup recovery
-            # can perform the same derived retry, rather than exposing an interim failure.
-            record.update(status='claimed', reply='')
-            return
-        record['retry'] = {'identity': identity, 'refused': exc.reason}
+        if isinstance(exc, RouteAdvanced) or exc.reason == 'runtime_draining':
+            record.update(status='claimed', reply='', retry={'identity': identity})
+        else:
+            record['retry'] = {'identity': identity, 'refused': exc.reason}
         await write_receipt(home, record)
         return
     event = MessageEvent(text=record['message'], source=live.source, internal=True,
-        message_id=identity, metadata={'gateway_session_key': live.route, 'gateway_session_id': entry.session_id})
+        message_id=identity, metadata={'gateway_session_key': live.route, 'gateway_session_id': expected})
     from gateway.session_automation import automation_notification_metadata
     event.metadata.update(automation_notification_metadata(record))
     if record.get('author') is not None:
@@ -651,11 +661,16 @@ async def _maybe_retry(authority, home, path, record):
     try:
         await authority.admit_automation(authority.runner._adapter_for_source(live.source), event, identity)
     except AuthorityRefusal as exc:
-        if exc.reason != 'queue_full':
+        if await asyncio.to_thread(_retry_admission, authority, record):
+            raise  # The row owns the outcome of a write that committed before the refusal.
+        if isinstance(exc, RouteAdvanced) or exc.reason in {'runtime_draining', 'queue_full'}:
+            record.update(status='claimed', reply='', retry={'identity': identity})
+        elif isinstance(exc, DifferentRouteOwner):
+            record['status'] = 'failed'
+            record['retry'] = {'identity': identity, 'refused': exc.reason}
+        else:
             raise
-        # Nothing was admitted: keep the delivery pending (as for a drain) so the next wake or
-        # delivery performs the same derived retry once the FIFO has room.
-        record.update(status='claimed', reply='')
+        await write_receipt(home, record)
         return
     await _project_and_watch(authority, home, record)
     await write_receipt(home, record)
@@ -730,11 +745,16 @@ async def _migrate(authority, actor, home, root):
     if not legacy:
         return
     ref, live, entry = await _target(authority, actor)
+    target = entry.session_id
+    if live.source.platform != Platform.LOCAL and not await asyncio.to_thread(
+            same_compression_owner, authority_persistence(authority), ref.session_id, target):
+        return  # A handoff no longer owns this route; keep its unadmitted tickets for a fresh read.
     for path, record in sorted(legacy, key=lambda item: _legacy_order(*item)):
         owner = record['owner']
         if owner['profile_home'] != str(home):
             continue
-        if await asyncio.to_thread(authority_persistence(authority).lineage.tip, owner['session_id']) != entry.session_id:
+        if not await asyncio.to_thread(same_compression_owner, authority_persistence(authority),
+                                       owner['session_id'], target):
             continue
         from hermes_cli.active_sessions import active_session_liveness_guard
         with active_session_liveness_guard(owner['session_id'], registry_home=home) as active:
@@ -745,7 +765,7 @@ async def _migrate(authority, actor, home, root):
             await write_receipt(home, record, expect='claimed')
             continue
         await _admit(authority, actor, home, root, _delivery_id(record['delivery_id']),
-                     record['message'], ref, live, entry, author=parse_turn_author(record.get('author')), legacy=record,
+                     record['message'], ref, live, target, author=parse_turn_author(record.get('author')), legacy=record,
                      notification_category=record.get('notification_category', 'result'))
 
 
@@ -918,12 +938,22 @@ async def _deliver(connection, params):
                 raise AuthorityRefusal('unknown_execution')
             holder = await asyncio.to_thread(authority_persistence(authority).sessions.get_by_title, 'Bot Chat')
             ref, live, entry = await _target(authority, actor)
-            pinned = params.get('session_id', entry.session_id)
-            if pinned != entry.session_id:
-                moved = await asyncio.to_thread(_moved_aside_by_this_door, authority, holder, pinned)
-                if not moved or authority.sessions.get(ref.session_id) is not live or live.route != entry.session_key:
-                    raise AuthorityRefusal('admission_conflict')
-            return await _admit(authority, actor, home, root, key, message, ref, live, entry, author=author,
+            target = entry.session_id
+            source = live.source
+            pinned = params.get('session_id', target)
+
+            def accepts_pin():
+                store = authority_persistence(authority)
+                if source.platform != Platform.LOCAL and not same_compression_owner(store, ref.session_id, target):
+                    return False
+                return (same_compression_owner(store, pinned, target)
+                        or _moved_aside_by_this_door(authority, holder, pinned))
+
+            if not await asyncio.to_thread(accepts_pin):
+                raise AuthorityRefusal('admission_conflict')
+            if authority.sessions.get(ref.session_id) is not live or live.source is not source or live.route != entry.session_key:
+                raise AuthorityRefusal('not_found')
+            return await _admit(authority, actor, home, root, key, message, ref, live, target, author=author,
                                 notification_category=category)
         except AuthorityRefusal as exc:
             raise await _held_by_another_writer(home, key, exc) or exc
@@ -959,7 +989,7 @@ async def _settle(connection, params):
     async with mailbox_lock(authority):
         _, record = await read_receipt(home, key)
         if record is None:
-            record = _not_sent_record(authority, actor, home, key, message, author, category)
+            record = await asyncio.to_thread(_not_sent_record, authority, actor, home, key, message, author, category)
             await write_receipt(home, record)
             logging.getLogger(__name__).info('Bot Chat delivery %s settled as not sent (%s)', key, record['reason'])
         _require_same_delivery(record, actor, message, author, category)
@@ -978,7 +1008,7 @@ def _not_sent_record(authority, actor, home, key, message, author, category):
     if admitted or row is None:
         raise AuthorityRefusal('unknown_execution')
     from gateway.session_automation import automation_notification_metadata
-    record = dict(delivery_id=key, profile_home=str(home), session_id=store.lineage.tip(row.session_id),
+    record = dict(delivery_id=key, profile_home=str(home), session_id=compression_owner(store, row.session_id) or row.session_id,
                   principal_id=actor.subject, message=message, status='failed', refused=True, reply='',
                   error='Settled as not sent after a session-writer refusal', reason=HELD_NOT_SENT)
     record.update(automation_notification_metadata({'notification_category': category}))
@@ -1003,7 +1033,7 @@ async def _held_by_another_writer(home, key, exc):
     return held
 
 
-async def _admit(authority, actor, home, root, key, message, ref, live, entry, author=None, legacy=None,
+async def _admit(authority, actor, home, root, key, message, ref, live, target, author=None, legacy=None,
                  notification_category='result'):
     from gateway.session_automation import automation_notification_metadata
     from gateway.session_route_retry import DifferentRouteOwner
@@ -1011,11 +1041,11 @@ async def _admit(authority, actor, home, root, key, message, ref, live, entry, a
     path = root / f'{key}.json'
     event = MessageEvent(text=message, source=live.source, internal=True,
         message_id='bot:' + key, metadata={'gateway_session_key': live.route,
-                                         'gateway_session_id': entry.session_id})
+                                         'gateway_session_id': target})
     event.metadata.update(notification)
     if author is not None:
         event.metadata['turn_author'] = dict(author)
-    # Pin the physical target before committing. A process death in this
+    # Pin the logical admission owner before committing. A process death in this
     # two-store window leaves an explicit unknown record, never a new target.
     record = dict(legacy or {}, delivery_id=key, profile_home=str(home), session_id=ref.session_id,
         principal_id=actor.subject, message=message, status='ambiguous')

@@ -70,6 +70,24 @@ def authority_persistence(authority):
     return authority.persistence
 
 
+def compression_owner(store, session_id):
+    """The verified logical owner in this profile, or None if the transcript is unknown."""
+    if not isinstance(session_id, str) or not session_id:
+        return None
+    lineage = store.lineage.lineage(session_id)
+    return lineage[0] if lineage else None
+
+
+def same_compression_owner(store, left, right):
+    """An exact transcript pin or two verified members of the same compression lineage."""
+    if not isinstance(left, str) or not left or not isinstance(right, str) or not right:
+        return False
+    if left == right:
+        return True
+    owner = compression_owner(store, left)
+    return owner is not None and owner == compression_owner(store, right)
+
+
 def owner_rule():
     """The host data the store's owner rule reads (``OwnerRule``): this machine's owner subject, the dashboard
     sign-in providers whose stamps name that owner (a plugin-registered provider counts too), and every shipped
