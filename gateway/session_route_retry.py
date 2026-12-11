@@ -1,13 +1,9 @@
 """Retry a route read before committing a producer admission."""
 import asyncio
 
+from persistence.authority.admissions import RouteAdvanced
 from persistence.core.errors import AuthorityRefusal
 from tools.bot_failure_reasons import UNKNOWN_ADMISSION_OWNER
-
-
-class RouteAdvanced(AuthorityRefusal):
-    def __init__(self):
-        super().__init__('session_busy', field='route')
 
 
 class OwnerReadAdvanced(RouteAdvanced):

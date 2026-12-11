@@ -343,3 +343,47 @@ async def test_transferred_original_without_a_recorded_epoch_requires_a_fresh_de
     answer = await session_bot.deliver(bot.connection, params)
     assert (answer['status'], answer['reason']) == ('failed', UNKNOWN_ADMISSION_OWNER)
     assert len(authority.persistence.admissions.list(session_id=bot.chat, pending_only=False)) == 1
+
+
+@pytest.mark.parametrize('reset_first', [True, False], ids=['reset-first', 'admission-first'])
+@pytest.mark.asyncio
+async def test_exhaustion_orders_original_admission_and_drains_next_delivery(bot, monkeypatch, reset_first):
+    from gateway import session_automation
+    from gateway.session_bot import deliver
+    from gateway.session_contract import SessionRef
+    from gateway.session_route_retry import DifferentRouteOwner
+    from tests.gateway.test_session_bot_retry import _settle_quietly
+
+    authority = bot.authority
+    ref = SessionRef(authority.profile_id, bot.chat)
+    route = authority.sessions[bot.chat].route
+    first = dict(id='4' * 32, profile='default', message='original', session_id=bot.chat)
+    next_delivery = dict(id='5' * 32, profile='default', message='next')
+    reset = session_automation._reset_and_retarget_local
+    snapshot = session_automation.snapshot_automation
+
+    async def reset_after_snapshot(*args):
+        candidate = await snapshot(*args)
+        await reset(authority, authority.runner, route, bot.chat, ref)
+        return candidate
+
+    with monkeypatch.context() as patch:
+        patch.setattr(authority, '_schedule', lambda ref: None)
+        if reset_first:
+            patch.setattr(session_automation, 'snapshot_automation', reset_after_snapshot)
+            with pytest.raises(DifferentRouteOwner):
+                await deliver(bot.connection, first)
+            assert not authority.persistence.admissions.match(request_id='bot:' + first['id'])
+        else:
+            await deliver(bot.connection, first)
+            fresh = await reset(authority, authority.runner, route, bot.chat, ref)
+            original, = authority.persistence.admissions.list(session_id=bot.chat)
+            descriptor = original.payload['local_automation_v1']
+            assert descriptor['admitted_target'] == bot.chat
+            assert descriptor['target'] == fresh.session_id != bot.chat
+
+    await deliver(bot.connection, next_delivery)
+    await _settle_quietly(bot)
+    rows = authority.persistence.admissions.list(session_id=bot.chat, pending_only=False)
+    expected = [next_delivery] if reset_first else [first, next_delivery]
+    assert [(row.request_id, row.outcome) for row in rows] == [('bot:' + item['id'], 'completed') for item in expected]
