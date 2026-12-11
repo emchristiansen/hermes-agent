@@ -527,7 +527,7 @@ def wake_route_envelope(authority, entry, requester_user_id=None):
     return None
 
 
-def snapshot_automation(authority, adapter, event, identity):
+async def snapshot_automation(authority, adapter, event, identity):
     runner = authority.runner
     if (not event.internal or event.message_type != MessageType.TEXT or event.is_command()
             or not isinstance(event.text, str) or not identity
@@ -536,7 +536,7 @@ def snapshot_automation(authority, adapter, event, identity):
         raise AuthorityRefusal('invalid_params')
     notification = (automation_notification_metadata(event.metadata) | automation_display_metadata(event.metadata)
                     | _tick_metadata(event.metadata))
-    entry = _owner(runner, event, authority)
+    entry = await owned_offload(runner, _owner, runner, event, authority)
     from gateway.session_detached import detached_route_of
     if event.source.platform == Platform.LOCAL or detached_route_of(event.source):
         return snapshot_local_automation(authority, adapter, event, identity, entry)
@@ -609,7 +609,7 @@ def restore_origin(event, descriptor):
     return event
 
 
-def check_automation_route(runner, payload, session_id, available_source, adapter):
+async def check_automation_route(runner, payload, session_id, available_source, adapter):
     from gateway.session_envelope import restore_native
     event = restore_native(payload, runner)
     envelope = payload['native_text_v1']
@@ -617,7 +617,7 @@ def check_automation_route(runner, payload, session_id, available_source, adapte
     authority = active_authority(runner)
     if authority is None:  # a late preflight for a profile this runtime no longer serves
         raise AuthorityRefusal('not_found')
-    entry = _owner(runner, event, authority)
+    entry = await owned_offload(runner, _owner, runner, event, authority)
     if (entry.session_id != session_id
             or envelope['automation']['owner'] != authority.logical_owner(session_id)
             or runner.session_store._generate_session_key(available_source) != entry.session_key
@@ -722,7 +722,7 @@ async def admit_automation(authority, adapter, event, identity, replaces=None, f
     tick admission ids it may sit behind. ``replay``: an ``AdmissionReplay`` the write stamps with
     created-versus-existing."""
     authority._require_admission_open()
-    payload, entry = snapshot_automation(authority, adapter, event, identity)
+    payload, entry = await snapshot_automation(authority, adapter, event, identity)
     from gateway.session_authority import LiveSession
     sid = (payload.get('local_automation_v1') or payload['native_text_v1']['automation'])['owner']
     ref = SessionRef(authority.profile_id, sid)
