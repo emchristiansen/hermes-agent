@@ -211,7 +211,11 @@ async def test_reattach_during_detached_tip_lookup_keeps_old_route_forgotten(mon
 
 
 @pytest.mark.asyncio
-async def test_first_handed_off_bot_delivery_serves_callbacks_while_reading_envelope(tmp_path, monkeypatch):
+async def test_handed_off_bot_delivery_retries_envelope_after_compression(tmp_path, monkeypatch):
+    from gateway import session_automation
+    from persistence.conversation.lineage import CompressionChild
+    from persistence.conversation.messages import NewMessage
+    from tests.fixtures.storage_seed import seed_messages
     from gateway.platforms.event import MessageEvent
     from gateway.session_contract import SessionActor
     from gateway.session_local import create_local_session
@@ -224,17 +228,47 @@ async def test_first_handed_off_bot_delivery_serves_callbacks_while_reading_enve
     ref = create_local_session(authority, actor, {'request_id': 'bot-chat', 'source': 'gui',
                                                 'cwd': str(tmp_path), 'model': 'frozen', 'toolsets': []})
     authority.persistence.sessions.set_title(ref.session_id, 'Bot Chat')
-    await _handoff(runner, authority, ref.session_id, source)
+    route = await _handoff(runner, authority, ref.session_id, source)
     await _admit_human(runner, authority, MessageEvent(text='human', source=source, message_id='human'))
-    # Only the historical scan reads the settled as well as the pending admissions.
-    held = hold_until_loop_callback(monkeypatch, authority.persistence.admissions, 'list',
-                                    when=lambda **kwargs: kwargs.get('pending_only', True) is False)
+    root = ref.session_id
+    child = root + '-child'
+    db = authority.persistence
+    seed_messages(db, root, {'role': 'user', 'content': 'human'})
+    loop = asyncio.get_running_loop()
+    entered = asyncio.Event()
+    release = threading.Event()
+    original = session_automation.wake_route_envelope
+    targets = []
+
+    def held(authority, entry, requester):
+        targets.append(entry.session_id)
+        envelope = original(authority, entry, requester)
+        if len(targets) == 1:
+            loop.call_soon_threadsafe(entered.set)
+            assert release.wait(60)
+        return envelope
+
+    monkeypatch.setattr(session_automation, 'wake_route_envelope', held)
+    connection = SimpleNamespace(authority=authority, actor=actor)
+    params = {'profile': 'default', 'id': 'd' * 32, 'message': 'hello'}
+    delivery = asyncio.create_task(deliver(connection, params))
     try:
-        answer = await deliver(SimpleNamespace(authority=authority, actor=actor),
-                               {'profile': 'default', 'id': 'd' * 32, 'message': 'hello'})
-        assert (answer['session_id'], answer['status']) == (ref.session_id, 'queued')
-        assert held.is_set()
+        await asyncio.wait_for(entered.wait(), 60)
+        db.lineage.publish_compression_child(root, CompressionChild(session_id=child, source='discord'),
+                                             [NewMessage.from_live({'role': 'user', 'content': 'summary'})],
+                                             require_compression_lease=False)
+        assert runner.session_store.advance_compression_session(route, root, child) is not None
+        release.set()
+        answer = await delivery
+        assert targets == [root, child]
+        assert (answer['session_id'], answer['status']) == (root, 'queued')
+        assert (await deliver(connection, params))['admission_id'] == answer['admission_id']
+        rows = db.admissions.list(session_id=root, pending_only=False)
+        assert [row.admission_id for row in rows if row.request_id == 'bot:' + params['id']] == [answer['admission_id']]
+        assert db.admissions.list(session_id=child, pending_only=False) == []
     finally:
+        release.set()
+        await asyncio.gather(delivery, return_exceptions=True)
         tasks = list(getattr(authority, '_bot_receipt_tasks', ()))
         for task in tasks:
             task.cancel()

@@ -3,6 +3,7 @@
 Reuse the private native route envelope and FIFO, retaining nonhuman turn semantics.
 A producer ACK means committed input, not successful inference or outbound delivery.
 """
+import asyncio
 from copy import deepcopy
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -359,6 +360,13 @@ def _owned_by(store, session_id, current):
     return True
 
 
+class _RouteAdvanced(AuthorityRefusal):
+    """The route changed while its persisted owner or envelope was being read."""
+
+    def __init__(self):
+        super().__init__('session_busy', field='route')
+
+
 async def _owner(runner, event, authority):
     from gateway.session_detached import detached_live, detached_route_of, route_entry_async
     route = event.metadata.get('gateway_session_key') or runner.session_store._generate_session_key(event.source)
@@ -372,13 +380,14 @@ async def _owner(runner, event, authority):
     # conversation, but never /new or an unrelated resume.
     target = entry.session_id
     if expected != target:
-        if not expected or not await owned_offload(runner, _owned_by, authority_persistence(authority), expected, target):
-            raise AuthorityRefusal('admission_conflict')
+        owned = expected and await owned_offload(runner, _owned_by, authority_persistence(authority), expected, target)
         if detached_route_of(entry.origin):
             found = detached_live(authority, route)
             if found is None or found[1].source is not entry.origin:
                 raise AuthorityRefusal('admission_conflict')
         elif runner.session_store.cached_session_id(route) != target:
+            raise _RouteAdvanced()
+        if not owned:
             raise AuthorityRefusal('admission_conflict')
     return entry
 
@@ -536,7 +545,6 @@ def wake_route_envelope(authority, entry, requester_user_id=None):
 
 
 async def snapshot_automation(authority, adapter, event, identity):
-    runner = authority.runner
     if (not event.internal or event.message_type != MessageType.TEXT or event.is_command()
             or not isinstance(event.text, str) or not identity
             or event.media_urls or event.prompt_response or event.source.platform == Platform.API_SERVER
@@ -544,6 +552,17 @@ async def snapshot_automation(authority, adapter, event, identity):
         raise AuthorityRefusal('invalid_params')
     notification = (automation_notification_metadata(event.metadata) | automation_display_metadata(event.metadata)
                     | _tick_metadata(event.metadata))
+    # Retry only the pre-admission read; no delivery has been inserted at this point.
+    for delay in (0.01, 0.02):
+        try:
+            return await _snapshot_route(authority, adapter, event, identity, notification)
+        except _RouteAdvanced:
+            await asyncio.sleep(delay)
+    return await _snapshot_route(authority, adapter, event, identity, notification)
+
+
+async def _snapshot_route(authority, adapter, event, identity, notification):
+    runner = authority.runner
     entry = await _owner(runner, event, authority)
     from gateway.session_detached import detached_route_of
     if event.source.platform == Platform.LOCAL or detached_route_of(event.source):
@@ -557,7 +576,7 @@ async def snapshot_automation(authority, adapter, event, identity):
 
     owner, envelope = await owned_offload(runner, read_envelope)
     if runner.session_store.cached_session_id(entry.session_key) != target:
-        raise AuthorityRefusal('admission_conflict')
+        raise _RouteAdvanced()
     if envelope is None:
         raise AuthorityRefusal('not_found')
     # Persisted origins deliberately omit relay trust. Borrow only an exact
