@@ -20,6 +20,8 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+from pathlib import Path
+import sqlite3
 
 
 def _print(payload) -> None:
@@ -38,10 +40,58 @@ def _ambiguous(reason: str) -> bool:
     return reason in AMBIGUOUS_REASONS
 
 
-async def _send(task_id: str, board: str, run_id: int, verb: str, text: str) -> tuple[int, dict]:
-    from hermes_cli.gateway_client import GatewayClientError, GatewayRPCError, connect_gateway
+def _resolve_owner_home(conn: sqlite3.Connection, task, task_id: str, run_id: int) -> Path | None:
+    """Profile home of the gateway that owns *(task_id, run_id)*, or None to use the caller's home.
+
+    Reads the run's ``owner_admitted`` event first (whose ``db`` records the admitting owner's store
+    path, e.g. ``<profile_home>/state.db``), falling back to ``task.assignee`` so a cross-profile
+    caller dials the target run's owner gateway instead of its own."""
     try:
-        async with connect_gateway() as client:
+        marker = conn.execute(
+            "SELECT payload FROM task_events WHERE task_id=? AND run_id=? "
+            "AND kind='owner_admitted' ORDER BY id DESC LIMIT 1",
+            (task_id, run_id),
+        ).fetchone()
+    except sqlite3.OperationalError:
+        marker = None
+    if marker is not None:
+        try:
+            payload = json.loads(marker[0])
+        except (ValueError, TypeError):
+            payload = None
+        if isinstance(payload, dict) and isinstance(payload.get("db"), str) and payload["db"]:
+            db_path = Path(payload["db"])
+            return db_path.parent if db_path.suffix == ".db" else db_path
+    assignee = getattr(task, "assignee", None)
+    if isinstance(assignee, str) and assignee.strip():
+        from hermes_cli.profiles import resolve_profile_env
+        try:
+            return Path(resolve_profile_env(assignee.strip()))
+        except (ValueError, OSError):
+            return None
+    return None
+
+
+async def _send(task_id: str, board: str, run_id: int, verb: str, text: str,
+                *, profile_home: Path | None = None) -> tuple[int, dict]:
+    from hermes_cli.gateway_client import GatewayClientError, GatewayRPCError, connect_gateway
+    endpoint = None
+    if profile_home is not None:
+        from hermes_cli.gateway_runtime import attachable, discover_gateway_endpoint, gateway_profile_home
+        home = gateway_profile_home(profile_home)
+        found_owner = await asyncio.to_thread(discover_gateway_endpoint, home)
+        if found_owner.state in ("absent", "stale"):
+            return 3, {"status": "refused", "stage": "discovery", "reason": "not_found"}
+        if not attachable(found_owner):
+            detail = f" ({found_owner.detail})" if found_owner.detail else ""
+            return 4, {"status": "unreachable",
+                       "reason": f"Gateway {found_owner.state}: {found_owner.reason_code or 'not_ready'}{detail}"}
+        endpoint = found_owner.endpoint
+        profile_home = home
+    try:
+        conn_ctx = (connect_gateway(endpoint=endpoint, profile_home=profile_home)
+                    if profile_home is not None else connect_gateway())
+        async with conn_ctx as client:
             try:
                 found = await client.rpc("session.kanban_run", board=board, task_id=task_id, run_id=run_id)
             except GatewayRPCError as exc:
@@ -70,20 +120,35 @@ async def _send(task_id: str, board: str, run_id: int, verb: str, text: str) -> 
 
 def cmd_redirect(args: argparse.Namespace) -> int:
     from hermes_cli import kanban_db as kb
-    from hermes_cli.kanban_db_connect import connect_closing
     text = " ".join(args.text).strip()
     if not text:
         _print({"status": "refused", "reason": "empty correction"})
         return 3
     board = kb.get_current_board()
     run_id = args.run
-    if run_id is None:
-        with connect_closing() as conn:
-            task = kb.get_task(conn, args.task_id)
-        if task is None or task.status != "running" or task.current_run_id is None:
-            _print({"status": "refused", "reason": "stale_kanban_claim", "task_id": args.task_id})
-            return 3
-        run_id = task.current_run_id
-    code, payload = asyncio.run(_send(args.task_id, board, run_id, args.kanban_action, text))
+    owner_home: Path | None = None
+    db_path = kb.kanban_db_path(board=board)
+    if db_path.is_file():
+        conn = sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True)
+        try:
+            conn.row_factory = sqlite3.Row
+            conn.text_factory = kb._lossy_text
+            try:
+                task = kb.get_task(conn, args.task_id)
+            except sqlite3.OperationalError:
+                task = None
+            if run_id is None:
+                if task is None or task.status != "running" or task.current_run_id is None:
+                    _print({"status": "refused", "reason": "stale_kanban_claim", "task_id": args.task_id})
+                    return 3
+                run_id = task.current_run_id
+            owner_home = _resolve_owner_home(conn, task, args.task_id, run_id)
+        finally:
+            conn.close()
+    elif run_id is None:
+        _print({"status": "refused", "reason": "stale_kanban_claim", "task_id": args.task_id})
+        return 3
+    code, payload = asyncio.run(_send(args.task_id, board, run_id, args.kanban_action, text,
+                                      profile_home=owner_home))
     _print(payload)
     return code

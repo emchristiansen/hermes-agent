@@ -332,9 +332,10 @@ def outside_restart_wait():
 
 
 @asynccontextmanager
-async def connect_gateway(endpoint=None, subject=None, ready_timeout=None, *, max_size=8 * 1024 * 1024):
-    """Attach to this home's owner. ``endpoint``: an already-discovered ready owner to dial as-is
-    (maintenance that must never start a gateway); default ensures one, starting it if needed.
+async def connect_gateway(endpoint=None, subject=None, ready_timeout=None, *, max_size=8 * 1024 * 1024,
+                          profile_home=None):
+    """Attach to this home's owner (or *profile_home*'s owner when given). ``endpoint``: an already-discovered ready
+    owner to dial as-is (maintenance that must never start a gateway); default ensures one, starting it if needed.
     ``subject``: mint the ticket for this principal (the caller's authenticated dashboard user)
     rather than the socket identity; only a peer the owner already trusts may name one.
     ``ready_timeout``: seconds the owner ensure may take (default: its own deadline).
@@ -350,10 +351,11 @@ async def connect_gateway(endpoint=None, subject=None, ready_timeout=None, *, ma
     from hermes_cli.gateway_runtime_discovery import DiscoveryError
     from urllib.parse import urlsplit
 
-    remote = "" if endpoint is not None else os.environ.get("HERMES_TUI_GATEWAY_URL", "").strip()
+    raw_home = Path(profile_home) if profile_home is not None else get_hermes_home()
+    remote = "" if (endpoint is not None or profile_home is not None) else os.environ.get("HERMES_TUI_GATEWAY_URL", "").strip()
     protocols = None
     if endpoint is not None:
-        ticket = await asyncio.to_thread(_session_ticket, gateway_profile_home(get_hermes_home()), endpoint,
+        ticket = await asyncio.to_thread(_session_ticket, gateway_profile_home(raw_home), endpoint,
                                          subject=subject)
         url, protocols = gateway_ws_target(endpoint, ticket)
     elif remote:
@@ -363,8 +365,8 @@ async def connect_gateway(endpoint=None, subject=None, ready_timeout=None, *, ma
         url = remote
     else:
         # A per-task overlay home is served by the profile its symlinked lock names (#138949).
-        refused = run_elsewhere_verdict(get_hermes_home())  # as given: resolving may lead out of the root
-        home = gateway_profile_home(get_hermes_home())
+        refused = run_elsewhere_verdict(raw_home)  # as given: resolving may lead out of the root
+        home = gateway_profile_home(raw_home)
         # A client's own start: the daemon it may launch ends itself once idle (no client, adapter,
         # cron/kanban work or admission), and the next client starts a fresh one.
         # ``ready_timeout`` bounds the ensure, which runs on in its thread even once this await is
