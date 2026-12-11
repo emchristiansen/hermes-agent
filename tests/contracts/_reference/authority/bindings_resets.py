@@ -15,6 +15,7 @@ from session_rules.surfaces import created_surface
 
 from ..conversation.sessions import blank_session_row
 from ..conversation.sessions_titles_config import sync_lineage_markers
+from .admissions_writes import transfer_queued
 from .bindings_lineage import (
     LEGACY_PREFIX,
     RECEIPT_PREFIX,
@@ -153,6 +154,16 @@ class LineageWriteVerbs:
             commit_local_target(staged.authority, staged.scope, receipt, dict(routed, session_id=children[-1]))
 
     def reset_target(self, *, epoch: int, parent_session_id: SessionId, entry: dict[str, JsonValue]) -> None:
+        self._reset_target(epoch, parent_session_id, entry, ())
+
+    def reset_exhausted_target(self, *, epoch: int, parent_session_id: SessionId, entry: dict[str, JsonValue],
+                               transfer_from: tuple[SessionId, ...]) -> list[str]:
+        if parent_session_id not in transfer_from:
+            raise AuthorityRefusal("admission_conflict")
+        return self._reset_target(epoch, parent_session_id, entry, transfer_from)
+
+    def _reset_target(self, epoch: int, parent_session_id: SessionId, entry: dict[str, JsonValue],
+                      transfer_from: tuple[SessionId, ...]) -> list[str]:
         from .._authority import session_runtime
         from ..conversation.transcript_store import advance_conversation_generation
         from ..workers.sessions import _StagedView
@@ -180,6 +191,9 @@ class LineageWriteVerbs:
             advance_conversation_generation(_StagedView(handle, scope, staged.scope), scope, str(parent_session_id), "session_reset")
             advance_local_target(handle, scope, authority, staged.scope, str(parent_session_id), child_id, entry=json.loads(json.dumps(dict(entry))))
             session_runtime(authority, SessionId(logical_id))["generation"] += 1
+            if transfer_from:
+                return transfer_queued(authority, logical_id, "automation:" + receipt["route"], set(transfer_from), child_id)
+            return []
 
     def release_handed_off_receipts(self, *, epoch: int, lanes: frozenset[str]) -> dict[str, tuple[str, str]]:
         state = self._state()

@@ -24,6 +24,30 @@ _CONFIRMED_STEER = "gateway.steer_confirmed.v1."
 SETTLE_FAILPOINT = "admissions.between-retire-and-terminal"
 
 
+def transfer_queued(authority: dict[str, Any], session_id: str, principal_id: str, targets: set[str], new_target: str) -> list[str]:
+    session_rows = rows.session_rows(authority, session_id)
+    if any(row["status"] == "unknown" for row in session_rows):
+        return []
+    moved = []
+    for row in session_rows:
+        if row["status"] != "queued" or row["principal_id"] != principal_id:
+            continue
+        payload = row["payload"]
+        descriptor = payload.get("local_automation_v1") if isinstance(payload, dict) else None
+        if not isinstance(descriptor, dict) or descriptor.get("target") not in targets:
+            continue
+        if row["request_id"].startswith("bot:") and row["request_id"].endswith(":retry"):
+            row.update(status="terminal", outcome="cancelled")
+            moved.append(row["admission_id"])
+            continue
+        descriptor["target"] = new_target
+        row.update(payload=rows.encode(payload), digest=rows.digest(session_id, payload, row["intent"]))
+        moved.append(row["admission_id"])
+    if moved:
+        rows.bump_revision(authority, session_id)
+    return moved
+
+
 class AdmissionWritesMixin:
     """The lifecycle writes; mixed into ``InMemoryAdmissionRepository``."""
 
@@ -215,29 +239,7 @@ class AdmissionWritesMixin:
             authority = staged.authority
             state.require_epoch(authority, epoch)
             rows.require_session(staged.scope, new_target)
-            session_rows = rows.session_rows(authority, session_id)
-            if any(row["status"] == "unknown" for row in session_rows):
-                return []
-            moved = []
-            for row in session_rows:
-                if row["status"] != "queued" or row["principal_id"] != principal_id:
-                    continue
-                payload = row["payload"]
-                descriptor = payload.get("local_automation_v1") if isinstance(payload, dict) else None
-                if not isinstance(descriptor, dict) or descriptor.get("target") not in targets:
-                    continue
-                if row["request_id"].startswith("bot:"):
-                    if row["request_id"].endswith(":retry"):
-                        row.update(status="terminal", outcome="cancelled")
-                        moved.append(row["admission_id"])
-                        continue
-                    descriptor.setdefault("admitted_target", descriptor["target"])
-                descriptor["target"] = new_target
-                row.update(payload=rows.encode(payload), digest=rows.digest(session_id, payload, row["intent"]))
-                moved.append(row["admission_id"])
-            if moved:
-                rows.bump_revision(authority, session_id)
-            return moved
+            return transfer_queued(authority, session_id, principal_id, targets, new_target)
 
     def redeliver_recovered(self, *, epoch: int, notice: str) -> int:
         # The reference does not model message redelivery (``mark_unknown`` ignores ``owe_redelivery``): nothing is

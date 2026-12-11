@@ -570,7 +570,7 @@ async def snapshot_automation(authority, adapter, event, identity):
         raise AuthorityRefusal('invalid_params')
     notification = (automation_notification_metadata(event.metadata) | automation_display_metadata(event.metadata)
                     | _tick_metadata(event.metadata))
-    return await read_stable_route(_snapshot_route, authority, adapter, event, identity, notification)
+    return await _snapshot_route(authority, adapter, event, identity, notification)
 
 
 async def _snapshot_route(authority, adapter, event, identity, notification):
@@ -803,10 +803,17 @@ async def admit_automation(authority, adapter, event, identity, replaces=None, f
     the other. ``fold``: ``replaces`` is a completion this batch absorbs (``QueuedFold``), given the
     tick admission ids it may sit behind. ``replay``: an ``AdmissionReplay`` the write stamps with
     created-versus-existing."""
+    return await read_stable_route(_admit_automation_once, authority, adapter, event, identity, replaces, fold, replay)
+
+
+async def _admit_automation_once(authority, adapter, event, identity, replaces, fold, replay):
     authority._require_admission_open()
     payload, entry = await snapshot_automation(authority, adapter, event, identity)
     from gateway.session_authority import LiveSession
-    sid = (payload.get('local_automation_v1') or payload['native_text_v1']['automation'])['owner']
+    descriptor = payload.get('local_automation_v1') or payload['native_text_v1']['automation']
+    sid = descriptor['owner']
+    target = descriptor.get('target', entry.session_id)
+    route = entry.session_key
     ref = SessionRef(authority.profile_id, sid)
     if identity.startswith('bot:') and event.metadata.get('gateway_fifo_id', sid) != sid:
         raise DifferentRouteOwner()
@@ -816,7 +823,7 @@ async def admit_automation(authority, adapter, event, identity, replaces=None, f
         # drain resolves no adapter for this session after a restart.
         from gateway.session_envelope import restore_native_source
         source = restore_native_source(payload, authority.runner)
-    authority.sessions.setdefault(ref.session_id, LiveSession(source, entry.session_key))
+    authority.sessions.setdefault(ref.session_id, LiveSession(source, route))
     from functools import partial
     from gateway.session_runtime_workers import tracked_write
     from gateway.session_authority import admission_row
@@ -827,19 +834,34 @@ async def admit_automation(authority, adapter, event, identity, replaces=None, f
                 authority._settle_cancelled(ref, replaces)
             return admitted(row)
     store, payload = authority_persistence(authority), deepcopy(payload)
-    from persistence.authority.admissions import QueuedFold
+    from persistence.authority.admissions import LocalRoutePin, QueuedFold
+    from gateway.session_detached import own_detached_key
+    local_pin = None
+    detached = own_detached_key(route, sid)
+    if 'local_automation_v1' in payload and not detached:
+        local_pin = LocalRoutePin(route, target)
+
+    def admission_gate():
+        gate = authority.gate_refusal()
+        if gate is not None:
+            return gate
+        if replay is not None and replay.existing_only:
+            return _EXISTING_ONLY
+        live = authority.sessions.get(sid)
+        if live is None or live.route != route:
+            raise RouteAdvanced()
+        if not detached and authority.runner.session_store.cached_session_id(route) != target:
+            raise RouteAdvanced()
+        return None
 
     def admit():
         # A replaced tick is cancelled in this admission's own transaction; one claimed or settled first
         # (its output already ran) refuses the replacement. A folded completion must also still be the
         # queued tail but for the finishing process's ticks. An existing-only replay's gate refuses the
         # new write the store would otherwise make; the gate is bypassed only by an exact existing row.
-        gate = authority.gate_refusal()
-        if gate is None and replay is not None and replay.existing_only:
-            gate = _EXISTING_ONLY
         row, created = store.admissions.admit(
-            epoch=authority.epoch, principal_id='automation:' + entry.session_key, session_id=ref.session_id,
-            request_id=identity, payload=payload, gate=gate,
+            epoch=authority.epoch, principal_id='automation:' + route, session_id=ref.session_id,
+            request_id=identity, payload=payload, gate=admission_gate, local_pin=local_pin,
             supersedes=replaces if fold is None else None,
             fold=None if fold is None else QueuedFold(replaces, frozenset(fold)))
         replaced[:] = [replaces] if created and replaces is not None else []
