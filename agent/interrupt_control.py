@@ -115,7 +115,13 @@ class DeliveredText(str):
     """A ticketless steer's text another principal delivered (a producer notice the surface holds itself,
     not a gateway transfer): it carries its ``sender`` with it."""
 
-    sender: dict = {}
+    sender: dict
+
+    @classmethod
+    def from_sender(cls, text: str, sender: dict):
+        value = cls(text)
+        value.sender = dict(sender)
+        return value
 
 
 def _steer_senders(agent) -> dict:
@@ -351,10 +357,11 @@ class InterruptControlMixin:
         dict, or ``{}`` for Hermes automation (recorded by ticket, or carried by a ticketless text)."""
         if not text or not text.strip():
             return False
+        if isinstance(text, DeliveredText) and delivered_by is None:
+            delivered_by = text.sender
         cleaned = text.strip()
         if delivered_by is not None and ticket is None:
-            cleaned = DeliveredText(cleaned)
-            cleaned.sender = dict(delivered_by)
+            cleaned = DeliveredText.from_sender(cleaned, delivered_by)
         with _ic_lock(self, "_pending_steer_lock"):
             if delivered_by is not None and ticket is not None:
                 _steer_senders(self)[ticket] = dict(delivered_by)
