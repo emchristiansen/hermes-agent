@@ -3,6 +3,7 @@
 import asyncio
 import json
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -203,10 +204,30 @@ async def test_list_sessions_resurrects_bot_chat_off_the_event_loop(adapter, ses
     monkeypatch.setattr(sessions, "get_by_title", record_get_by_title)
     monkeypatch.setattr(sessions, "unarchive_recoverable", record_unarchive)
 
+    # Model a routing save occupying the last default worker.
+    # Release it on the first queued job so a regression fails without hanging the suite.
+    adapter._session_db = session_db  # The gateway already has an open store.
+    pool = ThreadPoolExecutor(max_workers=1)
+    asyncio.get_running_loop().set_default_executor(pool)
+    release = threading.Event()
+    submit = pool.submit
+
+    def release_on_submission(*args, **kwargs):
+        future = submit(*args, **kwargs)
+        release.set()
+        return future
+
     app = _create_session_app(adapter)
     async with TestClient(TestServer(app)) as cli:
-        response = await cli.get("/api/sessions?title=Bot%20Chat")
-        payload = await response.json()
+        blocker = asyncio.get_running_loop().run_in_executor(None, release.wait)
+        try:
+            with patch.object(pool, "submit", release_on_submission):
+                response = await cli.get("/api/sessions?title=Bot%20Chat")
+                payload = await response.json()
+                assert not release.is_set(), "listing queued behind routing saves"
+        finally:
+            release.set()
+            await blocker
 
     assert response.status == 200
     assert [session["id"] for session in payload["data"]] == [session_id]
