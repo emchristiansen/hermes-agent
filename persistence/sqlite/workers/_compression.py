@@ -20,7 +20,7 @@ from session_rules.automation import GoalState, HeartbeatState, LoopState
 from .._schema_ddl import _WORKER_ASSIGNMENT_PARENT
 from ..authority._runtime import _text, _worker_assignment
 from ..authority._runtime_guards import _ENDED_ROW_SQL, _ended_by_compression
-from ._context import worker_context
+from ._context import worker_context_row
 
 _LOCK_ROW_SQL = "SELECT holder, expires_at FROM compression_locks WHERE session_id = ?"
 
@@ -138,7 +138,8 @@ class _ReceiptView:
 
 
 def _view_session(holder, conn, sid):
-    return worker_context(holder, conn, sid, {})['session']
+    from ..conversation._store.core import _session_row_dict
+    return _session_row_dict(worker_context_row(conn, sid))
 
 
 def _authorize(view, assigned, target):
@@ -157,7 +158,7 @@ def worker_lineage_context(holder, conn, sid, payload):
     view = _ReceiptView(conn)
     target = payload['target']
     _authorize(view, sid, target)
-    return {'session': _view_session(holder, conn, target)}
+    return worker_context_row(conn, target)
 
 
 def worker_lineage(holder, conn, sid, payload):
@@ -188,7 +189,7 @@ def worker_boundary(holder, conn, sid, payload):
     _fields(payload, ('session_key', 'source'))
     from ..conversation._store.messages import latest_conversation_boundary
     view = _ReceiptView(conn)
-    row = _view_session(holder, conn, sid)
+    row = conn.execute('SELECT session_key, source FROM sessions WHERE id=?', (sid,)).fetchone()
     if (row['session_key'], row['source']) != (payload['session_key'], payload['source']):
         raise AuthorityRefusal('permission_denied')
     return {'value': latest_conversation_boundary(view, payload['session_key'], payload['source'])}

@@ -1,7 +1,8 @@
 """Closed constructor-context operations inside the worker receipt transaction.
 
-Identity and lineage remain owner-reserved. ``worker_context`` is the session-row read the compression handlers share;
-the ``session.context`` operation it served has no producer and no handler.
+Identity and lineage remain owner-reserved.
+``worker_context_row`` reads the session for compression handlers.
+The retired ``session.context`` operation has no producer and no handler.
 """
 
 import json
@@ -10,18 +11,14 @@ from persistence.core.errors import AuthorityRefusal
 from persistence.workers.vocabulary import SIDECAR_KEYS
 
 
-def worker_context(holder, conn, session_id, payload):
-    if payload:
-        raise AuthorityRefusal('invalid_params')
-    row = conn.execute(
+def worker_context_row(conn, session_id):
+    return conn.execute(
         'SELECT s.*, COALESCE(sp.prompt, s.system_prompt) AS _system_prompt_resolved, '
         'COALESCE(tp.prompt, s.tool_names) AS _tool_names_resolved '
         'FROM sessions s LEFT JOIN system_prompts sp ON sp.hash=s.system_prompt_hash '
         'LEFT JOIN system_prompts tp ON tp.hash=s.tool_names WHERE s.id=?',
         (session_id,),
     ).fetchone()
-    from ..conversation._store.core import _session_row_dict
-    return {'session': _session_row_dict(row)}
 
 
 def worker_prompt(holder, conn, session_id, payload):
