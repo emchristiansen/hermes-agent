@@ -10,15 +10,17 @@ import pytest
 
 
 _SIGUSR2_CHILD = """
-import os, signal, sys, time
+import asyncio, os, signal, sys
 from types import SimpleNamespace
 sys.path.insert(0, sys.argv[2])
 from gateway.run_startup import GatewayStartupMixin
 runner = object.__new__(GatewayStartupMixin)
 runner.config = SimpleNamespace(log_dir=sys.argv[1])
-runner._start_install_faulthandler()
-print("ready", flush=True)
-time.sleep(30)
+async def wait_for_signal():
+    runner._start_install_faulthandler()
+    print("ready", flush=True)
+    await asyncio.Event().wait()
+asyncio.run(wait_for_signal())
 """
 
 
@@ -46,3 +48,4 @@ def test_sigusr2_stack_dump_leaves_the_gateway_running(tmp_path):
         child.wait()
     dump = (tmp_path / "gateway_faulthandler.log").read_text(encoding="utf-8")
     assert "Thread 0x" in dump or "Current thread" in dump
+    assert "in wait_for_signal" in dump

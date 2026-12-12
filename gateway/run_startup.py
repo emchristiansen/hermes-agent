@@ -900,14 +900,29 @@ class GatewayStartupMixin:
             with _log_suppressed(logging.DEBUG, "faulthandler.enable() unavailable", exc_info=True):
                 faulthandler.enable(file=self._open_faulthandler_log(), all_threads=True)
         # SIGUSR2 stack dump to file for service managers that drop stderr; POSIX-only.
-        # chain=False: SIGUSR2's default disposition is "terminate", so chaining to it
-        # dumps the stacks and then kills the gateway the operator was trying to inspect.
         _sigusr2 = getattr(signal, "SIGUSR2", None)
         if _sigusr2 is not None and hasattr(faulthandler, "register"):
             with _log_suppressed(logging.DEBUG, "Could not set up faulthandler file logging", exc_info=True):
-                faulthandler.register(
-                    _sigusr2, file=self._open_faulthandler_log(), all_threads=True, chain=False,
-                )
+                sink = self._open_faulthandler_log()
+                try:
+                    loop = asyncio.get_running_loop()
+                except RuntimeError:
+                    loop = None
+                def dump_tasks():
+                    for task in asyncio.all_tasks(loop):
+                        task.print_stack(file=sink)
+                        frame = task.get_coro()
+                        while frame is not None:
+                            suspended = getattr(frame, "cr_frame", None)
+                            if suspended is not None:
+                                print(f"  {suspended.f_code.co_filename}:{suspended.f_lineno} in {suspended.f_code.co_name}", file=sink)
+                            frame = getattr(frame, "cr_await", None)
+                    sink.flush()
+
+                if loop is not None:
+                    loop.add_signal_handler(_sigusr2, dump_tasks)
+                faulthandler.register(_sigusr2, file=sink, all_threads=True, chain=loop is not None)
+                self._faulthandler_sink = sink
 
     async def _start_log_startup_environment(self) -> None:
         """Bind the gateway loop, disarm the startup watchdog, and log the startup environment."""
