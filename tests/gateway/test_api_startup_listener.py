@@ -83,11 +83,12 @@ async def test_failed_restore_releases_listener_and_waiters(unused_tcp_port, mon
 
 
 @pytest.mark.asyncio
-async def test_invalid_port_does_not_abort_other_platforms():
+@pytest.mark.parametrize("host, port", [("127.0.0.1", 65536), (123, 8642)])
+async def test_invalid_address_does_not_abort_other_platforms(host, port):
     from gateway.platforms.startup import listen_during_startup
 
     config = GatewayConfig(platforms={Platform.API_SERVER: PlatformConfig(
-        enabled=True, extra={"host": "127.0.0.1", "port": 65536, "key": secrets.token_hex(32)})})
+        enabled=True, extra={"host": host, "port": port, "key": secrets.token_hex(32)})})
     assert await listen_during_startup(config) is None
 
 
@@ -139,3 +140,81 @@ async def test_hot_authority_does_not_enqueue_on_cold_backlog(tmp_path, monkeypa
     await initialize_session_authority(runner, profile_id=str(tmp_path), instance_id="hot", register=False)
     assert watched == [pending]
     assert runner._boot_cockpits == []
+
+
+@pytest.mark.asyncio
+async def test_late_bind_waits_for_sibling_and_reconnects(monkeypatch, unused_tcp_port):
+    from gateway.platforms.api_server import APIServerAdapter
+    from gateway.platforms.startup import StartupListener
+    from gateway.platforms.webhook import WebhookAdapter
+
+    get_hermes_home().chmod(0o700)
+    host = "127.0.0.1"
+    url = f"http://{host}:{unused_tcp_port}"
+    api = PlatformConfig(enabled=True, extra={"host": host, "port": unused_tcp_port, "key": secrets.token_hex(32)})
+    config = GatewayConfig(platforms={Platform.API_SERVER: api, Platform.WEBHOOK: PlatformConfig(enabled=True)})
+    predecessor = await asyncio.start_server(lambda reader, writer: writer.close(), host, unused_tcp_port)
+    bound, sibling, release, arrived = (asyncio.Event() for _ in range(4))
+    initialize = run_runtime.initialize_gateway_runtime
+    connect = APIServerAdapter.connect
+    dispatch = StartupListener.dispatch
+
+    connected = asyncio.get_running_loop().create_future()
+
+    async def restore(runner):
+        connected.set_result(runner)
+        predecessor.close()
+        await predecessor.wait_closed()
+        await initialize(runner)
+
+    async def slow_sibling(self, **kwargs):
+        sibling.set()
+        await release.wait()
+        return True
+
+    async def observe_connect(self, **kwargs):
+        assert await connect(self, **kwargs)
+        bound.set()
+        return True
+
+    async def observe_request(self, request):
+        if request.path == "/health/detailed":
+            arrived.set()
+        return await dispatch(self, request)
+
+    monkeypatch.setattr(run_runtime, "initialize_gateway_runtime", restore)
+    monkeypatch.setattr(WebhookAdapter, "connect", slow_sibling)
+    monkeypatch.setattr(APIServerAdapter, "connect", observe_connect)
+    monkeypatch.setattr(StartupListener, "dispatch", observe_request)
+    boot = asyncio.create_task(run_bootstrap.start_gateway(config))
+    try:
+        async with asyncio.timeout(120), aiohttp.ClientSession() as client:
+            await sibling.wait()
+            await bound.wait()
+            pending = asyncio.create_task(client.get(url + "/health/detailed"))
+            seen = asyncio.create_task(arrived.wait())
+            try:
+                await asyncio.wait([seen, pending], return_when=asyncio.FIRST_COMPLETED)
+                async with client.get(url + "/health") as response:
+                    assert response.status == 200
+                assert not pending.done()
+            finally:
+                seen.cancel()
+                release.set()
+            async with await pending as response:
+                assert response.status == 401
+            runner = await connected
+            old = runner.adapters[Platform.API_SERVER]
+            await old.cancel_background_tasks()
+            await old.disconnect()
+            replacement = APIServerAdapter(api)
+            replacement.gateway_runner = runner
+            runner.adapters[Platform.API_SERVER] = replacement
+            assert await replacement.connect(is_reconnect=True)
+            async with client.get(url + "/health/detailed") as response:
+                assert response.status == 401
+    finally:
+        predecessor.close()
+        release.set()
+        boot.cancel()
+        await asyncio.gather(boot, return_exceptions=True)
