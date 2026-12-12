@@ -1,7 +1,6 @@
 """Gateway session management: message sources, the persisted routing index (SessionStore),
 explicit resets and the dynamic "Current Session Context" system prompt section."""
 
-import asyncio
 import hashlib
 import logging
 import os
@@ -16,7 +15,7 @@ from .config import Platform, GatewayConfig, HomeChannel
 from .whatsapp_identity import canonical_whatsapp_identifier
 from gateway.session_detached import detached_route_of
 from gateway.session_identity import transport_profile_of
-from gateway.session_persistence import routing_lock, SessionPersistenceMixin, _DB_UNPINNED
+from gateway.session_persistence import routing_lock, SessionPersistenceMixin, submit_routing, _DB_UNPINNED
 from gateway.session_prompt_pin import SessionPromptPinMixin, sanitize_prompt_pin
 from gateway.session_recovery import SessionRecoveryMixin
 from gateway.session_lifecycle import SessionLifecycleMixin, _iso, _new_session_id, _now, _parse_iso
@@ -818,7 +817,7 @@ class AsyncSessionStore:
             return attr
 
         async def _offloaded(*args, **kwargs) -> Any:
-            return await asyncio.to_thread(attr, *args, **kwargs)
+            return await submit_routing(attr, *args, **kwargs)
 
         return _offloaded
 
@@ -838,7 +837,8 @@ class SessionStore(
         self._routing_db_loaded = False
         self._routing_fallback_baseline: Optional[dict[str, Any]] = None
         self._lock = threading.Lock()  # guards _entries / _loaded only
-        self._save_lock = threading.Lock()  # whole-index persistence, never held with _lock
+        self._save_lock = threading.Lock()  # routing writes and revision checks
+        self._mirror_lock = threading.Lock()  # full saves and retired-route cleanup only
         # Fast (single-entry) and full saves share one generation counter so they are totally
         # ordered; _fast_persisted_entries: key -> (revision, entry_json) since the last rewrite.
         self._routing_generation = 0

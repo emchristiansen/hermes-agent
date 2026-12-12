@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import threading
+from concurrent.futures import ThreadPoolExecutor
 
 from gateway.config import GatewayConfig, Platform
 from gateway.session import SessionSource, SessionStore
@@ -42,6 +43,75 @@ def _make_store(tmp_path, monkeypatch, **config_kwargs) -> SessionStore:
 def _routing_row(store: SessionStore, session_key: str) -> dict:
     rows = store.persistence.routing.load_routing_entries(routing_scope=store._routing_scope())
     return json.loads(rows[session_key])
+
+
+def test_mirror_write_does_not_exclude_fast_upserts(tmp_path, monkeypatch):
+    store = _make_store(tmp_path, monkeypatch, write_sessions_json=True)
+    try:
+        entry = store.get_or_create_session(_source())
+        write = store._save_sessions_json
+
+        def mirror(data):
+            assert not store._save_lock.locked()
+            store.update_session(entry.session_key, last_prompt_tokens=37)
+            write(data)
+
+        monkeypatch.setattr(store, "_save_sessions_json", mirror)
+        store._save_entries()
+        assert _routing_row(store, entry.session_key)["last_prompt_tokens"] == 37
+    finally:
+        store.close_all_db_handles()
+
+
+def test_older_upsert_cannot_shadow_file_fallback_on_restart(tmp_path, monkeypatch):
+    store = _make_store(tmp_path, monkeypatch)
+    key = store.get_or_create_session(_source()).session_key
+    routing = store._routing_persistence.routing
+    # Model a new route with no existing database row.
+    routing.replace_routing_entries({}, routing_scope=store._routing_scope())
+    with store._lock:
+        older = store._next_routing_generation_locked()
+        snapshot, generation = store._snapshot_routing_locked()
+    stale = dict(snapshot[key], last_prompt_tokens=1)
+    snapshot[key]["last_prompt_tokens"] = 2
+    write = store._save_sessions_json
+    checked = threading.Event()
+    lock = store._save_lock
+
+    class ObservedLock:
+        def __enter__(self):
+            return lock.__enter__()
+
+        def __exit__(self, *exc):
+            lock.__exit__(*exc)
+            checked.set()
+
+    def unavailable(*args, **kwargs):
+        raise OSError("injected SQLite replacement failure")
+
+    def fallback(data):
+        checked.clear()
+        delayed.append(pool.submit(store._save_entry, key, entry_data=stale, revision=older))
+        # The older writer has either committed or released the lock to wait for this fallback.
+        assert checked.wait(timeout=60)
+        write(data)
+
+    delayed = []
+    try:
+        with ThreadPoolExecutor(max_workers=1) as pool, monkeypatch.context() as patch:
+            patch.setattr(store, "_save_lock", ObservedLock())
+            patch.setattr(routing, "replace_routing_entries", unavailable)
+            patch.setattr(store, "_save_sessions_json", fallback)
+            store._persist_routing_data(snapshot, generation)
+            delayed[0].result(timeout=60)
+    finally:
+        store.close_all_db_handles()
+    restarted = _make_store(tmp_path, monkeypatch)
+    try:
+        restarted._ensure_loaded()
+        assert restarted._entries[key].last_prompt_tokens == 2
+    finally:
+        restarted.close_all_db_handles()
 
 
 class TestChangedValuesAlwaysPersist:
