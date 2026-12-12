@@ -14,7 +14,7 @@ from persistence.authority.vocabulary import admission_fingerprint
 from persistence.core.errors import AuthorityRefusal
 from persistence.workers.vocabulary import WORKER_MESSAGE_FIELDS, row_annotations
 
-from ..authority._runtime import _epoch, _json, _text
+from ..authority._runtime import _epoch, _json, _text, _worker_assignment
 
 # The contract vocabulary keeps the one copy.
 _MESSAGE_FIELDS = WORKER_MESSAGE_FIELDS
@@ -123,24 +123,20 @@ def _worker_finish(holder, conn, session_id, payload):
     return {'status': 'terminal'}
 
 
-def _prepare_lease_claim(holder, admitted, operation, session_id):
-    """Check process liveness off the writer, then reclaim only the identical lease."""
-    from process_identity import holder_process_is_dead
+def _lease_to_probe(holder, conn, operation, session_id):
     from ..conversation._store.compression import _session_turn_lease_key_on_conn
+    if operation == 'turn.acquire':
+        key = _session_turn_lease_key_on_conn(holder, conn, session_id)
+        sql = "SELECT holder, expires_at FROM session_turn_leases WHERE conversation_id=?"
+    else:
+        key = session_id
+        sql = "SELECT holder, expires_at FROM compression_locks WHERE session_id=?"
+    row = conn.execute(sql, (key,)).fetchone()
+    return tuple(row) if row is not None and row['expires_at'] > time.time() else None
 
-    with holder._read_ctx() as conn:
-        if admitted(conn) is not None:
-            return None
-        if operation == 'turn.acquire':
-            key = _session_turn_lease_key_on_conn(holder, conn, session_id)
-            sql = "SELECT holder, expires_at FROM session_turn_leases WHERE conversation_id=?"
-        else:
-            key = session_id
-            sql = "SELECT holder, expires_at FROM compression_locks WHERE session_id=?"
-        row = conn.execute(sql, (key,)).fetchone()
-    if row is not None and row['expires_at'] > time.time() and holder_process_is_dead(row['holder']):
-        return tuple(row)
-    return None
+
+def _generation(conn):
+    return conn, conn.total_changes, conn.execute("PRAGMA main.data_version").fetchone()[0]
 
 
 def mutate_worker_execution(holder, *, epoch, execution_id, session_id, generation,
@@ -179,7 +175,7 @@ def apply_worker_receipt(holder, *, epoch, execution_id, session_id, generation,
     Mutations run on the writer; large read projections use a checked snapshot.
     ``execution.finish`` is the only operation that makes the execution terminal.
     """
-    from ._compression import worker_receipt_assignment
+    from ._compression import project_worker_history, worker_receipt_assignment
     from ._runtime_workers import RETIRED_RECEIPT
     if type(sequence) is not int or sequence < 1 or not isinstance(operation, str) or operation not in handlers:
         raise AuthorityRefusal('invalid_params')
@@ -190,7 +186,10 @@ def apply_worker_receipt(holder, *, epoch, execution_id, session_id, generation,
                                   payload={'operation': operation, 'payload': json.loads(encoded)})
     def admitted(conn):
         _epoch(conn, epoch)
-        row = worker_receipt_assignment(conn, execution_id, session_id, generation, sequence, digest)
+        if operation == 'compression.publish':
+            row = worker_receipt_assignment(conn, execution_id, session_id, generation, sequence, digest)
+        else:
+            row = _worker_assignment(conn, execution_id, session_id, generation)
         if row['owner_epoch'] != epoch:
             raise AuthorityRefusal('stale_epoch')
         old = conn.execute('SELECT * FROM worker_receipts WHERE execution_id=? AND sequence=?',
@@ -206,7 +205,7 @@ def apply_worker_receipt(holder, *, epoch, execution_id, session_id, generation,
         return None
 
     claim = operation in {"turn.acquire", "compression.lock.acquire"}
-    dead_lease = _prepare_lease_claim(holder, admitted, operation, session_id) if claim else None
+    dead_lease = None
 
     def write(conn, prepared=None):
         prior = admitted(conn)
@@ -222,7 +221,7 @@ def apply_worker_receipt(holder, *, epoch, execution_id, session_id, generation,
             generation, result_json = prepared
             # BEGIN IMMEDIATE excludes commits until this receipt commits.
             # data_version on this writer detects foreign commits and total_changes its own writes.
-            if (conn, conn.total_changes, conn.execute("PRAGMA data_version").fetchone()[0]) != generation:
+            if _generation(conn) != generation:
                 raise _ReceiptSnapshotChanged
         changed = conn.total_changes != changes or operation == 'execution.finish'
         conn.execute('INSERT INTO worker_receipts(execution_id,sequence,payload_digest,result_json) VALUES(?,?,?,?)',
@@ -236,10 +235,53 @@ def apply_worker_receipt(holder, *, epoch, execution_id, session_id, generation,
             compact_terminal_receipts(conn, execution_id)
         return result_json
 
-    if operation in _SNAPSHOT_READS:
-        result_json = _record_snapshot_read(holder, admitted, handlers[operation], session_id, encoded, write)
+    def inspect(conn):
+        prior = admitted(conn)
+        lease = _lease_to_probe(holder, conn, operation, session_id) if claim and prior is None else None
+        return prior, _generation(conn), lease
+
+    def transact(fn):
+        return holder._execute_write(fn, patience_s=holder._TRANSCRIPT_WRITE_PATIENCE_S)
+
+    if operation in SNAPSHOT_READS or claim:
+        deadline = time.monotonic() + holder._TRANSCRIPT_WRITE_PATIENCE_S
+        while True:
+            # Exact retries need only the canonical receipt transaction, even when every reader is occupied.
+            prior, version, lease = transact(inspect)
+            if prior is not None:
+                result_json = prior
+                break
+            if claim:
+                from process_identity import holder_process_is_dead
+                dead_lease = lease if lease and holder_process_is_dead(lease[0]) else None
+                result_json = transact(write)
+                break
+            # Release the reader before waiting for the writer, including on DELETE-journal stores.
+            with holder._read_ctx(pooled_only=True, independent=True) as reader:
+                if reader is None:
+                    raise sqlite3.OperationalError("database is locked (receipt reader unavailable)")
+                reader.execute("BEGIN")
+                try:
+                    prior = admitted(reader)
+                    if prior is None:
+                        result = handlers[operation](holder, reader, session_id, json.loads(encoded))
+                finally:
+                    reader.execute("ROLLBACK")
+            if prior is not None:
+                result_json = prior
+                break
+            if operation == 'compression.history':
+                result = project_worker_history(holder, result, json.loads(encoded))
+            result_json = json.dumps(result, ensure_ascii=True, allow_nan=False)
+            try:
+                result_json = transact(lambda conn: write(conn, (version, result_json)))
+                break
+            except _ReceiptSnapshotChanged:
+                pass
+            if time.monotonic() >= deadline:
+                raise sqlite3.OperationalError("database is locked (receipt snapshot changed)")
     else:
-        result_json = holder._execute_write(write, patience_s=holder._TRANSCRIPT_WRITE_PATIENCE_S)
+        result_json = transact(write)
     result = json.loads(result_json)
     if result == RETIRED_RECEIPT:
         raise AuthorityRefusal('stale_generation')
@@ -247,35 +289,9 @@ def apply_worker_receipt(holder, *, epoch, execution_id, session_id, generation,
 
 
 # These queries may walk an entire lineage or project and encode the whole transcript.
-_SNAPSHOT_READS = frozenset({'compression.context', 'compression.lineage', 'compression.boundary',
+SNAPSHOT_READS = frozenset({'compression.context', 'compression.lineage', 'compression.boundary',
                              'compression.history', 'session.next_title'})
 
 
 class _ReceiptSnapshotChanged(Exception):
     pass
-
-
-def _record_snapshot_read(holder, admitted, handler, session_id, encoded, write):
-    deadline = time.monotonic() + holder._TRANSCRIPT_WRITE_PATIENCE_S
-    while True:
-        # Release the reader before competing for the writer so queued receipts cannot pin all permits.
-        generation = holder._write_generation()
-        with holder._read_ctx(pooled_only=True, independent=True) as reader:
-            if reader is None:
-                raise sqlite3.OperationalError("database is locked (receipt reader unavailable)")
-            reader.execute("BEGIN")
-            try:
-                prior = admitted(reader)
-                if prior is None:
-                    result = handler(holder, reader, session_id, json.loads(encoded))
-            finally:
-                reader.execute("ROLLBACK")
-        if prior is not None:
-            return holder._execute_write(write, patience_s=holder._TRANSCRIPT_WRITE_PATIENCE_S)
-        prepared = generation, json.dumps(result, ensure_ascii=True, allow_nan=False)
-        try:
-            return holder._execute_write(lambda conn: write(conn, prepared),
-                                         patience_s=holder._TRANSCRIPT_WRITE_PATIENCE_S)
-        except _ReceiptSnapshotChanged:
-            if time.monotonic() >= deadline:
-                raise sqlite3.OperationalError("database is locked (receipt snapshot changed)") from None

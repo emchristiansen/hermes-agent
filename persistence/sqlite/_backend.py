@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+from functools import partial
 import os
 import sqlite3
 import threading
@@ -37,7 +38,7 @@ from persistence import (
 from storage_errors import is_disk_full_error, is_fts_scoped_corruption_error, is_sqlite_lock_error
 
 from . import _registry
-from ._aio import READ_VERBS, submit_read
+from ._aio import READ_VERBS, submit_bounded
 from ._holder import StoreHolder
 
 if TYPE_CHECKING:
@@ -326,15 +327,22 @@ class SQLiteStore:
         self.executor = backend.executor
         self._backend = backend
         self._held: Optional[StoreHolder] = None
-        self.aio = AwaitableStore(self, dispatch=self._dispatch)
+        self.aio = AwaitableStore(self, dispatch=self._dispatch, submit_read=partial(submit_bounded, store_path))
         for attribute in CAPABILITY_ATTRIBUTES:
             factory = _REPOSITORY_FACTORIES.get(attribute)
             if factory is not None:
                 setattr(self, attribute, factory(self))
 
-    async def _dispatch(self, repository, verb, call):
+    async def _dispatch(self, repository, verb, call, kwargs):
+        if repository == "worker_executions":
+            from .workers._receipt import SNAPSHOT_READS
+            if (verb in {"compression_session_context", "compression_lineage_view", "compression_boundary",
+                         "compression_history", "next_session_title"}
+                    or (verb == "persist_operation" and isinstance(kwargs.get("operation"), str)
+                        and kwargs["operation"] in SNAPSHOT_READS)):
+                return await submit_bounded(self.store_path, call, receipt=True)
         if verb in READ_VERBS.get(repository, ()) or self.read_only:
-            return await submit_read(self.store_path, call)
+            return await submit_bounded(self.store_path, call)
         return await asyncio.get_running_loop().run_in_executor(self.executor, call)
 
     def holder(self, *, reacquire: bool = True) -> StoreHolder:

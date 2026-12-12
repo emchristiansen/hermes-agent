@@ -55,6 +55,10 @@ _FD_HEADROOM_RESERVE = 64
 # ceiling's worth of opens).
 _FD_USAGE_CACHE_SECONDS = 0.25
 
+class LowDescriptorHeadroom(Exception):
+    """No new SQLite reader can be opened until process descriptor use falls."""
+
+
 class ReadPoolFull(Exception):
     """A connection can be opened when another read returns its slot."""
 
@@ -236,7 +240,7 @@ class _PathReadBudget:
             global _read_open_denied_fd_headroom
             with _read_budgets_lock:
                 _read_open_denied_fd_headroom += 1
-            return False
+            raise LowDescriptorHeadroom
         if not self._acquire_process_permit():
             return False
         if self._acquire_path_permit(requester):

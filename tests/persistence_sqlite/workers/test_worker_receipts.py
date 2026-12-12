@@ -165,3 +165,15 @@ def test_history_projection_leaves_the_writer_available(backend, scope_a, monkey
         finally:
             resume.set()
         assert [row["content"] for row in history.result(timeout=60)] == ["during projection"]
+
+
+def test_committed_history_replay_needs_no_reader(backend, scope_a, monkeypatch):
+    store = backend.open(scope_a)
+    epoch = seed_store(store)
+    kwargs = dict(ident(epoch), target_session_id=SESSION, include_ancestors=False, include_inactive=False,
+                  repair_alternation=False, include_row_ids=True, include_compacted=False)
+    result = store.worker_executions.compression_history(**kwargs)
+    def no_reader(**kwargs):
+        pytest.fail("exact replay attempted to borrow a reader")
+    monkeypatch.setattr(store.holder(), "_read_ctx", no_reader)
+    assert store.worker_executions.compression_history(**kwargs) == result

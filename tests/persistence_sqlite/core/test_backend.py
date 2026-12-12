@@ -235,7 +235,9 @@ def test_awaitable_form_returns_the_verbs_exception(backend, scope_a):
         reader.close()
 
 
-def test_awaitable_calls_share_one_bounded_pool(backend, scope_a, monkeypatch):
+def test_awaitable_reads_for_one_file_share_its_bounded_reader_pool(backend, scope_a, monkeypatch):
+    from persistence.sqlite._state.readpool import _READ_POOL_PROCESS_MAX
+
     store = backend.open(scope_a)
     store.state_meta.set("k", "v")
     holder, names = store.holder(), set()
@@ -252,7 +254,7 @@ def test_awaitable_calls_share_one_bounded_pool(backend, scope_a, monkeypatch):
 
     assert asyncio.run(burst()) == ["v"] * 64
     assert names and all(name.startswith("hermes-sqlite-store") for name in names)
-    assert len(names) <= min(32, (os.cpu_count() or 1) + 4)
+    assert len(names) <= _READ_POOL_PROCESS_MAX
 
 
 @pytest.mark.requires_wal

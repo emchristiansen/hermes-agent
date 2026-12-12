@@ -45,7 +45,7 @@ from persistence.sqlite._state.guard import (
 from persistence.sqlite._aio import on_async_reader
 from persistence.sqlite._state.readpool import (
     _READ_POOL_MAX, _proc_fd_targets, _read_budget_for, note_read_pool_exhausted,
-    ReadPoolFull, read_generation, reader_available, wait_for_reader,
+    _FD_USAGE_CACHE_SECONDS, LowDescriptorHeadroom, ReadPoolFull, read_generation, reader_available, wait_for_reader,
 )
 from persistence.sqlite._state import holders as _state_holders
 from persistence.sqlite._state import lockguard as _lockguard
@@ -649,7 +649,13 @@ class StoreHolder:
             if self._read_conns_closed or backing_off:
                 return None
         # Permit BEFORE the open: openers race for permits, not descriptors.
-        if not self._read_budget.acquire(self):
+        try:
+            acquired = self._read_budget.acquire(self)
+        except LowDescriptorHeadroom:
+            if wait:
+                raise
+            return None
+        if not acquired:
             note_read_pool_exhausted(self.db_path)
             if wait:
                 raise ReadPoolFull
@@ -703,11 +709,14 @@ class StoreHolder:
                 pass
             try:
                 return self._get_read_conn(wait=wait, independent=independent)
-            except ReadPoolFull:
+            except (ReadPoolFull, LowDescriptorHeadroom) as pressure:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     raise sqlite3.OperationalError("database is locked (reader permit wait expired)") from None
-                wait_for_reader(generation, remaining)
+                # Non-SQLite descriptor closes have no pool notification.
+                # Recheck at the existing FD sample interval while the overall wait retains its 60-second budget.
+                interval = min(remaining, _FD_USAGE_CACHE_SECONDS) if isinstance(pressure, LowDescriptorHeadroom) else remaining
+                wait_for_reader(generation, interval)
 
     @contextmanager
     def _read_ctx(self, *, reopen: bool = True, pooled_only: bool = False, independent: bool = False) -> Iterator[sqlite3.Connection]:

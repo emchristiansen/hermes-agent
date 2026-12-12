@@ -25,8 +25,7 @@ burst of N simultaneous readers on a cold pool open N descriptors before
 closing the surplus -- which is the exact shape of the production incident,
 since the burst that exhausts the pool is the burst that exhausts the fd
 table. Peak is held down by a permit acquired before the open and released
-after the close; past the ceiling readers degrade to the locked writer
-connection. Tests that join their workers before counting cannot see any of
+after the close; at the ceiling readers wait for a permit. Tests that join their workers before counting cannot see any of
 this, so the peak assertions use a barrier.
 
 These assert on the pool/registry counts, never on ``lsof``: SQLite's unix VFS
@@ -583,11 +582,23 @@ def test_no_read_connection_is_opened_without_descriptor_headroom(db, monkeypatc
         "the guard fired without leaving a trace to diagnose it from"
     )
 
-    monkeypatch.setattr(readpool, "_open_fd_count", lambda: 10)
+    from concurrent.futures import ThreadPoolExecutor
+
+    sampled = threading.Event()
+    headroom = threading.Event()
+
+    def descriptors():
+        sampled.set()
+        return 10 if headroom.is_set() else 250
+
+    monkeypatch.setattr(readpool, "_open_fd_count", descriptors)
     monkeypatch.setattr(readpool, "_fd_usage_cache", (0.0, None))
-    conn = db._get_read_conn()
-    assert conn is not None, "headroom returned but the read path stayed degraded"
-    db._close_read_conn(conn)
+    with ThreadPoolExecutor() as pool, db._lock:
+        waiting = pool.submit(get_session, db, "s1")
+        assert sampled.wait(60)
+        # Only unrelated descriptors close; no SQLite reader or writer can wake the waiter.
+        headroom.set()
+        assert waiting.result(timeout=5)["id"] == "s1"
 
 
 def test_fd_headroom_guard_fails_open_where_it_cannot_measure(monkeypatch):

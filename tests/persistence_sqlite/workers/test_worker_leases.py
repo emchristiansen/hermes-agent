@@ -74,4 +74,4 @@ def test_verb_is_one_transaction(backend, scope_a, frozen, case):
     epoch = seed_store(store, extra=case.store_seed)
     idn = ident(epoch, case.sequence)
     rolls_back(store, path, lambda: case.call(store, idn), *case.fail_at)
-    one_transaction(store, lambda: case.call(store, idn), snapshot=case.name.startswith(("acquire_turn_lease", "acquire_compression_lock")))
+    one_transaction(store, lambda: case.call(store, idn), lease_probe=case.name.startswith(("acquire_turn_lease", "acquire_compression_lock")))

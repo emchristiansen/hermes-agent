@@ -30,7 +30,7 @@ class AwaitableRepository:
     """The awaitable form of one repository: each public verb, awaited, runs the plain verb on the store's executor. A verb ``protocol`` declares as returning a context manager or an iterator is refused."""
 
     def __init__(self, repository: Any, executor: Executor, protocol: Optional[type] = None,
-                 *, dispatch: Optional[Callable[[str, Callable[[], Any]], Awaitable[Any]]] = None) -> None:
+                 *, dispatch: Optional[Callable[[str, Callable[[], Any], dict], Awaitable[Any]]] = None) -> None:
         self._dispatch = dispatch
         self._repository = repository
         self._executor = executor
@@ -48,7 +48,7 @@ class AwaitableRepository:
             context = contextvars.copy_context()
             call = functools.partial(context.run, _complete, verb, args, kwargs)
             if self._dispatch is not None:
-                return await self._dispatch(name, call)
+                return await self._dispatch(name, call, kwargs)
             return await asyncio.get_running_loop().run_in_executor(self._executor, call)
 
         return awaitable
@@ -83,9 +83,18 @@ def _repository_protocols() -> dict[str, Any]:
 class AwaitableStore:
     """The default ``aio`` view of an assembled store: ``store.aio.<repository>`` is that repository's awaitable form on ``store.executor``."""
 
-    def __init__(self, store: Any, *, dispatch: Optional[Callable[[str, str, Callable[[], Any]], Awaitable[Any]]] = None) -> None:
+    def __init__(self, store: Any, *, dispatch: Optional[Callable[[str, str, Callable[[], Any], dict], Awaitable[Any]]] = None,
+                 submit_read: Optional[Callable[[Callable[[], Any]], Awaitable[Any]]] = None) -> None:
         self._dispatch = dispatch
         self._store = store
+        self._submit_read = submit_read
+
+    async def run_read(self, fn, *args):
+        """Run a synchronous group of repository reads with the caller's context."""
+        call = functools.partial(contextvars.copy_context().run, fn, *args)
+        if self._submit_read is not None:
+            return await self._submit_read(call)
+        return await asyncio.get_running_loop().run_in_executor(self._store.executor, call)
 
     def __getattr__(self, name: str) -> AwaitableRepository:
         if name.startswith("_"):

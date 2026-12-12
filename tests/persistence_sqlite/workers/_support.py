@@ -89,12 +89,12 @@ def owner_started_at() -> Any:
     return get_process_start_time(os.getpid())
 
 
-def one_transaction(store: Any, verb: Callable[[], Any], *, kind: str = "write", snapshot: bool = False) -> Any:
+def one_transaction(store: Any, verb: Callable[[], Any], *, kind: str = "write", snapshot: bool = False, lease_probe: bool = False) -> Any:
     """Run ``verb`` and assert it opened exactly one transaction of ``kind`` on the store's holder."""
     holder = store.holder()
     with counted_transactions(holder) as counts:
         result = verb()
-    assert counts == {"write": 1 if kind == "write" else 0, "read": 1 if kind == "read" or snapshot else 0}, counts
+    assert counts == {"write": 2 if snapshot or lease_probe else int(kind == "write"), "read": 1 if kind == "read" or snapshot else 0}, counts
     return result
 
 

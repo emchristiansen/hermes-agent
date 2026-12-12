@@ -194,4 +194,3 @@ def _compact(conn, execution_id):
                  "AND (json_type(result_json, '$.messages') IS NOT NULL "
                  "OR json_type(result_json, '$.session') IS NOT NULL)",
                  (json.dumps(RETIRED_RECEIPT), execution_id))
-

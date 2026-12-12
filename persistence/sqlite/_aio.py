@@ -7,8 +7,7 @@ from weakref import WeakKeyDictionary, WeakValueDictionary
 
 from ._state.readpool import _READ_POOL_MAX, _READ_POOL_PROCESS_MAX
 
-# Receipted worker queries still write a receipt, so they use the transaction executor.
-# Unclassified verbs also use that executor until their read-only semantics are established.
+# Only verified read-only verbs run on the reader executor.
 _READS = {
     "sessions": """get owns_session store_owner resolve_id is_kanban_owned declared_scope_identity get_title
         get_title_source get_by_title resolve_by_title next_title_in_lineage title_holder get_model_config_value
@@ -59,17 +58,17 @@ _READS = {
     "hosted_room_driver": "get_task list_tasks room_task_summary room_change_rows get_task_for_turn",
     "hosted_room_attachments": "read describe read_range read_viewer",
     "hosted_room_replicas": "replica_state",
-    
-    "hosted_room_peers": """room_has_peer_obligations owes_room_grant_revokes due_room_grant_revokes held_room_grant_revokes
+
+    "hosted_room_peers": """room_has_peer_obligations owes_room_grant_revokes
         list_room_link_records room_grant_is_revoked peer_room_grant_is_current probe_peer_room_reservation remote_run_receipt""",
     "hosted_rooms": """owner owned_rooms probe_room_owner member_homes attempt_home stopping_attempt_homes transport_binding
-        member_authorized list_rooms room_state read_events probe_hosted_room latest_event_payload event_by_id fenced_room_ids
+        member_authorized list_rooms room_state read_events probe_hosted_room latest_event_payload event_by_id
         handed_room_ids""",
 }
 READ_VERBS = {repo: frozenset(names.split()) for repo, names in _READS.items()}
 
 _lock = threading.Lock()
-_reader = None
+_executors = {}
 _slots = WeakKeyDictionary()
 _read_thread = threading.local()
 
@@ -86,22 +85,42 @@ def _read(call):
         _read_thread.active = False
 
 
-async def submit_read(path, call):
-    global _reader
+def _gate(slots, key, permits):
+    gate = slots.get(key)
+    if gate is None:
+        gate = slots[key] = asyncio.Semaphore(permits)
+    return gate
+
+
+async def submit_bounded(path, call, *, receipt=False):
+    lane = "receipt" if receipt else "read"
     loop = asyncio.get_running_loop()
     with _lock:
-        if _reader is None:
-            _reader = ThreadPoolExecutor(_READ_POOL_PROCESS_MAX, thread_name_prefix="hermes-sqlite-store-read")
+        executor = _executors.get(lane)
+        if executor is None:
+            executor = _executors[lane] = ThreadPoolExecutor(
+                _READ_POOL_PROCESS_MAX, thread_name_prefix=f"hermes-sqlite-store-{lane}")
+
         slots = _slots.setdefault(loop, WeakValueDictionary())
-        gate = slots.get(path)
-        if gate is None:
-            gate = slots[path] = asyncio.Semaphore(_READ_POOL_MAX)
+        gate = _gate(slots, (lane, path), _READ_POOL_MAX)
+        capacity = _gate(slots, (lane, None), _READ_POOL_PROCESS_MAX)
     # Keep excess work on the event loop, so one saturated file cannot occupy the whole reader pool.
     await gate.acquire()
     try:
-        work = loop.run_in_executor(_reader, _read, call)
+        await capacity.acquire()
     except BaseException:
         gate.release()
         raise
-    work.add_done_callback(lambda _: gate.release())
+
+    def release(_=None):
+        capacity.release()
+        gate.release()
+
+    try:
+        work = loop.run_in_executor(executor, call) if receipt else loop.run_in_executor(executor, _read, call)
+    except BaseException:
+        release()
+        raise
+    # A cancelled caller cannot release either slot while the thread is still reading.
+    work.add_done_callback(release)
     return await asyncio.shield(work)

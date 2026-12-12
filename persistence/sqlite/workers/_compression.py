@@ -200,7 +200,7 @@ def worker_history(holder, conn, sid, payload):
         raise AuthorityRefusal('invalid_params')
     from ..conversation._store.core import _CONVERSATION_ROW_COLUMNS
     from ..conversation._store.messages import (
-        _active_clause, _dedupe_display_generations, _resume_lineage_ids, _rows_to_conversation, _with_removed_identities,
+        _active_clause, _resume_lineage_ids, _with_removed_identities,
     )
     view = _ReceiptView(conn)
     target = payload['target']
@@ -212,9 +212,15 @@ def worker_history(holder, conn, sid, payload):
                         f'WHERE session_id IN ({",".join("?" for _ in ids)}){active} ORDER BY id', ids).fetchall()
     if display:  # the owner's display reads' rule: a message whose newest copy was removed stays hidden
         rows = _with_removed_identities(view, rows, ids)
+    return rows
+
+
+def project_worker_history(holder, rows, payload):
+    from ..conversation._store.messages import _dedupe_display_generations, _rows_to_conversation
+
     if payload['include_compacted']:
-        rows = _dedupe_display_generations(holder, rows, drop_removed=display)
-    return {'messages': _rows_to_conversation(holder, rows, session_id=target,
+        rows = _dedupe_display_generations(holder, rows, drop_removed=not payload['include_inactive'])
+    return {'messages': _rows_to_conversation(holder, rows, session_id=payload['target'],
         include_ancestors=payload['include_ancestors'], repair_alternation=payload['repair_alternation'],
         include_row_ids=payload['include_row_ids'])}
 
