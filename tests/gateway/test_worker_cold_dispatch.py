@@ -86,7 +86,7 @@ async def test_blocked_worker_dispatch_keeps_loop_available(runtime, monkeypatch
             authority.sessions.pop(scope['session_id'])
         loop = asyncio.get_running_loop()
         reading = asyncio.Event()
-        def unavailable():
+        def unavailable(**kwargs):
             loop.call_soon_threadsafe(reading.set)
         db = store_holder(authority)
         monkeypatch.setattr(db, '_checkout_read_conn', unavailable)

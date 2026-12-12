@@ -35,7 +35,7 @@ def _number(value):
     return value
 
 
-def worker_compression_lock(holder, conn, sid, payload, *, action):
+def worker_compression_lock(holder, conn, sid, payload, *, action, dead_lease=None):
     if action == 'holder':
         _fields(payload, ())
         row = conn.execute('SELECT holder FROM compression_locks WHERE session_id=? AND expires_at>?',
@@ -49,9 +49,8 @@ def worker_compression_lock(holder, conn, sid, payload, *, action):
         raise AuthorityRefusal('invalid_params')
     if action == 'acquire':
         from ..authority.coordination import _claim_lease_row
-        from process_identity import holder_process_is_dead
         value = _claim_lease_row(conn, 'compression_locks', 'session_id', sid, lease_holder, now, now + ttl,
-                                lambda h, e: e < now or holder_process_is_dead(h))[0]
+                                lambda h, e: e < now or (h, e) == dead_lease)[0]
     else:
         value = conn.execute('UPDATE compression_locks SET expires_at=? WHERE session_id=? AND holder=?',
                              (now + ttl, sid, lease_holder)).rowcount > 0
@@ -201,7 +200,7 @@ def worker_history(holder, conn, sid, payload):
         raise AuthorityRefusal('invalid_params')
     from ..conversation._store.core import _CONVERSATION_ROW_COLUMNS
     from ..conversation._store.messages import (
-        _active_clause, _dedupe_display_generations, _resume_lineage_ids, _rows_to_conversation, _with_removed_identities,
+        _active_clause, _resume_lineage_ids, _with_removed_identities,
     )
     view = _ReceiptView(conn)
     target = payload['target']
@@ -213,9 +212,15 @@ def worker_history(holder, conn, sid, payload):
                         f'WHERE session_id IN ({",".join("?" for _ in ids)}){active} ORDER BY id', ids).fetchall()
     if display:  # the owner's display reads' rule: a message whose newest copy was removed stays hidden
         rows = _with_removed_identities(view, rows, ids)
+    return rows
+
+
+def project_worker_history(holder, rows, payload):
+    from ..conversation._store.messages import _dedupe_display_generations, _rows_to_conversation
+
     if payload['include_compacted']:
-        rows = _dedupe_display_generations(holder, rows, drop_removed=display)
-    return {'messages': _rows_to_conversation(holder, rows, session_id=target,
+        rows = _dedupe_display_generations(holder, rows, drop_removed=not payload['include_inactive'])
+    return {'messages': _rows_to_conversation(holder, rows, session_id=payload['target'],
         include_ancestors=payload['include_ancestors'], repair_alternation=payload['repair_alternation'],
         include_row_ids=payload['include_row_ids'])}
 
@@ -369,12 +374,14 @@ def worker_publish(holder, conn, sid, payload):
 
 def worker_receipt_assignment(conn, execution_id, session_id, generation, sequence, digest):
     """Only an identical already-committed publication can retry its old assignment."""
+    current = conn.execute('SELECT session_id FROM worker_executions WHERE execution_id=?', (execution_id,)).fetchone()
+    if current is None or current['session_id'] == session_id:
+        return _worker_assignment(conn, execution_id, session_id, generation)
     receipt = conn.execute('SELECT payload_digest,result_json FROM worker_receipts WHERE execution_id=? AND sequence=?',
                            (execution_id, sequence)).fetchone()
     if receipt and receipt['payload_digest'] == digest:
         assignment = json.loads(receipt['result_json']).get('worker_assignment')
         if assignment and assignment['parent'] == session_id:
-            current = conn.execute('SELECT session_id FROM worker_executions WHERE execution_id=?', (execution_id,)).fetchone()
             return _worker_assignment(conn, execution_id, current['session_id'], generation)
     return _worker_assignment(conn, execution_id, session_id, generation)
 

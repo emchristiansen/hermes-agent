@@ -25,8 +25,7 @@ burst of N simultaneous readers on a cold pool open N descriptors before
 closing the surplus -- which is the exact shape of the production incident,
 since the burst that exhausts the pool is the burst that exhausts the fd
 table. Peak is held down by a permit acquired before the open and released
-after the close; past the ceiling readers degrade to the locked writer
-connection. Tests that join their workers before counting cannot see any of
+after the close; at the ceiling readers wait for a permit. Tests that join their workers before counting cannot see any of
 this, so the peak assertions use a barrier.
 
 These assert on the pool/registry counts, never on ``lsof``: SQLite's unix VFS
@@ -223,7 +222,7 @@ def test_fallback_to_locked_writer_when_read_conn_unavailable(db, monkeypatch):
     while the pool holds a connection and this test would pass while
     exercising nothing.
     """
-    monkeypatch.setattr(db, "_checkout_read_conn", lambda: None)
+    monkeypatch.setattr(db, "_checkout_read_conn", lambda **kwargs: None)
     assert get_session(db, "s1")["id"] == "s1"
     assert search_messages(db, "graphiti", limit=5)
 
@@ -289,30 +288,30 @@ def test_peak_live_connections_bounded_under_simultaneous_burst(db):
 
 
 @pytest.mark.requires_wal
-def test_exhausted_permits_fall_back_to_the_writer_connection(db):
-    """Past the ceiling the read path degrades, it does not fail or block.
-
-    A reader that cannot get a permit must serve from the locked writer
-    connection. Blocking instead would convert descriptor exhaustion into a
-    stall -- the same outage with a different stack trace.
-    """
+def test_exhausted_reader_resumes_on_a_reader_while_writer_remains_locked(db, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from persistence.sqlite import _holder
     from persistence.sqlite._state.readpool import _READ_POOL_MAX
 
+    exhausted = threading.Event()
+    monkeypatch.setattr(_holder, "note_read_pool_exhausted", lambda path: exhausted.set())
     held = [db._checkout_read_conn() for _ in range(_READ_POOL_MAX)]
-    assert all(c is not None for c in held), "the first _READ_POOL_MAX must succeed"
-    try:
-        assert db._checkout_read_conn() is None, "ceiling must refuse the next open"
-        with db._read_ctx() as conn:
-            assert conn is db._conn, "must fall back to the shared writer connection"
-            assert conn.execute("SELECT 1").fetchone()[0] == 1, "fallback must work"
-    finally:
-        for c in held:
-            db._close_read_conn(c)
+    assert all(held)
 
-    # Permits come back: the read path recovers once the burst drains.
-    recovered = db._checkout_read_conn()
-    assert recovered is not None, "permits must be released back after close"
-    db._close_read_conn(recovered)
+    def read():
+        with db._read_ctx() as conn:
+            assert conn is not db._conn
+            return conn.execute("SELECT 1").fetchone()[0]
+
+    try:
+        with ThreadPoolExecutor() as pool, db._lock:
+            result = pool.submit(read)
+            assert exhausted.wait(60)
+            db._close_read_conn(held.pop())
+            assert result.result(timeout=5) == 1
+    finally:
+        for conn in held:
+            db._close_read_conn(conn)
 
 
 @pytest.mark.requires_wal
@@ -579,17 +578,27 @@ def test_no_read_connection_is_opened_without_descriptor_headroom(db, monkeypatc
     monkeypatch.setattr(readpool, "_fd_usage_cache", (0.0, None))
 
     assert db._get_read_conn() is None, "a read connection was opened with 6 fds left"
-    # The read still has to work -- degradation, not failure.
-    assert get_session(db, "s1") is not None
     assert readpool._read_open_denied_fd_headroom > 0, (
         "the guard fired without leaving a trace to diagnose it from"
     )
 
-    monkeypatch.setattr(readpool, "_open_fd_count", lambda: 10)
+    from concurrent.futures import ThreadPoolExecutor
+
+    sampled = threading.Event()
+    headroom = threading.Event()
+
+    def descriptors():
+        sampled.set()
+        return 10 if headroom.is_set() else 250
+
+    monkeypatch.setattr(readpool, "_open_fd_count", descriptors)
     monkeypatch.setattr(readpool, "_fd_usage_cache", (0.0, None))
-    conn = db._get_read_conn()
-    assert conn is not None, "headroom returned but the read path stayed degraded"
-    db._close_read_conn(conn)
+    with ThreadPoolExecutor() as pool, db._lock:
+        waiting = pool.submit(get_session, db, "s1")
+        assert sampled.wait(60)
+        # Only unrelated descriptors close; no SQLite reader or writer can wake the waiter.
+        headroom.set()
+        assert waiting.result(timeout=5)["id"] == "s1"
 
 
 def test_fd_headroom_guard_fails_open_where_it_cannot_measure(monkeypatch):

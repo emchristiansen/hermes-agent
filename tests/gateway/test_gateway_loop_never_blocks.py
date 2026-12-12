@@ -116,7 +116,7 @@ def test_slow_state_db_writer_does_not_stall_loop_liveness_probe(tmp_path):
 
 def test_track_writer_mutex_exposes_writer_reads_and_checkpoints_to_watchdog(tmp_path, monkeypatch):
     with StoreHolder(tmp_path / "state.db") as db:
-        monkeypatch.setattr(db, "_checkout_read_conn", lambda: None)
+        monkeypatch.setattr(db, "_checkout_read_conn", lambda **kwargs: None)
         before, _ = writer_status()
         with db._read_ctx() as conn:
             assert conn is db._conn

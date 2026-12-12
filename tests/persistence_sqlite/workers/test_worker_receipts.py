@@ -135,3 +135,45 @@ def _dummy(name: str, param: inspect.Parameter) -> Any:
         "child": WorkerDelegationChild(delegation_id="d", entry={}), "claim": WorkerDelegationClaim(delegation_id="d", claim_id="c"),
     }
     return values[name]
+
+
+def test_history_projection_leaves_the_writer_available(backend, scope_a, monkeypatch):
+    from threading import Event
+    from concurrent.futures import ThreadPoolExecutor
+    from persistence.sqlite.conversation._store import messages
+    from tests.fixtures.storage_seed import seed_messages
+
+    store = backend.open(scope_a)
+    epoch = seed_store(store)
+    entered, resume = Event(), Event()
+    project = messages._rows_to_conversation
+
+    def pause_projection(*args, **kwargs):
+        entered.set()
+        assert resume.wait(60)
+        return project(*args, **kwargs)
+
+    monkeypatch.setattr(messages, "_rows_to_conversation", pause_projection)
+    with ThreadPoolExecutor() as pool:
+        history = pool.submit(store.worker_executions.compression_history, **ident(epoch),
+                              target_session_id=SESSION, include_ancestors=False, include_inactive=False,
+                              repair_alternation=False, include_row_ids=True, include_compacted=False)
+        try:
+            assert entered.wait(60)
+            # The 5-second assertion is shorter than the simulated stall so the base fails deterministically.
+            pool.submit(seed_messages, store, SESSION, {"role": "user", "content": "during projection"}).result(timeout=5)
+        finally:
+            resume.set()
+        assert [row["content"] for row in history.result(timeout=60)] == ["during projection"]
+
+
+def test_committed_history_replay_needs_no_reader(backend, scope_a, monkeypatch):
+    store = backend.open(scope_a)
+    epoch = seed_store(store)
+    kwargs = dict(ident(epoch), target_session_id=SESSION, include_ancestors=False, include_inactive=False,
+                  repair_alternation=False, include_row_ids=True, include_compacted=False)
+    result = store.worker_executions.compression_history(**kwargs)
+    def no_reader(**kwargs):
+        pytest.fail("exact replay attempted to borrow a reader")
+    monkeypatch.setattr(store.holder(), "_read_ctx", no_reader)
+    assert store.worker_executions.compression_history(**kwargs) == result
