@@ -233,7 +233,8 @@ async def test_committed_history_replay_leaves_peer_mutations_available(backend,
             assert await retry == expected
 
 
-def test_history_progresses_despite_unrelated_commits(backend, scope_a, monkeypatch):
+@pytest.mark.parametrize("change_on_last_read", [False, True])
+def test_history_progresses_despite_concurrent_commits(backend, scope_a, monkeypatch, change_on_last_read):
     from persistence.sqlite.conversation._store import messages
     from tests.fixtures.storage_seed import seed_messages
 
@@ -250,14 +251,17 @@ def test_history_progresses_despite_unrelated_commits(backend, scope_a, monkeypa
         assert len(calls) <= 4, "unrelated writes kept restarting the history read"
         if len(calls) == 1:
             seed_messages(store, SESSION, {"role": "user", "content": "new"})
-        else:
+        elif len(calls) == 3 and change_on_last_read:
+            seed_messages(store, SESSION, {"role": "user", "content": "last"})
+        elif not change_on_last_read or len(calls) <= 3:
             store.holder()._execute_write(lambda c: c.execute(
                 "UPDATE worker_executions SET status=status WHERE execution_id=?", (EXECUTION,)))
         return project(*args, **kwargs)
 
     monkeypatch.setattr(messages, "_rows_to_conversation", concurrent_commit)
     answer = history(**params)
-    assert [row["content"] for row in answer] == ["new"]
+    expected = ["new", "last"] if change_on_last_read else ["new"]
+    assert [row["content"] for row in answer] == expected
     count = len(calls)
     assert history(**params) == answer
     assert len(calls) == count
