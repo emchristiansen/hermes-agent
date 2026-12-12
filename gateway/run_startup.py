@@ -13,10 +13,13 @@ import faulthandler
 import logging
 import os
 import signal
+import threading
 import time
 from contextlib import nullcontext, suppress
 from contextvars import copy_context
+from itertools import islice
 from pathlib import Path
+from types import CoroutineType, GeneratorType
 from agent.i18n import t
 from gateway.config import Platform
 from gateway.delivery import looks_like_telegram_private_chat_id, prime_revived_egress
@@ -40,6 +43,9 @@ if TYPE_CHECKING:
 logger = logging.getLogger("gateway.run")
 # What adapters' ``get_chat_info`` reports for a chat every member reads (a handoff home that is no DM).
 _HANDOFF_SHARED_CHAT_TYPES = frozenset({"group", "channel", "forum", "room", "supergroup", "thread"})
+# Bound the work and memory spent on task dumps during a gateway stall.
+_TASK_DUMP_LIMIT = 128
+_TASK_DUMP_AWAIT_DEPTH = 32
 
 
 def recover_left_core_in(home: Path, *, hydrate_secrets: bool = True) -> list[str]:
@@ -908,16 +914,40 @@ class GatewayStartupMixin:
                     loop = asyncio.get_running_loop()
                 except RuntimeError:
                     loop = None
+                writer_busy = threading.Lock()
+
+                def write_dump(lines: list[str]) -> None:
+                    try:
+                        sink.write("".join(lines))
+                        sink.flush()
+                    except (OSError, ValueError):
+                        # The diagnostics sink may fail while the gateway is still serving.
+                        pass
+                    finally:
+                        writer_busy.release()
+
                 def dump_tasks():
-                    for task in asyncio.all_tasks(loop):
-                        task.print_stack(file=sink)
-                        frame = task.get_coro()
-                        while frame is not None:
-                            suspended = getattr(frame, "cr_frame", None)
+                    # A blocked sink must not queue additional writers or delay gateway shutdown.
+                    if not writer_busy.acquire(blocking=False):
+                        return
+                    lines = ["Asyncio task stacks:\n"]
+                    for task in islice(asyncio.all_tasks(loop), _TASK_DUMP_LIMIT):
+                        lines.append("Task:\n")
+                        awaiting = task.get_coro()
+                        for _ in range(_TASK_DUMP_AWAIT_DEPTH):
+                            if isinstance(awaiting, CoroutineType):
+                                suspended, awaiting = awaiting.cr_frame, awaiting.cr_await
+                            elif isinstance(awaiting, GeneratorType):
+                                suspended, awaiting = awaiting.gi_frame, awaiting.gi_yieldfrom
+                            else:
+                                break
                             if suspended is not None:
-                                print(f"  {suspended.f_code.co_filename}:{suspended.f_lineno} in {suspended.f_code.co_name}", file=sink)
-                            frame = getattr(frame, "cr_await", None)
-                    sink.flush()
+                                code = suspended.f_code
+                                lines.append(f"  {code.co_filename}:{suspended.f_lineno} in {code.co_name}\n")
+                    try:
+                        threading.Thread(target=write_dump, args=(lines,), daemon=True).start()
+                    except (OSError, RuntimeError):
+                        writer_busy.release()
 
                 if loop is not None:
                     loop.add_signal_handler(_sigusr2, dump_tasks)
