@@ -943,8 +943,8 @@ async def _start_gateway_runtime(config: Optional[GatewayConfig] = None, replace
     runner = None
     _planned_stop_watcher_stop = None
     try:
-        from gateway.platforms.startup import listen_during_startup
-        early_api = await listen_during_startup(resolved_config)
+        from gateway.platforms.startup import StartupAPI, listen_during_startup
+        early_api = StartupAPI(await listen_during_startup(resolved_config))
         await asyncio.to_thread(_start_gateway_configure_logging, verbosity)
 
         # A platform plugin owed to the credentials this profile has installs beside the start, never
@@ -959,7 +959,7 @@ async def _start_gateway_runtime(config: Optional[GatewayConfig] = None, replace
         _launch_store_pin = await asyncio.to_thread(pin_launch_store)
         try:
             runner = GatewayRunner(resolved_config)
-            runner._startup_listener = early_api
+            runner._startup_api = early_api
         finally:
             unpin_launch_store(_launch_store_pin)
         from gateway.session_persistence import register_gateway_loop
@@ -1025,8 +1025,8 @@ async def _start_gateway_runtime(config: Optional[GatewayConfig] = None, replace
         from gateway.run_api import await_session_socket_preload
         _early_verdict, ws_preload, _unclean_exit = await _start_gateway_listener_and_runner(
             runner, _signal_initiated_shutdown, idle_exit=idle_exit)
-        if early_api is not None and early_api.available:
-            await early_api.close()  # no primary adapter took the socket
+        if early_api.listener is not None and early_api.listener.available:
+            await early_api.listener.close()  # no primary adapter took the socket
         start_recovered_platforms(runner, _plugin_recovery)
         if _early_verdict is not None:
             await await_session_socket_preload(ws_preload)  # never left unawaited on the way out
@@ -1043,8 +1043,9 @@ async def _start_gateway_runtime(config: Optional[GatewayConfig] = None, replace
             await await_session_socket_preload(ws_preload)
             # READY only once adapters, cron and housekeeping run; missing systemd state just disables watchdog.
             publish_gateway_runtime_ready(runner)
-            if early_api is not None:
-                early_api.ready.set()
+            runner._startup_api = None  # reconnects bind the complete application directly
+            if early_api.listener is not None:
+                early_api.listener.ready.set()
             from gateway.session_kanban_cockpits import watch_pending
             watch_pending(runner._boot_cockpits)
             runner._boot_cockpits = None
@@ -1098,8 +1099,8 @@ async def _start_gateway_runtime(config: Optional[GatewayConfig] = None, replace
             if _planned_stop_watcher_stop is not None:
                 _planned_stop_watcher_stop.set()
             try:
-                if early_api is not None:
-                    await early_api.close()
+                if early_api is not None and early_api.listener is not None:
+                    await early_api.listener.close()
             finally:
                 if _control_server is not None:
                     await _control_server.stop()

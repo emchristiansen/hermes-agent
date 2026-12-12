@@ -130,7 +130,7 @@ from gateway.parked_route_refusal import ParkedRouteRefused
 from gateway.platforms._shared import coerce_port as _coerce_port, get_scoped_secret as _get_scoped_secret
 from gateway.platforms._shared import secrets_match
 from gateway.platforms.tcp_site import start_tcp_site
-from gateway.platforms.startup import StartupListener, configured_key, valid_startup_key
+from gateway.platforms.startup import StartupAPI, configured_key, valid_startup_key
 from persistence import RetiredSessionError, SessionWriteGuarded
 from persistence.conversation.messages import NewMessage, ReplaceMode, TranscriptRead, TranscriptView
 from persistence.conversation.sessions import CanonicalTitleLocked, NewSession, RuntimeLock, SessionExists, \
@@ -3885,12 +3885,13 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
         return valid_startup_key(self._api_key, self.name, self._host)
 
     async def _bind_api_site(self):
-        early = getattr(self.gateway_runner, "_startup_listener", None)
-        if isinstance(early, StartupListener) and early.available:
-            if early.address == (self._host, self._port):
-                self._startup_transport = early
-                return early.attach(self._runner)
-            await early.close()  # config changed during plugin recovery
+        startup = getattr(self.gateway_runner, "_startup_api", None)
+        if isinstance(startup, StartupAPI):
+            self._startup_transport = await startup.for_adapter(
+                (self._host, self._port), self.config.extra or {}, MAX_REQUEST_BYTES)
+            if self.gateway_runner._startup_api is None:  # readiness overtook a reconnect bind
+                self._startup_transport.ready.set()
+            return self._startup_transport.attach(self._runner)
         return await start_tcp_site(self._runner, self._host, self._port, log_tag=self.name)
 
     async def connect(self, *, is_reconnect: bool = False) -> bool:

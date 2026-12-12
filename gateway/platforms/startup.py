@@ -132,16 +132,35 @@ async def listen_during_startup(config):
         return None
     extra = platform.extra or {}
     address = api_server.listen_address(extra)
-    if not 0 <= address[1] <= 65535:
-        # Leave a malformed port to normal per-platform startup failure handling.
+    if not isinstance(address[0], str) or not 0 <= address[1] <= 65535:
+        # Leave a malformed address to normal per-platform startup failure handling.
         return None
     if not valid_startup_key(configured_key(extra), "api_server", address[0]):
         return None
     listener = StartupListener(address, startup_health(extra))
     try:
         await listener.bind(api_server.MAX_REQUEST_BYTES)
-    except OSError as exc:
+    except (OSError, UnicodeError) as exc:
+        # Address resolution can also fail during IDNA encoding.
         # The adapter owns bind retries and permanent port-conflict classification.
         logger.warning("Early API bind unavailable, deferring to adapter startup: %s", exc)
         return None
     return listener
+
+
+class StartupAPI:
+    """Keep the successful initial listener reachable by bootstrap across bind retries."""
+
+    def __init__(self, listener: StartupListener | None):
+        self.listener = listener
+
+    async def for_adapter(self, address, extra, max_bytes):
+        listener = self.listener
+        if listener is not None and listener.available:
+            if listener.address == address:
+                return listener
+            await listener.close()  # plugin recovery changed the address
+        listener = StartupListener(address, startup_health(extra))
+        await listener.bind(max_bytes)
+        self.listener = listener
+        return listener
