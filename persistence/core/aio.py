@@ -15,7 +15,7 @@ import functools
 import inspect
 import typing
 from concurrent.futures import Executor
-from typing import Any, Callable, Optional
+from typing import Any, Awaitable, Callable, Optional
 
 __all__ = ["AwaitableRepository", "AwaitableStore"]
 
@@ -29,7 +29,9 @@ _NO_AWAITABLE_FORM = {
 class AwaitableRepository:
     """The awaitable form of one repository: each public verb, awaited, runs the plain verb on the store's executor. A verb ``protocol`` declares as returning a context manager or an iterator is refused."""
 
-    def __init__(self, repository: Any, executor: Executor, protocol: Optional[type] = None) -> None:
+    def __init__(self, repository: Any, executor: Executor, protocol: Optional[type] = None,
+                 *, dispatch: Optional[Callable[[str, Callable[[], Any]], Awaitable[Any]]] = None) -> None:
+        self._dispatch = dispatch
         self._repository = repository
         self._executor = executor
         self._protocol = protocol
@@ -45,6 +47,8 @@ class AwaitableRepository:
         async def awaitable(*args: Any, **kwargs: Any) -> Any:
             context = contextvars.copy_context()
             call = functools.partial(context.run, _complete, verb, args, kwargs)
+            if self._dispatch is not None:
+                return await self._dispatch(name, call)
             return await asyncio.get_running_loop().run_in_executor(self._executor, call)
 
         return awaitable
@@ -79,10 +83,12 @@ def _repository_protocols() -> dict[str, Any]:
 class AwaitableStore:
     """The default ``aio`` view of an assembled store: ``store.aio.<repository>`` is that repository's awaitable form on ``store.executor``."""
 
-    def __init__(self, store: Any) -> None:
+    def __init__(self, store: Any, *, dispatch: Optional[Callable[[str, str, Callable[[], Any]], Awaitable[Any]]] = None) -> None:
+        self._dispatch = dispatch
         self._store = store
 
     def __getattr__(self, name: str) -> AwaitableRepository:
         if name.startswith("_"):
             raise AttributeError(name)
-        return AwaitableRepository(getattr(self._store, name), self._store.executor, _repository_protocols().get(name))
+        return AwaitableRepository(getattr(self._store, name), self._store.executor, _repository_protocols().get(name),
+                                   dispatch=functools.partial(self._dispatch, name) if self._dispatch else None)

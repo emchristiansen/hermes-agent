@@ -195,6 +195,3 @@ def _compact(conn, execution_id):
                  "OR json_type(result_json, '$.session') IS NOT NULL)",
                  (json.dumps(RETIRED_RECEIPT), execution_id))
 
-
-def retired_receipt(result_json):
-    return json.loads(result_json) == RETIRED_RECEIPT

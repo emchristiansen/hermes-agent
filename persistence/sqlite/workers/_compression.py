@@ -35,7 +35,7 @@ def _number(value):
     return value
 
 
-def worker_compression_lock(holder, conn, sid, payload, *, action):
+def worker_compression_lock(holder, conn, sid, payload, *, action, dead_lease=None):
     if action == 'holder':
         _fields(payload, ())
         row = conn.execute('SELECT holder FROM compression_locks WHERE session_id=? AND expires_at>?',
@@ -49,9 +49,8 @@ def worker_compression_lock(holder, conn, sid, payload, *, action):
         raise AuthorityRefusal('invalid_params')
     if action == 'acquire':
         from ..authority.coordination import _claim_lease_row
-        from process_identity import holder_process_is_dead
         value = _claim_lease_row(conn, 'compression_locks', 'session_id', sid, lease_holder, now, now + ttl,
-                                lambda h, e: e < now or holder_process_is_dead(h))[0]
+                                lambda h, e: e < now or (h, e) == dead_lease)[0]
     else:
         value = conn.execute('UPDATE compression_locks SET expires_at=? WHERE session_id=? AND holder=?',
                              (now + ttl, sid, lease_holder)).rowcount > 0
@@ -369,12 +368,14 @@ def worker_publish(holder, conn, sid, payload):
 
 def worker_receipt_assignment(conn, execution_id, session_id, generation, sequence, digest):
     """Only an identical already-committed publication can retry its old assignment."""
+    current = conn.execute('SELECT session_id FROM worker_executions WHERE execution_id=?', (execution_id,)).fetchone()
+    if current is None or current['session_id'] == session_id:
+        return _worker_assignment(conn, execution_id, session_id, generation)
     receipt = conn.execute('SELECT payload_digest,result_json FROM worker_receipts WHERE execution_id=? AND sequence=?',
                            (execution_id, sequence)).fetchone()
     if receipt and receipt['payload_digest'] == digest:
         assignment = json.loads(receipt['result_json']).get('worker_assignment')
         if assignment and assignment['parent'] == session_id:
-            current = conn.execute('SELECT session_id FROM worker_executions WHERE execution_id=?', (execution_id,)).fetchone()
             return _worker_assignment(conn, execution_id, current['session_id'], generation)
     return _worker_assignment(conn, execution_id, session_id, generation)
 

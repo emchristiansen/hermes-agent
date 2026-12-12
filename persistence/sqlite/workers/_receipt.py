@@ -7,6 +7,8 @@ refuses any unknown operation. Handlers take the store holder and the transactio
 """
 
 import json
+import sqlite3
+import time
 
 from persistence.authority.vocabulary import admission_fingerprint
 from persistence.core.errors import AuthorityRefusal
@@ -41,11 +43,10 @@ def _worker_append(holder, conn, session_id, payload):
     return {'count': count, 'annotations': row_annotations(messages)}
 
 
-def _worker_turn(holder, conn, session_id, payload, operation):
+def _worker_turn(holder, conn, session_id, payload, operation, *, dead_lease=None):
     import time
     from ..authority.coordination import _claim_lease_row
     from ..conversation._store.compression import _session_turn_lease_key_on_conn
-    from process_identity import holder_process_is_dead
     if set(payload) != {'holder', 'ttl_seconds'}:
         raise AuthorityRefusal('invalid_params')
     lease_holder = _text(payload['holder'])
@@ -57,7 +58,7 @@ def _worker_turn(holder, conn, session_id, payload, operation):
     if operation == 'turn.acquire':
         value = _claim_lease_row(conn, 'session_turn_leases', 'conversation_id', key,
             lease_holder, now, now + ttl,
-            lambda h, e: float(e) <= now or holder_process_is_dead(h))[0]
+            lambda h, e: float(e) <= now or (h, e) == dead_lease)[0]
     else:
         value = conn.execute('UPDATE session_turn_leases SET expires_at=? WHERE conversation_id=? AND holder=?',
                              (now + ttl, key, lease_holder)).rowcount > 0
@@ -122,6 +123,26 @@ def _worker_finish(holder, conn, session_id, payload):
     return {'status': 'terminal'}
 
 
+def _prepare_lease_claim(holder, admitted, operation, session_id):
+    """Check process liveness off the writer, then reclaim only the identical lease."""
+    from process_identity import holder_process_is_dead
+    from ..conversation._store.compression import _session_turn_lease_key_on_conn
+
+    with holder._read_ctx() as conn:
+        if admitted(conn) is not None:
+            return None
+        if operation == 'turn.acquire':
+            key = _session_turn_lease_key_on_conn(holder, conn, session_id)
+            sql = "SELECT holder, expires_at FROM session_turn_leases WHERE conversation_id=?"
+        else:
+            key = session_id
+            sql = "SELECT holder, expires_at FROM compression_locks WHERE session_id=?"
+        row = conn.execute(sql, (key,)).fetchone()
+    if row is not None and row['expires_at'] > time.time() and holder_process_is_dead(row['holder']):
+        return tuple(row)
+    return None
+
+
 def mutate_worker_execution(holder, *, epoch, execution_id, session_id, generation,
                             sequence, operation, payload):
     """One closed durable mutation and receipt; never call a self-committing API here."""
@@ -140,7 +161,7 @@ def mutate_worker_execution(holder, *, epoch, execution_id, session_id, generati
         'execution.finish': _worker_finish,
         'usage.main': _worker_usage,
         'usage.auxiliary': lambda holder, conn, sid, p: _worker_usage(holder, conn, sid, p, auxiliary=True),
-        **{name: (lambda holder, conn, sid, p, op=name: _worker_turn(holder, conn, sid, p, op))
+        **{name: (lambda holder, conn, sid, p, op=name, **kw: _worker_turn(holder, conn, sid, p, op, **kw))
            for name in ('turn.acquire', 'turn.renew')},
     }
     return apply_worker_receipt(holder, epoch=epoch, execution_id=execution_id, session_id=session_id,
@@ -153,11 +174,13 @@ def apply_worker_receipt(holder, *, epoch, execution_id, session_id, generation,
     """The one worker receipt transaction every ``worker.persist`` family shares.
 
     An exact (execution, sequence, digest) retry returns the stored result; otherwise the
-    epoch, assignment, live status and next sequence are fenced, ``handlers[operation]`` runs on
-    the transaction connection (it must not commit), and its result is stored as the receipt.
+    epoch, assignment, live status and next sequence are fenced, the handler runs on
+    a fenced connection and its result is stored as the receipt.
+    Mutations run on the writer; large read projections use a checked snapshot.
     ``execution.finish`` is the only operation that makes the execution terminal.
     """
     from ._compression import worker_receipt_assignment
+    from ._runtime_workers import RETIRED_RECEIPT
     if type(sequence) is not int or sequence < 1 or not isinstance(operation, str) or operation not in handlers:
         raise AuthorityRefusal('invalid_params')
     encoded = _json(payload)
@@ -165,7 +188,7 @@ def apply_worker_receipt(holder, *, epoch, execution_id, session_id, generation,
         raise AuthorityRefusal('invalid_params')
     digest = admission_fingerprint(canonical_target=session_id,
                                   payload={'operation': operation, 'payload': json.loads(encoded)})
-    def write(conn):
+    def admitted(conn):
         _epoch(conn, epoch)
         row = worker_receipt_assignment(conn, execution_id, session_id, generation, sequence, digest)
         if row['owner_epoch'] != epoch:
@@ -175,23 +198,35 @@ def apply_worker_receipt(holder, *, epoch, execution_id, session_id, generation,
         if old is not None:
             if old['payload_digest'] != digest:
                 raise AuthorityRefusal('admission_conflict')
-            from ._runtime_workers import retired_receipt
-            if retired_receipt(old['result_json']):
-                raise AuthorityRefusal('stale_generation')  # a terminal execution's read copy
-            return json.loads(old['result_json'])
+            return old['result_json']
         if row['status'] not in ('registered', 'running'):
             raise AuthorityRefusal('stale_generation')
         if sequence != row['last_sequence'] + 1:
             raise AuthorityRefusal('invalid_params')
-        # Each SQLite retry gets fresh rows; rolled-back annotations must not escape.
+        return None
+
+    claim = operation in {"turn.acquire", "compression.lock.acquire"}
+    dead_lease = _prepare_lease_claim(holder, admitted, operation, session_id) if claim else None
+
+    def write(conn, prepared=None):
+        prior = admitted(conn)
+        if prior is not None:
+            return prior
         changes = conn.total_changes
-        result = handlers[operation](holder, conn, session_id, json.loads(encoded))
-        # The CAS fence moves only when the handler changed durable state (or the execution
-        # closes): a read-only receipt (context, history, lineage, lifecycle) must not make a
-        # client's mutation built on the pre-read revision fail revision_conflict.
+        if prepared is None:
+            # Each SQLite retry gets fresh rows; rolled-back annotations must not escape.
+            result = handlers[operation](holder, conn, session_id, json.loads(encoded),
+                                         **({"dead_lease": dead_lease} if claim else {}))
+            result_json = json.dumps(result, ensure_ascii=True, allow_nan=False)
+        else:
+            generation, result_json = prepared
+            # BEGIN IMMEDIATE excludes commits until this receipt commits.
+            # data_version on this writer detects foreign commits and total_changes its own writes.
+            if (conn, conn.total_changes, conn.execute("PRAGMA data_version").fetchone()[0]) != generation:
+                raise _ReceiptSnapshotChanged
         changed = conn.total_changes != changes or operation == 'execution.finish'
         conn.execute('INSERT INTO worker_receipts(execution_id,sequence,payload_digest,result_json) VALUES(?,?,?,?)',
-                     (execution_id, sequence, digest, json.dumps(result, ensure_ascii=True, allow_nan=False)))
+                     (execution_id, sequence, digest, result_json))
         conn.execute("UPDATE worker_executions SET last_sequence=?,status=? WHERE execution_id=?",
                      (sequence, 'terminal' if operation == 'execution.finish' else 'running', execution_id))
         if changed:
@@ -199,5 +234,48 @@ def apply_worker_receipt(holder, *, epoch, execution_id, session_id, generation,
         if operation == 'execution.finish':
             from ._runtime_workers import compact_terminal_receipts
             compact_terminal_receipts(conn, execution_id)
-        return result
-    return holder._execute_write(write, patience_s=holder._TRANSCRIPT_WRITE_PATIENCE_S)
+        return result_json
+
+    if operation in _SNAPSHOT_READS:
+        result_json = _record_snapshot_read(holder, admitted, handlers[operation], session_id, encoded, write)
+    else:
+        result_json = holder._execute_write(write, patience_s=holder._TRANSCRIPT_WRITE_PATIENCE_S)
+    result = json.loads(result_json)
+    if result == RETIRED_RECEIPT:
+        raise AuthorityRefusal('stale_generation')
+    return result
+
+
+# These queries may walk an entire lineage or project and encode the whole transcript.
+_SNAPSHOT_READS = frozenset({'compression.context', 'compression.lineage', 'compression.boundary',
+                             'compression.history', 'session.next_title'})
+
+
+class _ReceiptSnapshotChanged(Exception):
+    pass
+
+
+def _record_snapshot_read(holder, admitted, handler, session_id, encoded, write):
+    deadline = time.monotonic() + holder._TRANSCRIPT_WRITE_PATIENCE_S
+    while True:
+        # Release the reader before competing for the writer so queued receipts cannot pin all permits.
+        generation = holder._write_generation()
+        with holder._read_ctx(pooled_only=True, independent=True) as reader:
+            if reader is None:
+                raise sqlite3.OperationalError("database is locked (receipt reader unavailable)")
+            reader.execute("BEGIN")
+            try:
+                prior = admitted(reader)
+                if prior is None:
+                    result = handler(holder, reader, session_id, json.loads(encoded))
+            finally:
+                reader.execute("ROLLBACK")
+        if prior is not None:
+            return holder._execute_write(write, patience_s=holder._TRANSCRIPT_WRITE_PATIENCE_S)
+        prepared = generation, json.dumps(result, ensure_ascii=True, allow_nan=False)
+        try:
+            return holder._execute_write(lambda conn: write(conn, prepared),
+                                         patience_s=holder._TRANSCRIPT_WRITE_PATIENCE_S)
+        except _ReceiptSnapshotChanged:
+            if time.monotonic() >= deadline:
+                raise sqlite3.OperationalError("database is locked (receipt snapshot changed)") from None

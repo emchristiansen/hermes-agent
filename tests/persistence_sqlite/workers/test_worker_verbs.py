@@ -194,4 +194,6 @@ def test_verb_is_one_transaction(backend, scope_a, frozen, case):
     epoch = seed_store(store, extra=case.store_seed, **_session(case))
     idn = ident(epoch, case.sequence)
     rolls_back(store, path, lambda: case.call(store, idn), *case.fail_at)
-    one_transaction(store, lambda: case.call(store, idn))
+    snapshot = case.name in {"compression_session_context", "compression_lineage_view", "compression_history",
+                             "compression_boundary", "next_session_title"}
+    one_transaction(store, lambda: case.call(store, idn), snapshot=snapshot)
