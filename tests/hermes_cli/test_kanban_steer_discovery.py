@@ -305,6 +305,8 @@ def _args(task_id: str, *, run_id: int | None = None, text: str = "please check 
 
 @pytest.mark.parametrize("explicit_run", [True, False])
 def test_steer_routes_through_real_client_and_ticket_to_resolved_owner(tmp_path, monkeypatch, capsys, explicit_run):
+    monkeypatch.setenv("HERMES_SESSION_ID", "s42")
+    monkeypatch.setenv("HERMES_SESSION_PROFILE", "quality")
     task_id, run_id, caller_home, target_home = _setup_board(tmp_path, monkeypatch)
     assert target_home is not None
     with _IsolatedOwnerServer(target_home, ticket="tok-real-owner-42") as owner:
@@ -321,12 +323,14 @@ def test_steer_routes_through_real_client_and_ticket_to_resolved_owner(tmp_path,
     assert owner.ws_subprotocols == [[gc.GATEWAY_WS_PROTOCOL, gc.GATEWAY_WS_TICKET_PREFIX + "tok-real-owner-42"]]
     assert owner.rpc_calls == [
         ("session.kanban_run", {"board": "theseus-active", "task_id": task_id, "run_id": run_id}),
-        ("session.steer", {"session_id": "local-target-session", "execution_generation": 4, "text": "hello worker"}),
+        ("session.steer", {"session_id": "local-target-session", "execution_generation": 4, "text": "hello worker",
+                           "steer_sender": {"profile": "quality", "session": "s42"}}),
     ]
     assert caller_home.resolve() != target_home.resolve()
 
 
 def test_steer_unadmitted_resolves_real_assignee_profile_and_dials_owner(tmp_path, monkeypatch, capsys):
+    monkeypatch.delenv("HERMES_SESSION_ID", raising=False)
     task_id, run_id, _caller_home, target_home = _setup_board(tmp_path, monkeypatch, admit=False)
     assert target_home is not None
     with _IsolatedOwnerServer(target_home, ticket="tok-assignee-7") as owner:
@@ -336,6 +340,7 @@ def test_steer_unadmitted_resolves_real_assignee_profile_and_dials_owner(tmp_pat
     assert out["status"] == "queued"
     assert owner.ticket_requests[0]["profile_id"] == str(target_home.resolve())
     assert owner.ws_subprotocols == [[gc.GATEWAY_WS_PROTOCOL, gc.GATEWAY_WS_TICKET_PREFIX + "tok-assignee-7"]]
+    assert "steer_sender" not in owner.rpc_calls[-1][1]
 
 
 def test_steer_unadmitted_refuses_absent_owner_without_starting_gateway(tmp_path, monkeypatch, capsys):

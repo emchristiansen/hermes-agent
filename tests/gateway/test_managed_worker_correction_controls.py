@@ -495,3 +495,40 @@ def test_a_card_correction_is_kept_as_a_comment_the_next_attempt_reads(tmp_path,
         assert 'ORDINARY_00' not in context and 'ORDINARY_30' in context and '1 earlier comment omitted' in context
         assert f'Correction accepted for run {claimed.current_run_id} while it was running' in context, context
         assert 'whether that run applied it is not recorded here' in context, context
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("early", [True, False])
+async def test_kanban_steer_keeps_agent_and_human_distinct_in_one_drain(monkeypatch, early):
+    from agent.interrupt_control import InterruptControlMixin
+    from agent.prompt_builder import STEER_MARKER_OPEN, steer_user_row
+    from gateway import session_kanban
+    from gateway.session_busy_controls import correct
+    from gateway.session_managed_worker import ManagedWorker
+
+    worker = ManagedWorker(SimpleNamespace(pid=0))
+    worker.policy = SimpleNamespace(kanban_json=json.dumps({'task_id': 't1'}))
+    kept = []
+    monkeypatch.setattr(session_kanban, 'keep_on_board', lambda context, text: kept.append(text))
+    authority = _authority(worker)
+    authority.authorize = lambda *args: None
+    authority.check_approval_generation = lambda *args: None
+    connection = SimpleNamespace(authority=authority, actor=ACTOR)
+    controls, sent = _controls()
+    agent = InterruptControlMixin()
+    if not early:
+        controls.adopt(agent)
+    for text, origin in [('agent note', {'steer_sender': {'profile': 'quality', 'session': 's42'}}),
+                         ('human note', {})]:
+        params = {'session_id': 'sid', 'execution_generation': 7, 'text': text, **origin}
+        reply = await correct(connection, REF, params, verb='steer')
+        assert reply['status'] == 'queued'
+        controls.correct(json.loads(json.dumps(worker.commands.get_nowait())))
+        assert sent[-1]['status'] == 'queued'
+    if early:
+        controls.adopt(agent)
+    content = steer_user_row(agent._drain_pending_steer())['content']
+    delivered, human = content.split(STEER_MARKER_OPEN)
+    assert 'from quality (s42), an agent' in delivered and 'agent note' in delivered
+    assert 'human note' in human and 'agent note' not in human
+    assert 'from quality (s42)' in kept[0] and kept[1] == 'human note'

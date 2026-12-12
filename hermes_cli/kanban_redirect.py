@@ -133,6 +133,14 @@ async def _send(task_id: str, board: str, run_id: int, verb: str, text: str,
                 *, profile_home: Path | None = None) -> tuple[int, dict]:
     from hermes_cli.gateway_client import GatewayClientError, GatewayRPCError, connect_gateway
     from websockets.exceptions import InvalidStatus
+    # The gateway home below belongs to the recipient. The terminal bridges the
+    # caller's session variables per command, including on multiplexed gateways.
+    origin = {}
+    session = os.environ.get("HERMES_SESSION_ID", "").strip()
+    if verb == "steer" and session:
+        from hermes_cli.profiles import current_profile_name
+        profile = os.environ.get("HERMES_SESSION_PROFILE", "").strip() or current_profile_name("worker")
+        origin["steer_sender"] = {"profile": profile, "session": session}
     endpoint = None
     if profile_home is not None:
         from hermes_cli.gateway_runtime import (
@@ -168,7 +176,7 @@ async def _send(task_id: str, board: str, run_id: int, verb: str, text: str,
                      "execution_generation": found["execution_generation"]}
             try:
                 reply = await client.rpc(f"session.{verb}", session_id=found["session_id"],
-                                         execution_generation=found["execution_generation"], text=text)
+                                         execution_generation=found["execution_generation"], text=text, **origin)
             except GatewayRPCError as exc:
                 if _ambiguous(str(exc)):
                     # The owner kept the text and could not say whether the turn took it: a resend is a
