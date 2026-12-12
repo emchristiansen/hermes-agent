@@ -1588,7 +1588,9 @@ def backfill_compression_created_sources(store):
     return stamped
 
 
-async def initialize_session_authority(runner, *, profile_id, instance_id, persistence=None, register=True):
+async def initialize_session_authority(
+    runner, *, profile_id, instance_id, persistence=None, register=True, deferred_cockpits=None,
+):
     """Call after exclusive profile ownership, before connecting adapters/API.
 
     ``register=False`` builds a served secondary's authority without making it the runner's
@@ -1611,7 +1613,7 @@ async def initialize_session_authority(runner, *, profile_id, instance_id, persi
     from gateway.session_unattended_unknown import settle_recovered_unattended
     await asyncio.to_thread(settle_recovered_unattended, persistence, epoch)
     from gateway.session_kanban_cockpits import recover as recover_kanban_cockpits
-    await recover_kanban_cockpits(profile_id, deferred=getattr(runner, "_boot_cockpits", None))
+    await recover_kanban_cockpits(profile_id, deferred=deferred_cockpits)
     # A person's message whose lost turn reached no tool runs again (at least once).
     await asyncio.to_thread(redeliver_recovered_messages, persistence, epoch)
     await asyncio.to_thread(backfill_legacy_session_owners, persistence)

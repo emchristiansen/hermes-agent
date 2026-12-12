@@ -1071,8 +1071,6 @@ async def _start_gateway_runtime(config: Optional[GatewayConfig] = None, replace
     finally:
         exiting = sys.exc_info()[1]  # a verdict the shutdown tail already raised (SystemExit 75), if any
         try:
-            if early_api is not None and not early_api.ready.is_set():
-                await early_api.close()
             if runner is not None:
                 if getattr(runner, "_stop_task", None) is None:
                     # SH-01 STARTUP-01: no stop has taken the stores' retention yet. Take it before this
@@ -1099,7 +1097,11 @@ async def _start_gateway_runtime(config: Optional[GatewayConfig] = None, replace
         finally:
             if _planned_stop_watcher_stop is not None:
                 _planned_stop_watcher_stop.set()
-            if _control_server is not None:
-                await _control_server.stop()
-            remove_pid_file()
-            release_gateway_runtime_lock()
+            try:
+                if early_api is not None:
+                    await early_api.close()
+            finally:
+                if _control_server is not None:
+                    await _control_server.stop()
+                remove_pid_file()
+                release_gateway_runtime_lock()

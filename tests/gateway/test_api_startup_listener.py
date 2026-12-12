@@ -80,3 +80,62 @@ async def test_failed_restore_releases_listener_and_waiters(unused_tcp_port, mon
     replacement = await listen_during_startup(config)
     assert replacement is not None
     await replacement.close()
+
+
+@pytest.mark.asyncio
+async def test_invalid_port_does_not_abort_other_platforms():
+    from gateway.platforms.startup import listen_during_startup
+
+    config = GatewayConfig(platforms={Platform.API_SERVER: PlatformConfig(
+        enabled=True, extra={"host": "127.0.0.1", "port": 65536, "key": secrets.token_hex(32)})})
+    assert await listen_during_startup(config) is None
+
+
+@pytest.mark.asyncio
+async def test_failed_listener_cleanup_cannot_skip_runner_stop(monkeypatch, unused_tcp_port):
+    from gateway.platforms.startup import StartupListener
+
+    get_hermes_home().chmod(0o700)
+    config = GatewayConfig(platforms={Platform.API_SERVER: PlatformConfig(
+        enabled=True, extra={"host": "127.0.0.1", "port": unused_tcp_port, "key": secrets.token_hex(32)})})
+    stopped = asyncio.Event()
+    close = StartupListener.close
+
+    async def abort(runner):
+        stop = runner.stop
+
+        async def observe_stop():
+            await stop()
+            stopped.set()
+
+        monkeypatch.setattr(runner, "stop", observe_stop)
+        raise RuntimeError("restore aborted")
+
+    async def fail_close(self):
+        await close(self)
+        raise OSError("transport cleanup failed")
+
+    monkeypatch.setattr(run_runtime, "initialize_gateway_runtime", abort)
+    monkeypatch.setattr(StartupListener, "close", fail_close)
+    with pytest.raises(OSError, match="transport cleanup failed"):
+        await run_bootstrap.start_gateway(config)
+    assert stopped.is_set()
+    assert not (get_hermes_home() / "gateway.pid").exists()
+
+
+@pytest.mark.asyncio
+async def test_hot_authority_does_not_enqueue_on_cold_backlog(tmp_path, monkeypatch):
+    from gateway import session_kanban_cockpits as custody
+    from gateway.session_authority import initialize_session_authority
+    from tests.gateway.test_local_session_orphan_end import _owner
+
+    authority, _ = await _owner(tmp_path, monkeypatch)
+    runner = authority.runner
+    runner._boot_cockpits = []
+    pending = custody.Assignment(tmp_path, "pending")
+    watched = []
+    monkeypatch.setattr(custody, "_pending", lambda root: [pending])
+    monkeypatch.setattr(custody, "_watch", watched.append)
+    await initialize_session_authority(runner, profile_id=str(tmp_path), instance_id="hot", register=False)
+    assert watched == [pending]
+    assert runner._boot_cockpits == []

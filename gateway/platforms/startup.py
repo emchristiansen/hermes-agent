@@ -131,6 +131,9 @@ async def listen_during_startup(config):
         return None
     extra = platform.extra or {}
     address = api_server.listen_address(extra)
+    if not 0 <= address[1] <= 65535:
+        # Leave a malformed port to normal per-platform startup failure handling.
+        return None
     if not valid_startup_key(configured_key(extra), "api_server", address[0]):
         return None
     listener = StartupListener(address, startup_health(extra))
