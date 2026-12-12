@@ -905,25 +905,45 @@ class SessionPersistenceMixin:
                         failure = exc
                     else:
                         self._record_full_write(generation)
-            if failure is not None:
-                logger.warning("gateway.session: state.db routing save failed: %s", failure)
-            db_saved = store is not None and failure is None
-            if db_saved and not getattr(self, "_write_sessions_json", True):
-                return
-            mirror = data.copy()
-            mirror.update({key: json.loads(row) for key, row in newer.items()})
-            for key in retired or ():
-                mirror.pop(key, None)
-            try:
-                self._save_sessions_json(mirror)
-            except Exception as exc:
+                db_saved = store is not None and failure is None
                 if not db_saved:
-                    raise
-                logger.warning("gateway.session: sessions.json mirror save failed after state.db commit: %s", exc)
-            if not db_saved:
-                # With no DB commit the file is the primary write. Only acknowledge it on success.
+                    self._fallback_generation = generation
+            if db_saved:
+                if getattr(self, "_write_sessions_json", True):
+                    try:
+                        self._write_routing_mirror(data, newer, retired)
+                    except Exception as exc:
+                        logger.warning("gateway.session: sessions.json mirror save failed after state.db commit: %s", exc)
+                return
+            # The file is primary until this write finishes. Do not acknowledge a failed fallback.
+            try:
+                if failure is not None:
+                    logger.warning("gateway.session: state.db routing save failed: %s", failure)
+                self._write_routing_mirror(data, newer, retired)
                 with save_lock:
                     self._record_full_write(generation)
+            finally:
+                with save_lock:
+                    self._fallback_generation = 0
+
+    def _write_routing_mirror(self, data, newer, retired):
+        mirror = data.copy()
+        mirror.update({key: json.loads(row) for key, row in newer.items()})
+        for key in retired or ():
+            mirror.pop(key, None)
+        self._save_sessions_json(mirror)
+
+    @contextlib.contextmanager
+    def _upsert_lock(self, revision):
+        """Wait outside the write lock if a newer file fallback can supersede this row."""
+        while True:
+            with self._lazy("_save_lock", threading.Lock):
+                if revision > getattr(self, "_fallback_generation", 0):
+                    yield
+                    return
+            # The full writer owns the mirror lock until it publishes success or clears the fence.
+            with self._mirror_lock:
+                pass
 
     def _record_full_write(self, generation: int) -> None:
         """Under _save_lock, retain fast writes newer than this snapshot."""
@@ -988,7 +1008,7 @@ class SessionPersistenceMixin:
         if store is not None:
             try:
                 scope = self._routing_scope()
-                with self._lazy("_save_lock", threading.Lock):
+                with self._upsert_lock(revision):
                     if getattr(self, "_persisted_routing_generation", 0) >= revision:
                         return
                     fast_persisted = self._lazy("_fast_persisted_entries", dict)
