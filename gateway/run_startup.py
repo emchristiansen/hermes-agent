@@ -19,6 +19,7 @@ from contextlib import nullcontext, suppress
 from contextvars import copy_context
 from itertools import islice
 from pathlib import Path
+from queue import SimpleQueue
 from types import CoroutineType, GeneratorType
 from agent.i18n import t
 from gateway.config import Platform
@@ -915,43 +916,59 @@ class GatewayStartupMixin:
                 except RuntimeError:
                     loop = None
                 writer_busy = threading.Lock()
+                dumps: SimpleQueue[list[str]] = SimpleQueue()
 
-                def write_dump(lines: list[str]) -> None:
-                    try:
-                        sink.write("".join(lines))
-                        sink.flush()
-                    except (OSError, ValueError):
-                        # The diagnostics sink may fail while the gateway is still serving.
-                        pass
-                    finally:
-                        writer_busy.release()
+                def write_dumps() -> None:
+                    while True:
+                        lines = dumps.get()
+                        try:
+                            sink.write("".join(lines))
+                            sink.flush()
+                        except (OSError, ValueError):
+                            # The diagnostics sink may fail while the gateway is still serving.
+                            pass
+                        finally:
+                            writer_busy.release()
 
                 def dump_tasks():
                     # A blocked sink must not queue additional writers or delay gateway shutdown.
                     if not writer_busy.acquire(blocking=False):
                         return
-                    lines = ["Asyncio task stacks:\n"]
-                    for task in islice(asyncio.all_tasks(loop), _TASK_DUMP_LIMIT):
-                        lines.append("Task:\n")
-                        awaiting = task.get_coro()
-                        for _ in range(_TASK_DUMP_AWAIT_DEPTH):
-                            if isinstance(awaiting, CoroutineType):
-                                suspended, awaiting = awaiting.cr_frame, awaiting.cr_await
-                            elif isinstance(awaiting, GeneratorType):
-                                suspended, awaiting = awaiting.gi_frame, awaiting.gi_yieldfrom
-                            else:
-                                break
-                            if suspended is not None:
-                                code = suspended.f_code
-                                lines.append(f"  {code.co_filename}:{suspended.f_lineno} in {code.co_name}\n")
                     try:
-                        threading.Thread(target=write_dump, args=(lines,), daemon=True).start()
-                    except (OSError, RuntimeError):
+                        lines = ["Asyncio task stacks:\n"]
+                        for task in islice(asyncio.all_tasks(loop), _TASK_DUMP_LIMIT):
+                            lines.append("Task:\n")
+                            awaiting = task.get_coro()
+                            for _ in range(_TASK_DUMP_AWAIT_DEPTH):
+                                if isinstance(awaiting, CoroutineType):
+                                    suspended, awaiting = awaiting.cr_frame, awaiting.cr_await
+                                elif isinstance(awaiting, GeneratorType):
+                                    suspended, awaiting = awaiting.gi_frame, awaiting.gi_yieldfrom
+                                else:
+                                    break
+                                if suspended is not None:
+                                    code = suspended.f_code
+                                    lines.append(f"  {code.co_filename}:{suspended.f_lineno} in {code.co_name}\n")
+                        dumps.put_nowait(lines)
+                    except Exception:
+                        # No writer took ownership, so the next SIGUSR2 can attempt a new snapshot.
                         writer_busy.release()
 
+                chain = False
                 if loop is not None:
-                    loop.add_signal_handler(_sigusr2, dump_tasks)
-                faulthandler.register(_sigusr2, file=sink, all_threads=True, chain=loop is not None)
+                    try:
+                        loop.add_signal_handler(_sigusr2, dump_tasks)
+                    except (NotImplementedError, RuntimeError, ValueError, OSError):
+                        # A non-main-thread loop cannot install an asyncio signal handler.
+                        pass
+                    else:
+                        try:
+                            threading.Thread(target=write_dumps, name="gateway-task-dump", daemon=True).start()
+                        except (RuntimeError, OSError):
+                            loop.remove_signal_handler(_sigusr2)
+                        else:
+                            chain = True
+                faulthandler.register(_sigusr2, file=sink, all_threads=True, chain=chain)
                 self._faulthandler_sink = sink
 
     async def _start_log_startup_environment(self) -> None:
