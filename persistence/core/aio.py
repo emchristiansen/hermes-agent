@@ -84,10 +84,18 @@ class AwaitableStore:
     """The default ``aio`` view of an assembled store: ``store.aio.<repository>`` is that repository's awaitable form on ``store.executor``."""
 
     def __init__(self, store: Any, *, dispatch: Optional[Callable[[str, str, Callable[[], Any], dict], Awaitable[Any]]] = None,
-                 submit_read: Optional[Callable[[Callable[[], Any]], Awaitable[Any]]] = None) -> None:
+                 submit_read: Optional[Callable[[Callable[[], Any]], Awaitable[Any]]] = None,
+                 submit_worker_check: Optional[Callable[[Callable[[], Any]], Awaitable[Any]]] = None) -> None:
         self._dispatch = dispatch
         self._store = store
         self._submit_read = submit_read
+        self._submit_worker_check = submit_worker_check
+
+    async def run_worker_check(self, fn, *args):
+        """Keep worker authentication independent of long-running reads."""
+        if self._submit_worker_check is None:
+            return await self.run_read(fn, *args)
+        return await self._submit_worker_check(functools.partial(contextvars.copy_context().run, fn, *args))
 
     async def run_read(self, fn, *args):
         """Run a synchronous group of repository reads with the caller's context."""

@@ -388,7 +388,7 @@ def worker_receipt_assignment(conn, execution_id, session_id, generation, sequen
 
 def worker_claim_origin(holder, params):
     """Keep the producer claim bound to its original identity after physical rotation."""
-    with holder._read_ctx() as conn:
+    with holder._read_ctx(wait_for_permit=False) as conn:
         row = conn.execute("SELECT result_json FROM worker_receipts WHERE execution_id=? "
                            "AND json_extract(result_json,'$.worker_assignment.parent') IS NOT NULL ORDER BY sequence LIMIT 1",
                            (params['execution_id'],)).fetchone()
@@ -401,7 +401,7 @@ def worker_retry_target(holder, params):
         return params['session_id']
     digest = admission_fingerprint(canonical_target=params['session_id'],
         payload={'operation': params['operation'], 'payload': params['payload']})
-    with holder._read_ctx() as conn:
+    with holder._read_ctx(wait_for_permit=False) as conn:
         row = worker_receipt_assignment(conn, params['execution_id'], params['session_id'],
                                         params['generation'], params['sequence'], digest)
     return row['session_id']
