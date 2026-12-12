@@ -102,6 +102,15 @@ class _IsolatedOwnerServer:
                         "result": {"session_id": "local-target-session", "execution_generation": 4},
                     }))
                 elif method in ("session.steer", "session.redirect"):
+                    from tui_gateway.contracts.registry import CANONICAL_METHODS, canonical_param_problems
+
+                    problems = canonical_param_problems(CANONICAL_METHODS[method], params)
+                    if problems:
+                        await websocket.send(json.dumps({
+                            "jsonrpc": "2.0", "id": rid,
+                            "error": {"code": 4001, "message": "invalid_params", "data": {"fields": problems}},
+                        }))
+                        continue
                     await websocket.send(json.dumps({
                         "jsonrpc": "2.0", "id": rid,
                         "result": {"status": "queued", "delivered": True},
@@ -304,10 +313,21 @@ def _args(task_id: str, *, run_id: int | None = None, text: str = "please check 
 
 
 @pytest.mark.parametrize("explicit_run", [True, False])
-def test_steer_routes_through_real_client_and_ticket_to_resolved_owner(tmp_path, monkeypatch, capsys, explicit_run):
+@pytest.mark.parametrize("finite_sender", [True, False])
+def test_steer_routes_through_real_client_and_ticket_to_resolved_owner(
+    tmp_path, monkeypatch, capsys, explicit_run, finite_sender,
+):
     monkeypatch.setenv("HERMES_SESSION_ID", "s42")
     monkeypatch.setenv("HERMES_SESSION_PROFILE", "quality")
-    task_id, run_id, caller_home, target_home = _setup_board(tmp_path, monkeypatch)
+    task_id, run_id, caller_home, target_home = _setup_board(tmp_path, monkeypatch, caller_profile="quality")
+    if finite_sender:
+        with connect_closing(board="theseus-active") as conn:
+            source = kb.create_task(conn, title="Sending task", assignee="quality", workspace_kind="scratch")
+            kb.recompute_ready(conn)
+            sender = kb.claim_task(conn, source)
+        monkeypatch.setenv("HERMES_KANBAN_TASK", source)
+        monkeypatch.setenv("HERMES_KANBAN_RUN_ID", str(sender.current_run_id))
+        monkeypatch.setenv("HERMES_SESSION_SOURCE", "kanban")
     assert target_home is not None
     with _IsolatedOwnerServer(target_home, ticket="tok-real-owner-42") as owner:
         rc = cmd_redirect(_args(task_id, run_id=run_id if explicit_run else None, text="hello worker"))
