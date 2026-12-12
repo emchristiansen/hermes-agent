@@ -1237,27 +1237,29 @@ class GatewayStartupMixin:
     async def _start_recover_previous_run(self) -> None:
         """Plugins, relay, hooks, then crash/clean-exit recovery of processes and sessions."""
         from gateway.run import _hermes_home
-        self._start_register_plugins_relay_hooks()
+        started = time.monotonic()
+        await asyncio.to_thread(self._start_register_plugins_relay_hooks)
         self._start_relay_provision_retry()
         # Plugins that load later (force re-discovery, install/enable nudge) re-wire live adapters (#87770).
         with _log_suppressed(logging.WARNING, "plugin re-wire subscription failed", exc_info=True):
             from hermes_cli.plugins import get_plugin_manager
             self._subscribe_plugin_rewire(get_plugin_manager())
-        self.hooks.discover_and_load()
+        await asyncio.to_thread(self.hooks.discover_and_load)
+        logger.info("Registered plugins and hooks in %.3fs", time.monotonic() - started)
         # Recover background processes from checkpoint (crash recovery). ``_checkpoint_path`` is
         # scope-relative, so a served secondary's turn wrote ITS home's processes.json; recover each
         # served profile's file under its scope or those processes are never re-adopted.
         with _log_suppressed(logging.WARNING, "Process checkpoint recovery: %s"):
             from tools.process_registry import process_registry
-            recovered = process_registry.recover_from_checkpoint()
-            recovered += self._recover_secondary_process_checkpoints(process_registry)
+            recovered = await asyncio.to_thread(process_registry.recover_from_checkpoint)
+            recovered += await asyncio.to_thread(self._recover_secondary_process_checkpoints, process_registry)
             if recovered:
                 logger.info("Recovered %s background process(es) from previous run", recovered)
         # The gateway owns delegation state: replay durable completions the previous
         # process never delivered. Explicit here, never at tools import (clients).
         with _log_suppressed(logging.WARNING, "Could not restore async delegation completions: %s"):
             from tools.async_delegation import restore_undelivered_completions
-            restore_undelivered_completions(process_registry.completion_queue)
+            await asyncio.to_thread(restore_undelivered_completions, process_registry.completion_queue)
         # Recover the turns the last process left marked (in flight, or reply not yet ledgered).
         # SKIP after a clean exit — the previous process already drained.
         _clean_marker = _hermes_home / ".clean_shutdown"

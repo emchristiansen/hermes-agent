@@ -37,7 +37,7 @@ def reserved_profile_homes(runner):
     return homes
 
 
-async def _build_profile_authority(runner, name, home, *, register):
+async def _build_profile_authority(runner, name, home, *, register, deferred_cockpits=None):
     """One profile's authority against its own ``state.db``; raises when that store is unusable."""
     from gateway.run import _profile_runtime_scope
     from gateway.session_authority import initialize_session_authority
@@ -63,7 +63,7 @@ async def _build_profile_authority(runner, name, home, *, register):
         try:
             authority = await initialize_session_authority(
                 runner, profile_id=str(home), instance_id=instance_id, persistence=reference,
-                register=register)
+                register=register, deferred_cockpits=deferred_cockpits)
         except BaseException:
             reference.close()
             registry.remove(home)
@@ -203,14 +203,20 @@ async def initialize_gateway_runtime(runner):
     runner.session_runtime_descriptor = descriptor
     registry = SessionAuthorities(homes[0][1], multiplexed=getattr(runner.config, 'multiplex_profiles', False))
     runner.session_authorities = registry
+    started = time.monotonic()
     await _prewarm_profile_stores(runner, homes[1:])
+    logger.info("Prewarmed %d secondary stores in %.3fs", len(homes) - 1, time.monotonic() - started)
+    started = time.monotonic()
     for index, (name, home) in enumerate(homes):
         try:
-            await _build_profile_authority(runner, name, home, register=index == 0)
+            await _build_profile_authority(
+                runner, name, home, register=index == 0,
+                deferred_cockpits=getattr(runner, "_boot_cockpits", None))
         except Exception as exc:
             if index == 0:
                 raise  # the launch profile's store is the process's own; nothing to park it behind
             _park_reserved_profile(runner, name, home, exc)
+    logger.info("Restored authorities for %d reserved homes in %.3fs", len(homes), time.monotonic() - started)
     descriptor['authority_epoch'] = registry.launch.epoch
     descriptor['served_profiles'] = registry.served_profiles()
     # Publish this boot's verdict (an empty map clears a previous run's parked set).

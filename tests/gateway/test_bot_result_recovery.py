@@ -69,7 +69,7 @@ def test_cancelled_queued_admission_is_a_terminal_cancelled_receipt_not_ambiguou
     try:
         epoch = db.runtime.begin_epoch(instance_id='restart')
         db.admissions.recover(epoch=epoch)
-        authority = SimpleNamespace(db=db, persistence=db, waiters={})
+        authority = SimpleNamespace(db=db, persistence=db, sessions={}, waiters={})
         with _locked(tmp_path) as root:
             (root / 'unreadable.json').write_text('{not-json', encoding='utf-8')
         asyncio.run(recover_bot_deliveries(authority))
@@ -167,7 +167,7 @@ def test_owner_startup_recovery_survives_a_denied_mailbox_chmod(tmp_path, monkey
     try:
         epoch = db.runtime.begin_epoch(instance_id='restart')
         db.admissions.recover(epoch=epoch)
-        authority = SimpleNamespace(db=db, persistence=db, waiters={})
+        authority = SimpleNamespace(db=db, persistence=db, sessions={}, waiters={})
 
         async def boot():
             await recover_bot_deliveries(authority)

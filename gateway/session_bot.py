@@ -798,6 +798,10 @@ async def _migrate(authority, actor, home, root):
     # FIFO: a legacy ticket queued after an unresolved legacy pin waits for that pin's requeue. An
     # owner-state refusal below raises out of the pass, so nothing after the refused ticket runs.
     root, records, barrier = await _scan_owner_receipts(authority, home)
+    await _migrate_records(authority, actor, home, root, records, barrier)
+
+
+async def _migrate_records(authority, actor, home, root, records, barrier):
     legacy = [(path, record) for path, record in records
               if record and 'owner' in record and not record.get('admission_id')
               and record['status'] in {'queued', 'claimed'}
@@ -846,7 +850,7 @@ async def recover_bot_deliveries(authority):
     store = authority_persistence(authority)
     home = store.scope.profile_dir
     async with mailbox_lock(authority):
-        root, records, _ = await _scan_owner_receipts(authority, home)
+        root, records, barrier = await _scan_owner_receipts(authority, home)
         for path, record in records:
             if not record or record.get('profile_home') != str(home) or not record.get('admission_id'):
                 continue
@@ -874,7 +878,9 @@ async def recover_bot_deliveries(authority):
             return  # Unowned history requires a native ticket, never the first remote sender.
         actor = SessionActor(target.user_id, authority.profile_id,
                           frozenset({'session:submit', 'session:read'}), 'bot-owner-recovery')
-        await _migrate(authority, actor, home, root)
+        # The lock still covers the scan, and projection above touched only admitted records.
+        # Reuse the legacy tickets and their FIFO barrier from the same snapshot.
+        await _migrate_records(authority, actor, home, root, records, barrier)
 
 
 async def _project_and_watch(authority, home, record):
