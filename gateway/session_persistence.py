@@ -722,11 +722,17 @@ class SessionPersistenceMixin:
             return
         stale_keys: list = []
         recovered_keys = 0
+        # A routing snapshot can hold thousands of keys for the same home.
+        # Resolve the profile and its storage scope once per owner for this locked sweep.
+        stores = {}
         try:
             for key, entry in self._entries.items():
                 # Ask the store that owns the key, not the ambient handle, or a live
                 # secondary-profile session gets pruned on the root copy.
-                store = self._persistence_for_key(key)
+                owner = self._named_profile_for_key(key)
+                if owner not in stores:
+                    stores[owner] = self._persistence_for_key(key)
+                store = stores[owner]
                 if store is None:
                     continue
                 row = store.sessions.get(entry.session_id)

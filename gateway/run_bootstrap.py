@@ -939,10 +939,13 @@ async def _start_gateway_runtime(config: Optional[GatewayConfig] = None, replace
         return False
 
     _control_server = None
+    early_api = None
     runner = None
     _planned_stop_watcher_stop = None
     try:
-        _start_gateway_configure_logging(verbosity)
+        from gateway.platforms.startup import listen_during_startup
+        early_api = await listen_during_startup(resolved_config)
+        await asyncio.to_thread(_start_gateway_configure_logging, verbosity)
 
         # A platform plugin owed to the credentials this profile has installs beside the start, never
         # long ahead of it: one landing within the head start is in the runner's config; a slower one
@@ -956,10 +959,14 @@ async def _start_gateway_runtime(config: Optional[GatewayConfig] = None, replace
         _launch_store_pin = await asyncio.to_thread(pin_launch_store)
         try:
             runner = GatewayRunner(resolved_config)
+            runner._startup_listener = early_api
         finally:
             unpin_launch_store(_launch_store_pin)
         from gateway.session_persistence import register_gateway_loop
         register_gateway_loop(asyncio.get_running_loop())
+        # Old cockpit closer subprocesses compete with every store open and mailbox read.
+        # Defer only the captured backlog. Hot profile additions recover immediately.
+        runner._boot_cockpits = []
         await initialize_gateway_runtime(runner)
         # Multiplex: swap the launch-home file handlers for per-profile routers so each profile's records
         # land in its own logs/. Must run after the runner resolved (possibly None) config and setup_logging.
@@ -1018,6 +1025,8 @@ async def _start_gateway_runtime(config: Optional[GatewayConfig] = None, replace
         from gateway.run_api import await_session_socket_preload
         _early_verdict, ws_preload, _unclean_exit = await _start_gateway_listener_and_runner(
             runner, _signal_initiated_shutdown, idle_exit=idle_exit)
+        if early_api is not None and early_api.available:
+            await early_api.close()  # no primary adapter took the socket
         start_recovered_platforms(runner, _plugin_recovery)
         if _early_verdict is not None:
             await await_session_socket_preload(ws_preload)  # never left unawaited on the way out
@@ -1034,6 +1043,11 @@ async def _start_gateway_runtime(config: Optional[GatewayConfig] = None, replace
             await await_session_socket_preload(ws_preload)
             # READY only once adapters, cron and housekeeping run; missing systemd state just disables watchdog.
             publish_gateway_runtime_ready(runner)
+            if early_api is not None:
+                early_api.ready.set()
+            from gateway.session_kanban_cockpits import watch_pending
+            watch_pending(runner._boot_cockpits)
+            runner._boot_cockpits = None
             runner._start_systemd_watchdog()
             if idle_exit:
                 from gateway.run_idle_exit import arm_unmanaged_idle_exit
@@ -1057,6 +1071,8 @@ async def _start_gateway_runtime(config: Optional[GatewayConfig] = None, replace
     finally:
         exiting = sys.exc_info()[1]  # a verdict the shutdown tail already raised (SystemExit 75), if any
         try:
+            if early_api is not None and not early_api.ready.is_set():
+                await early_api.close()
             if runner is not None:
                 if getattr(runner, "_stop_task", None) is None:
                     # SH-01 STARTUP-01: no stop has taken the stores' retention yet. Take it before this

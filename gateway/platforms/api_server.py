@@ -130,6 +130,7 @@ from gateway.parked_route_refusal import ParkedRouteRefused
 from gateway.platforms._shared import coerce_port as _coerce_port, get_scoped_secret as _get_scoped_secret
 from gateway.platforms._shared import secrets_match
 from gateway.platforms.tcp_site import start_tcp_site
+from gateway.platforms.startup import StartupListener, configured_key, valid_startup_key
 from persistence import RetiredSessionError, SessionWriteGuarded
 from persistence.conversation.messages import NewMessage, ReplaceMode, TranscriptRead, TranscriptView
 from persistence.conversation.sessions import CanonicalTitleLocked, NewSession, RuntimeLock, SessionExists, \
@@ -164,6 +165,10 @@ def _hermes_version() -> str:
     """Canonical base version for API protocol and compatibility payloads."""
     from hermes_cli.version_info import get_version_info
     return get_version_info().base_version
+
+
+def health_payload():
+    return {"status": "ok", "platform": "hermes-agent", "version": _hermes_version()}
 
 
 # Default settings
@@ -656,6 +661,18 @@ _SECURITY_HEADERS = {
     "X-XSS-Protection": "0",
     "Referrer-Policy": "no-referrer"}
 
+
+def cors_headers_for_origin(origins, origin: str) -> Optional[dict[str, str]]:
+    """Return CORS headers for an allowed browser origin."""
+    if not origin or not origins:
+        return None
+    if "*" in origins:
+        return {**_CORS_HEADERS, "Access-Control-Allow-Origin": "*", "Access-Control-Max-Age": "600"}
+    if origin not in origins:
+        return None
+    return {**_CORS_HEADERS, "Access-Control-Allow-Origin": origin, "Vary": "Origin",
+            "Access-Control-Max-Age": "600"}
+
 if AIOHTTP_AVAILABLE:
     @web.middleware
     async def cors_middleware(request, handler):
@@ -1071,7 +1088,7 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
         super().__init__(config, Platform.API_SERVER)
         extra = config.extra or {}
         self._host, self._port = listen_address(extra)
-        self._api_key: str = extra.get("key", _get_scoped_secret("API_SERVER_KEY", ""))
+        self._api_key: str = configured_key(extra)
         self._cors_origins: tuple[str, ...] = self._parse_cors_origins(
             extra.get("cors_origins", os.getenv("API_SERVER_CORS_ORIGINS", "")))
         self._model_name: str = self._resolve_model_name(
@@ -1338,15 +1355,7 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
         return resolve_effective_model(explicit, profile_name, "hermes-agent")
 
     def _cors_headers_for_origin(self, origin: str) -> Optional[dict[str, str]]:
-        """Return CORS headers for an allowed browser origin."""
-        if not origin or not self._cors_origins:
-            return None
-        if "*" in self._cors_origins:
-            return {**_CORS_HEADERS, "Access-Control-Allow-Origin": "*", "Access-Control-Max-Age": "600"}
-        if origin not in self._cors_origins:
-            return None
-        return {**_CORS_HEADERS, "Access-Control-Allow-Origin": origin, "Vary": "Origin",
-                "Access-Control-Max-Age": "600"}
+        return cors_headers_for_origin(self._cors_origins, origin)
 
     def _sse_headers(self, request: web.Request, extra: Optional[dict[str, str]] = None) -> dict[str, str]:
         """Headers for an SSE StreamResponse prepared inside a handler: the CORS middleware only
@@ -2269,7 +2278,7 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
 
     async def _handle_health(self, request: web.Request) -> web.Response:
         """GET /health — simple health check."""
-        return web.json_response({"status": "ok", "platform": "hermes-agent", "version": _hermes_version()})
+        return web.json_response(health_payload())
 
     @_require_auth
     async def _handle_health_detailed(self, request: web.Request) -> web.Response:
@@ -3873,34 +3882,16 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
 
     def _api_key_passes_startup_guard(self) -> bool:
         """Return True when API_SERVER_KEY is present and strong enough to start."""
-        if not self._api_key:
-            logger.error(
-                "[%s] Refusing to start: API_SERVER_KEY is required for the API server, "
-                "including loopback-only binds on %s.",
-                self.name, self._host)
-            return False
-        try:
-            from hermes_cli.auth import has_usable_secret
-        except Exception as exc:
-            # Fail CLOSED: "could not check" must not mean "start" on a terminal-capable endpoint.
-            logger.error(
-                "[%s] Refusing to start: API_SERVER_KEY strength could not be "
-                "verified (%s: %s), and this endpoint dispatches "
-                "terminal-capable agent work. Repair the installation before "
-                "starting the API server on %s.",
-                self.name, type(exc).__name__, exc, self._host)
-            return False
-        if not has_usable_secret(self._api_key, min_length=16):
-            logger.error(
-                "[%s] Refusing to start: API_SERVER_KEY is a "
-                "placeholder or too short (<16 chars). This endpoint "
-                "dispatches terminal-capable agent work — a guessable "
-                "key is remote code execution. Generate a strong secret "
-                "(e.g. `openssl rand -hex 32`) and set API_SERVER_KEY "
-                "before starting the API server on %s.",
-                self.name, self._host)
-            return False
-        return True
+        return valid_startup_key(self._api_key, self.name, self._host)
+
+    async def _bind_api_site(self):
+        early = getattr(self.gateway_runner, "_startup_listener", None)
+        if isinstance(early, StartupListener) and early.available:
+            if early.address == (self._host, self._port):
+                self._startup_transport = early
+                return early.attach(self._runner)
+            await early.close()  # config changed during plugin recovery
+        return await start_tcp_site(self._runner, self._host, self._port, log_tag=self.name)
 
     async def connect(self, *, is_reconnect: bool = False) -> bool:
         """Start the aiohttp web server."""
@@ -3971,7 +3962,7 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
             self._wire_plugin_handlers(self._app)
             self._runner = web.AppRunner(self._app)
             await self._runner.setup()
-# Bind directly instead of probing 127.0.0.1 first — the old single-family pre-probe raced the
+            # Bind directly instead of probing 127.0.0.1 first — the old single-family pre-probe raced the
             # real bind and reported a TIME_WAIT socket as "in use" (#10297), failing gateway restarts for
             # up to ~60s. Platform-dependent SO_REUSEADDR and the macOS TIME_WAIT rebind live in
             # start_tcp_site; the loop below covers a predecessor still holding the port for a moment.
@@ -3980,7 +3971,7 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
                 # site registered: rebuild the runner per attempt rather than reach into its internals.
                 for attempt in range(_BIND_ATTEMPTS):
                     try:
-                        self._site = await start_tcp_site(self._runner, self._host, self._port, log_tag=self.name)
+                        self._site = await self._bind_api_site()
                         break
                     except OSError as exc:
                         if exc.errno != errno.EADDRINUSE or attempt == _BIND_ATTEMPTS - 1:
@@ -4050,7 +4041,10 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
         with suppress(Exception):
             await asyncio.to_thread(self._memory_sessions.close_all)
         try:
-            if self._site:
+            if getattr(self, "_startup_transport", None) is not None:
+                await self._startup_transport.close()
+                self._startup_transport = self._site = None
+            elif self._site:
                 await self._site.stop()
                 self._site = None
             if self._runner:

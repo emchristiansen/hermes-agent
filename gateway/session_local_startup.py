@@ -36,7 +36,9 @@ def _prepare(authority, schedule):
                     if delay is None:
                         raise
                     time.sleep(delay)
-            pending[sid] = authority_persistence(authority).admissions.list(session_id=sid)
+            # Only the scheduling pass consumes pending rows, after the initial publication.
+            if schedule:
+                pending[sid] = authority_persistence(authority).admissions.list(session_id=sid)
         except _CatchUpPending:
             retry.append(sid)
         except _ReceiptRefused:
