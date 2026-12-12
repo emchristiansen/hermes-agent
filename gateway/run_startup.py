@@ -13,10 +13,13 @@ import faulthandler
 import logging
 import os
 import signal
+import threading
 import time
 from contextlib import nullcontext, suppress
 from contextvars import copy_context
+from itertools import islice
 from pathlib import Path
+from types import CoroutineType, GeneratorType
 from agent.i18n import t
 from gateway.config import Platform
 from gateway.delivery import looks_like_telegram_private_chat_id, prime_revived_egress
@@ -40,6 +43,9 @@ if TYPE_CHECKING:
 logger = logging.getLogger("gateway.run")
 # What adapters' ``get_chat_info`` reports for a chat every member reads (a handoff home that is no DM).
 _HANDOFF_SHARED_CHAT_TYPES = frozenset({"group", "channel", "forum", "room", "supergroup", "thread"})
+# Bound the work and memory spent on task dumps during a gateway stall.
+_TASK_DUMP_LIMIT = 128
+_TASK_DUMP_AWAIT_DEPTH = 32
 
 
 def recover_left_core_in(home: Path, *, hydrate_secrets: bool = True) -> list[str]:
@@ -900,14 +906,53 @@ class GatewayStartupMixin:
             with _log_suppressed(logging.DEBUG, "faulthandler.enable() unavailable", exc_info=True):
                 faulthandler.enable(file=self._open_faulthandler_log(), all_threads=True)
         # SIGUSR2 stack dump to file for service managers that drop stderr; POSIX-only.
-        # chain=False: SIGUSR2's default disposition is "terminate", so chaining to it
-        # dumps the stacks and then kills the gateway the operator was trying to inspect.
         _sigusr2 = getattr(signal, "SIGUSR2", None)
         if _sigusr2 is not None and hasattr(faulthandler, "register"):
             with _log_suppressed(logging.DEBUG, "Could not set up faulthandler file logging", exc_info=True):
-                faulthandler.register(
-                    _sigusr2, file=self._open_faulthandler_log(), all_threads=True, chain=False,
-                )
+                sink = self._open_faulthandler_log()
+                try:
+                    loop = asyncio.get_running_loop()
+                except RuntimeError:
+                    loop = None
+                writer_busy = threading.Lock()
+
+                def write_dump(lines: list[str]) -> None:
+                    try:
+                        sink.write("".join(lines))
+                        sink.flush()
+                    except (OSError, ValueError):
+                        # The diagnostics sink may fail while the gateway is still serving.
+                        pass
+                    finally:
+                        writer_busy.release()
+
+                def dump_tasks():
+                    # A blocked sink must not queue additional writers or delay gateway shutdown.
+                    if not writer_busy.acquire(blocking=False):
+                        return
+                    lines = ["Asyncio task stacks:\n"]
+                    for task in islice(asyncio.all_tasks(loop), _TASK_DUMP_LIMIT):
+                        lines.append("Task:\n")
+                        awaiting = task.get_coro()
+                        for _ in range(_TASK_DUMP_AWAIT_DEPTH):
+                            if isinstance(awaiting, CoroutineType):
+                                suspended, awaiting = awaiting.cr_frame, awaiting.cr_await
+                            elif isinstance(awaiting, GeneratorType):
+                                suspended, awaiting = awaiting.gi_frame, awaiting.gi_yieldfrom
+                            else:
+                                break
+                            if suspended is not None:
+                                code = suspended.f_code
+                                lines.append(f"  {code.co_filename}:{suspended.f_lineno} in {code.co_name}\n")
+                    try:
+                        threading.Thread(target=write_dump, args=(lines,), daemon=True).start()
+                    except (OSError, RuntimeError):
+                        writer_busy.release()
+
+                if loop is not None:
+                    loop.add_signal_handler(_sigusr2, dump_tasks)
+                faulthandler.register(_sigusr2, file=sink, all_threads=True, chain=loop is not None)
+                self._faulthandler_sink = sink
 
     async def _start_log_startup_environment(self) -> None:
         """Bind the gateway loop, disarm the startup watchdog, and log the startup environment."""
