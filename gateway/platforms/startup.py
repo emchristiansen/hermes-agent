@@ -140,7 +140,8 @@ async def listen_during_startup(config):
     listener = StartupListener(address, startup_health(extra))
     try:
         await listener.bind(api_server.MAX_REQUEST_BYTES)
-    except OSError as exc:
+    except (OSError, UnicodeError) as exc:
+        # Address resolution can also fail during IDNA encoding.
         # The adapter owns bind retries and permanent port-conflict classification.
         logger.warning("Early API bind unavailable, deferring to adapter startup: %s", exc)
         return None

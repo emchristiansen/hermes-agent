@@ -83,7 +83,7 @@ async def test_failed_restore_releases_listener_and_waiters(unused_tcp_port, mon
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("host, port", [("127.0.0.1", 65536), (123, 8642)])
+@pytest.mark.parametrize("host, port", [("127.0.0.1", 65536), (123, 8642), ("é" * 64, 8642)])
 async def test_invalid_address_does_not_abort_other_platforms(host, port):
     from gateway.platforms.startup import listen_during_startup
 
