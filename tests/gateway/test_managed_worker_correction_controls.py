@@ -503,7 +503,7 @@ async def test_kanban_steer_keeps_agent_and_human_distinct_in_one_drain(monkeypa
     from agent.interrupt_control import InterruptControlMixin
     from agent.prompt_builder import STEER_MARKER_OPEN, steer_user_row
     from gateway import session_kanban
-    from gateway.session_busy_controls import correct
+    from gateway.session_controls import AuthorityConnection
     from gateway.session_managed_worker import ManagedWorker
 
     worker = ManagedWorker(SimpleNamespace(pid=0))
@@ -513,7 +513,10 @@ async def test_kanban_steer_keeps_agent_and_human_distinct_in_one_drain(monkeypa
     authority = _authority(worker)
     authority.authorize = lambda *args: None
     authority.check_approval_generation = lambda *args: None
-    connection = SimpleNamespace(authority=authority, actor=ACTOR)
+    authority.instance_id = 'instance'
+    authority.profile_id = 'implementer'
+    authority.events = {}
+    connection = AuthorityConnection(authority, object(), {'user_id': 'test'})
     controls, sent = _controls()
     agent = InterruptControlMixin()
     if not early:
@@ -521,8 +524,8 @@ async def test_kanban_steer_keeps_agent_and_human_distinct_in_one_drain(monkeypa
     for text, origin in [('agent note', {'steer_sender': {'profile': 'quality', 'session': 's42'}}),
                          ('human note', {})]:
         params = {'session_id': 'sid', 'execution_generation': 7, 'text': text, **origin}
-        reply = await correct(connection, REF, params, verb='steer')
-        assert reply['status'] == 'queued'
+        reply = await connection.dispatch({'id': 1, 'method': 'session.steer', 'params': params})
+        assert reply.get('result', {}).get('status') == 'queued', reply
         controls.correct(json.loads(json.dumps(worker.commands.get_nowait())))
         assert sent[-1]['status'] == 'queued'
     if early:
