@@ -17,7 +17,7 @@ def _read_path(monkeypatch, db, mode):
     """``pooled``: the WAL read pool (one pinned read transaction). ``fallback``: no pooled reader (a
     DELETE-journal or read-only store, a reader that failed to open, the pool's ceiling)."""
     if mode == 'fallback':
-        monkeypatch.setattr(raw_holder(db), '_checkout_read_conn', lambda: None)
+        monkeypatch.setattr(raw_holder(db), '_checkout_read_conn', lambda **kwargs: None)
 
 
 def _row_id(db, session_id, role, content):

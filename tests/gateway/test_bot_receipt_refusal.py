@@ -315,7 +315,7 @@ async def test_retry_validates_the_binding_at_one_generation(bot, monkeypatch, p
             with monkeypatch.context() as patch:
                 if not pooled:
                     from tests.fixtures.storage_holder import raw_holder
-                    patch.setattr(raw_holder(db), '_checkout_read_conn', lambda: None)
+                    patch.setattr(raw_holder(db), '_checkout_read_conn', lambda **kwargs: None)
                 patch.setattr(db.bindings, 'compression_adoptable', advance)
                 return await target(authority, actor)
         return await target(authority, actor)

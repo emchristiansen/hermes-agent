@@ -16,7 +16,7 @@ def test_owner_snapshot_rejects_a_changed_generation(backend, backend_name, scop
     epoch, sid, binding = _local(store)
     if backend_name == "sqlite":
         # Exercise the fallback used when no pooled reader is available.
-        monkeypatch.setattr(backend.session_db(scope_a), "_checkout_read_conn", lambda: None)
+        monkeypatch.setattr(backend.session_db(scope_a), "_checkout_read_conn", lambda **kwargs: None)
     with owner_snapshot(store):
         assert store.bindings.receipt(sid).current_target == sid
     with pytest.raises(OwnerReadAdvanced) as caught:
