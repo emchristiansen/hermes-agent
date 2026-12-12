@@ -44,6 +44,24 @@ def _routing_row(store: SessionStore, session_key: str) -> dict:
     return json.loads(rows[session_key])
 
 
+def test_mirror_write_does_not_exclude_fast_upserts(tmp_path, monkeypatch):
+    store = _make_store(tmp_path, monkeypatch, write_sessions_json=True)
+    try:
+        entry = store.get_or_create_session(_source())
+        write = store._save_sessions_json
+
+        def mirror(data):
+            assert not store._save_lock.locked()
+            store.update_session(entry.session_key, last_prompt_tokens=37)
+            write(data)
+
+        monkeypatch.setattr(store, "_save_sessions_json", mirror)
+        store._save_entries()
+        assert _routing_row(store, entry.session_key)["last_prompt_tokens"] == 37
+    finally:
+        store.close_all_db_handles()
+
+
 class TestChangedValuesAlwaysPersist:
     def test_update_session_persists_last_prompt_tokens_to_db(
         self, tmp_path, monkeypatch
