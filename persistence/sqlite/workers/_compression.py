@@ -17,6 +17,7 @@ from persistence.core.errors import AuthorityRefusal, CooldownRestoreRefused
 from persistence.workers.vocabulary import HANDOFF_MESSAGE_FIELDS, SIDECAR_KEYS, row_annotations
 from session_rules.automation import GoalState, HeartbeatState, LoopState
 
+from .._schema_ddl import _WORKER_ASSIGNMENT_PARENT
 from ..authority._runtime import _text, _worker_assignment
 from ..authority._runtime_guards import _ENDED_ROW_SQL, _ended_by_compression
 from ._context import worker_context
@@ -389,10 +390,13 @@ def worker_receipt_assignment(conn, execution_id, session_id, generation, sequen
 def worker_claim_origin(holder, params):
     """Keep the producer claim bound to its original identity after physical rotation."""
     with holder._read_ctx(wait_for_permit=False) as conn:
-        row = conn.execute("SELECT result_json FROM worker_receipts WHERE execution_id=? "
-                           "AND json_extract(result_json,'$.worker_assignment.parent') IS NOT NULL ORDER BY sequence LIMIT 1",
-                           (params['execution_id'],)).fetchone()
-    return json.loads(row[0])['worker_assignment']['parent'] if row else params['session_id']
+        # Match the partial assignment index, including when no rotation has occurred.
+        row = conn.execute(
+            f"SELECT {_WORKER_ASSIGNMENT_PARENT} FROM worker_receipts "
+            f"WHERE execution_id=? AND {_WORKER_ASSIGNMENT_PARENT} IS NOT NULL "
+            "ORDER BY sequence LIMIT 1", (params['execution_id'],)
+        ).fetchone()
+    return row[0] if row else params['session_id']
 
 
 def worker_retry_target(holder, params):

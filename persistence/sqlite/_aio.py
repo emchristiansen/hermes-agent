@@ -101,6 +101,11 @@ async def submit_worker_check(path, call):
     return await _submit(path, call, "worker")
 
 
+async def submit_replay(path, call):
+    """Keep large committed results off both the preparation and mutation executors."""
+    return await _submit(path, call, "replay")
+
+
 async def _submit(path, call, lane):
     loop = asyncio.get_running_loop()
     with _lock:

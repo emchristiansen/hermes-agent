@@ -177,3 +177,57 @@ def test_committed_history_replay_needs_no_reader(backend, scope_a, monkeypatch)
         pytest.fail("exact replay attempted to borrow a reader")
     monkeypatch.setattr(store.holder(), "_read_ctx", no_reader)
     assert store.worker_executions.compression_history(**kwargs) == result
+
+
+def test_claim_origin_skips_history_and_keeps_first_parent(backend, scope_a):
+    from dataclasses import replace
+
+    store = backend.open(scope_a)
+    epoch = seed_store(store)
+    workers = store.worker_executions
+    for sequence in (1, 2):
+        workers.compression_history(**ident(epoch, sequence), target_session_id=SESSION,
+                                    include_ancestors=False, include_inactive=False, repair_alternation=False,
+                                    include_row_ids=True, include_compacted=False)
+    assert workers.claim_origin(execution_id=EXECUTION, session_id=SESSION) == SESSION
+    parent = SESSION
+    for sequence, child in enumerate((CHILD, "grandchild"), start=3):
+        assert store.coordination.try_acquire_compression_lock(session_id=parent, holder=LOCK, ttl_seconds=600)
+        workers.publish_compression_child(**ident(epoch, sequence, session_id=parent),
+                                          publication=replace(PUBLICATION, child_session_id=SessionId(child)))
+        assert workers.claim_origin(execution_id=EXECUTION, session_id=child) == SESSION
+        parent = child
+
+
+@pytest.mark.asyncio
+async def test_committed_history_replay_leaves_peer_mutations_available(backend, scope_a, scope_b, monkeypatch):
+    import asyncio
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    store, peer = backend.open(scope_a), backend.open(scope_b)
+    epoch, peer_epoch = seed_store(store), seed_store(peer)
+    kwargs = dict(ident(epoch), target_session_id=SESSION, include_ancestors=False, include_inactive=False,
+                  repair_alternation=False, include_row_ids=True, include_compacted=False)
+    history = store.worker_executions.compression_history
+    expected = history(**kwargs)
+    entered, release = Event(), Event()
+
+    def slow_replay(**params):
+        result = history(**params)
+        entered.set()
+        assert release.wait(60)
+        return result
+
+    monkeypatch.setattr(store.worker_executions, "compression_history", slow_replay)
+    with ThreadPoolExecutor(1) as mutations:
+        monkeypatch.setattr(store, "executor", mutations)
+        monkeypatch.setattr(peer, "executor", mutations)
+        retry = asyncio.create_task(store.aio.worker_executions.compression_history(**kwargs))
+        try:
+            assert await asyncio.to_thread(entered.wait, 60)
+            # Five-second exception distinguishes peer progress from the simulated 60-second stall.
+            await asyncio.wait_for(peer.aio.worker_executions.finish(**ident(peer_epoch)), 5)
+        finally:
+            release.set()
+            assert await retry == expected
