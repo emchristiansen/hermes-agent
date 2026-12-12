@@ -2567,14 +2567,10 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
                 # the tui_gateway lookups heal.
                 from tools.bot_mode_probe import BOT_CHAT_TITLE
 
-                def _resurrect() -> bool:
-                    # Lookup + unarchive (a WRITE with the full write patience) as one worker-thread
-                    # hop: a contended lock parks this thread, never the event loop (#113772).
-                    stale = store.sessions.get_by_title(title_filter)
-                    return bool(stale and stale.archived and store.sessions.unarchive_recoverable(stale.session_id))
-
-                if title_filter == BOT_CHAT_TITLE and await asyncio.to_thread(_resurrect):
-                    sessions = await _list()
+                if title_filter == BOT_CHAT_TITLE:
+                    stale = await store.aio.sessions.get_by_title(title_filter)
+                    if stale and stale.archived and await store.aio.sessions.unarchive_recoverable(stale.session_id):
+                        sessions = await _list()
             except Exception:
                 pass  # resolution degrades to today's no-row behavior
         # Back-filled pins arrive PAST the limit: counting them would report a page that doesn't exist.
