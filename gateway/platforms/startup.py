@@ -95,7 +95,8 @@ class StartupListener:
         from aiohttp import web
 
         # Routing must happen after the wait, including for plugin routes registered at startup.
-        server = web.Server(self.dispatch, request_factory=partial(web.Request, client_max_size=max_bytes))
+        factory = partial(web.Request, loop=asyncio.get_running_loop(), client_max_size=max_bytes)
+        server = web.Server(self.dispatch, request_factory=factory)
         self.transport = web.ServerRunner(server)
         await self.transport.setup()
         try:

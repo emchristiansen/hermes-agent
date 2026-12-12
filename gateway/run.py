@@ -4447,7 +4447,9 @@ def _start_gateway_housekeeping(
     while not stop_event.is_set():
         tick_count += 1
         for every, label, fn in chores:
-            if tick_count % every == 0 or (tick_count == 1 and fn is maintenance):
+            # The gateway owes its startup pass at tick one, then a full interval between passes.
+            tick = tick_count - 1 if runner is not None and fn is maintenance else tick_count
+            if tick % every == 0:
                 _housekeeping_chore(label, fn)
         wait_for_next_tick(stop_event, interval, queue_watch, _housekeeping_chore)
     logger.info("Gateway housekeeping stopped (idle-task runs settled: %s)", idle_fence.close())
