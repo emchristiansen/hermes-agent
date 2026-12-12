@@ -1,6 +1,7 @@
 """Real reserved-child and cold-worker receipts must leave the owner loop available."""
 import asyncio
 from contextlib import contextmanager
+from pathlib import Path
 import subprocess
 import sys
 import threading
@@ -170,3 +171,56 @@ async def test_cold_worker_refusals_preserve_receipts(runtime, monkeypatch, sess
         process.stdin.close()
         await asyncio.to_thread(process.wait, 5)
 
+@pytest.mark.asyncio
+@pytest.mark.requires_wal
+@pytest.mark.parametrize("operation,payload", [
+    ("turn.acquire", {"holder": "pid=1:turn", "ttl_seconds": 600}),
+    ("compression.history", {
+        "target": "owned", "include_ancestors": False, "include_inactive": False,
+        "repair_alternation": False, "include_row_ids": True, "include_compacted": False,
+    }),
+])
+async def test_committed_retry_bypasses_busy_readers_and_preparation(runtime, operation, payload):
+    from persistence.sqlite._aio import submit_bounded
+
+    authority, row = runtime
+    holder = store_holder(authority)
+    process, connection, scope = await prepare(authority, row)
+    held, jobs = [], []
+    release = threading.Event()
+    loop = asyncio.get_running_loop()
+    started = asyncio.Queue()
+
+    def busy():
+        loop.call_soon_threadsafe(started.put_nowait, None)
+        assert release.wait(60)
+
+    try:
+        params = scope | {'sequence': 1, 'operation': operation, 'payload': payload}
+        request = {'id': 2, 'method': 'worker.persist', 'params': params}
+        committed = await connection.dispatch(request)
+        assert 'result' in committed, committed
+        for _ in range(holder._read_pool.maxsize):
+            reader = holder._checkout_read_conn()
+            assert reader is not None
+            held.append(reader)
+            for receipt in (False, True):
+                jobs.append(asyncio.create_task(submit_bounded(Path(holder.db_path), busy, receipt=receipt)))
+        for _ in jobs:
+            await asyncio.wait_for(started.get(), 60)
+        # Five-second exception distinguishes progress from the 60-second reader deadline.
+        retry = await asyncio.wait_for(connection.dispatch(request | {'id': 3}), 5)
+        assert retry['result'] == committed['result']
+        forged = params | {'secret': 'incorrect-worker-secret'}
+        denied = await asyncio.wait_for(connection.dispatch(request | {'id': 4, 'params': forged}), 5)
+        assert denied['error']['message'] == 'permission_denied'
+        changed = params | {'payload': payload | {'different': True}}
+        conflict = await asyncio.wait_for(connection.dispatch(request | {'id': 5, 'params': changed}), 5)
+        assert conflict['error']['message'] == 'admission_conflict'
+    finally:
+        release.set()
+        for reader in held:
+            holder._close_read_conn(reader)
+        process.stdin.close()
+        await asyncio.to_thread(process.wait, 60)
+        await asyncio.gather(*jobs)

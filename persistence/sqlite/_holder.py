@@ -719,11 +719,13 @@ class StoreHolder:
                 wait_for_reader(generation, interval)
 
     @contextmanager
-    def _read_ctx(self, *, reopen: bool = True, pooled_only: bool = False, independent: bool = False) -> Iterator[sqlite3.Connection]:
+    def _read_ctx(self, *, reopen: bool = True, pooled_only: bool = False, independent: bool = False,
+                  wait_for_permit: bool = True) -> Iterator[sqlite3.Connection]:
         """Yield a connection for read-only statements: a pooled read-only
         connection with NO lock under WAL; otherwise (non-WAL, open failure,
         or closed holder) the writer connection under self._lock.
         A reader at the descriptor ceiling waits for a pooled connection.
+        Short worker checks may use the locked connection immediately when no permit is free.
         ``reopen=False``: a read after ``close()`` raises instead of reopening the
         writer (an optional reader must not hold a home that is being deleted). Inside this thread's
         ``transcript_read_snapshot``: its connection, so every read there sees one generation.
@@ -734,7 +736,7 @@ class StoreHolder:
             yield pinned
             return
         self._log_reopen_notice("read")
-        conn = self._checkout_read_conn(wait=True, independent=independent)
+        conn = self._checkout_read_conn(wait=wait_for_permit, independent=independent)
         if conn is not None:
             previous = getattr(self._snapshot_pins, "borrowed", None)
             self._snapshot_pins.borrowed = conn

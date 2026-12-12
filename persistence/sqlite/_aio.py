@@ -93,7 +93,20 @@ def _gate(slots, key, permits):
 
 
 async def submit_bounded(path, call, *, receipt=False):
-    lane = "receipt" if receipt else "read"
+    return await _submit(path, call, "receipt" if receipt else "read")
+
+
+async def submit_worker_check(path, call):
+    """Do not queue authentication or receipt lookup behind readers or fresh projections."""
+    return await _submit(path, call, "worker")
+
+
+async def submit_replay(path, call):
+    """Keep large committed results off both the preparation and mutation executors."""
+    return await _submit(path, call, "replay")
+
+
+async def _submit(path, call, lane):
     loop = asyncio.get_running_loop()
     with _lock:
         executor = _executors.get(lane)
@@ -117,7 +130,7 @@ async def submit_bounded(path, call, *, receipt=False):
         gate.release()
 
     try:
-        work = loop.run_in_executor(executor, call) if receipt else loop.run_in_executor(executor, _read, call)
+        work = loop.run_in_executor(executor, _read, call) if lane == "read" else loop.run_in_executor(executor, call)
     except BaseException:
         release()
         raise
