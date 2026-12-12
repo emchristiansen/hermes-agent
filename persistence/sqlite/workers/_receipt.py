@@ -19,6 +19,10 @@ from ..authority._runtime import _epoch, _json, _text, _worker_assignment
 # The contract vocabulary keeps the one copy.
 _MESSAGE_FIELDS = WORKER_MESSAGE_FIELDS
 
+# Every commit to the database invalidates the optimistic read, even another session's receipt.
+# Limit reader checkouts and let other writers make progress between attempts.
+_SNAPSHOT_BACKOFF_S = (0.01, 0.04)
+
 
 def _worker_append(holder, conn, session_id, payload):
     if set(payload) - {'messages', 'turn_lease_holder'} or 'messages' not in payload:
@@ -207,6 +211,17 @@ def apply_worker_receipt(holder, *, epoch, execution_id, session_id, generation,
     claim = operation in {"turn.acquire", "compression.lock.acquire"}
     dead_lease = None
 
+    def encode(rows):
+        if operation == 'compression.history':
+            rows = project_worker_history(holder, rows, snapshot_payload)
+        elif operation == 'compression.context':
+            from ..conversation._store.core import _session_row_dict
+            rows = {'session': _session_row_dict(rows)}
+        return json.dumps(rows, ensure_ascii=True, allow_nan=False)
+
+    def read_rows(conn):
+        return handlers[operation](holder, conn, session_id, snapshot_payload)
+
     def write(conn, prepared=None):
         prior = admitted(conn)
         if prior is not None:
@@ -218,11 +233,17 @@ def apply_worker_receipt(holder, *, epoch, execution_id, session_id, generation,
                                          **({"dead_lease": dead_lease} if claim else {}))
             result_json = json.dumps(result, ensure_ascii=True, allow_nan=False)
         else:
-            generation, result_json = prepared
+            version, rows, result_json, final = prepared
             # BEGIN IMMEDIATE excludes commits until this receipt commits.
             # data_version on this writer detects foreign commits and total_changes its own writes.
-            if _generation(conn) != generation:
-                raise _ReceiptSnapshotChanged
+            if _generation(conn) != version:
+                if not final:
+                    raise _ReceiptSnapshotChanged
+                # Finish under BEGIN IMMEDIATE even on a continuously changing database.
+                # Reuse the expensive history projection only for identical ordered input.
+                current = read_rows(conn)
+                if operation != 'compression.history' or current != rows:
+                    result_json = encode(current)
         changed = conn.total_changes != changes or operation == 'execution.finish'
         conn.execute('INSERT INTO worker_receipts(execution_id,sequence,payload_digest,result_json) VALUES(?,?,?,?)',
                      (execution_id, sequence, digest, result_json))
@@ -244,8 +265,8 @@ def apply_worker_receipt(holder, *, epoch, execution_id, session_id, generation,
         return holder._execute_write(fn, patience_s=holder._TRANSCRIPT_WRITE_PATIENCE_S)
 
     if operation in SNAPSHOT_READS or claim:
-        deadline = time.monotonic() + holder._TRANSCRIPT_WRITE_PATIENCE_S
-        while True:
+        snapshot_payload = json.loads(encoded)
+        for pause in (*_SNAPSHOT_BACKOFF_S, None):
             # Exact retries need only the canonical receipt transaction, even when every reader is occupied.
             prior, version, lease = transact(inspect)
             if prior is not None:
@@ -264,22 +285,20 @@ def apply_worker_receipt(holder, *, epoch, execution_id, session_id, generation,
                 try:
                     prior = admitted(reader)
                     if prior is None:
-                        result = handlers[operation](holder, reader, session_id, json.loads(encoded))
+                        rows = read_rows(reader)
                 finally:
                     reader.execute("ROLLBACK")
             if prior is not None:
                 result_json = prior
                 break
-            if operation == 'compression.history':
-                result = project_worker_history(holder, result, json.loads(encoded))
-            result_json = json.dumps(result, ensure_ascii=True, allow_nan=False)
+            prepared = (version, rows, encode(rows), pause is None)
             try:
-                result_json = transact(lambda conn: write(conn, (version, result_json)))
+                result_json = transact(lambda conn, snapshot=prepared: write(conn, snapshot))
                 break
             except _ReceiptSnapshotChanged:
-                pass
-            if time.monotonic() >= deadline:
-                raise sqlite3.OperationalError("database is locked (receipt snapshot changed)")
+                # Both the read permit and writer mutex have been returned.
+                del rows, prepared
+                time.sleep(pause)
     else:
         result_json = transact(write)
     result = json.loads(result_json)

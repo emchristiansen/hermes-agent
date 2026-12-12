@@ -231,3 +231,53 @@ async def test_committed_history_replay_leaves_peer_mutations_available(backend,
         finally:
             release.set()
             assert await retry == expected
+
+
+@pytest.mark.parametrize("change_on_last_read", [False, True])
+def test_history_progresses_despite_concurrent_commits(backend, scope_a, monkeypatch, change_on_last_read):
+    from persistence.sqlite.conversation._store import messages
+    from tests.fixtures.storage_seed import seed_messages
+
+    store = backend.open(scope_a)
+    epoch = seed_store(store)
+    history = store.worker_executions.compression_history
+    params = dict(ident(epoch), target_session_id=SESSION, include_ancestors=False, include_inactive=False,
+                  repair_alternation=False, include_row_ids=True, include_compacted=False)
+    project = messages._rows_to_conversation
+    calls = []
+
+    def concurrent_commit(*args, **kwargs):
+        calls.append(True)
+        assert len(calls) <= 4, "unrelated writes kept restarting the history read"
+        if len(calls) == 1:
+            seed_messages(store, SESSION, {"role": "user", "content": "new"})
+        elif len(calls) == 3 and change_on_last_read:
+            seed_messages(store, SESSION, {"role": "user", "content": "last"})
+        elif not change_on_last_read or len(calls) <= 3:
+            store.holder()._execute_write(lambda c: c.execute(
+                "UPDATE worker_executions SET status=status WHERE execution_id=?", (EXECUTION,)))
+        return project(*args, **kwargs)
+
+    monkeypatch.setattr(messages, "_rows_to_conversation", concurrent_commit)
+    answer = history(**params)
+    expected = ["new", "last"] if change_on_last_read else ["new"]
+    assert [row["content"] for row in answer] == expected
+    count = len(calls)
+    assert history(**params) == answer
+    assert len(calls) == count
+
+
+def test_context_releases_reader_before_decoding_session(backend, scope_a, monkeypatch):
+    from persistence.sqlite.conversation._store import core
+
+    store = backend.open(scope_a)
+    epoch = seed_store(store)
+    decode = core._session_row_dict
+
+    def decode_after_release(row):
+        assert getattr(store.holder()._snapshot_pins, "borrowed", None) is None
+        return decode(row)
+
+    monkeypatch.setattr(core, "_session_row_dict", decode_after_release)
+    context = store.worker_executions.compression_session_context(**ident(epoch), target_session_id=SESSION)
+    assert context["id"] == SESSION
