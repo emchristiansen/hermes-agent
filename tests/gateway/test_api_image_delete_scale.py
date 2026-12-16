@@ -1,4 +1,5 @@
 """Deleting a session and recovering API turns stay under SQLite's expression limit (#140090)."""
+import asyncio
 import sqlite3
 
 import pytest
@@ -103,7 +104,7 @@ def test_startup_recovery_survives_a_thousand_api_images(api, owner, monkeypatch
     _mention(owner, kept_digest, kept_path.name)
     scheduled = []
     monkeypatch.setattr(owner, '_schedule', lambda ref: scheduled.append(ref.session_id))
-    recover_api_turns(api)
+    asyncio.run(recover_api_turns(api))
     assert scheduled == ['queued']
     assert _remaining(planted) == [kept_digest]
 
@@ -118,6 +119,6 @@ def test_startup_recovery_continues_when_image_collection_fails(api, owner, monk
     monkeypatch.setattr('persistence.sqlite.authority._admission_media._history_mentions', _exploding(error))
     scheduled = []
     monkeypatch.setattr(owner, '_schedule', lambda ref: scheduled.append(ref.session_id))
-    recover_api_turns(api)
+    asyncio.run(recover_api_turns(api))
     assert scheduled == ['queued']
     assert 'API image collection failed' in caplog.text

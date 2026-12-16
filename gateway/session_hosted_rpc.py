@@ -83,7 +83,7 @@ class HostedRoomAuthorityRPC:
             return await self._resume(params)
         from gateway.run import _load_gateway_config, _resolve_gateway_model
         from gateway.session_policy import build_policy
-        from gateway.session_local import commit_local_session, stage_local_session
+        from gateway.session_local import commit_local_session, stage_local_session_async
         from gateway.session_local_recovery import restore_local_session_async
         from gateway.session_runtime_workers import tracked_write
         from agent.skill_utils import parse_config_string_list
@@ -99,7 +99,7 @@ class HostedRoomAuthorityRPC:
         policy = replace(policy, source='bot_room', platform='bot_room',
                          model=policy.model or _resolve_gateway_model(policy.config()),
                          toolsets=tuple(sorted(set(policy.toolsets) | {'bot_room'})))
-        staged = stage_local_session(self.authority, self.principal, {'request_id': self.creation_id},
+        staged = await stage_local_session_async(self.authority, self.principal, {'request_id': self.creation_id},
                                      trusted_policy=policy, trusted_secrets=private)
         # Creation commit and label run off the owner loop (N90); a concurrent duplicate converges.
         if isinstance(staged, dict):
@@ -149,7 +149,8 @@ class HostedRoomAuthorityRPC:
                    'task_id': task.task_id, 'execution_generation': generation}
         callback = self.callbacks.pop(row['admission_id'], None)
         if callback is not None and notify:
-            callback(receipt)
+            from gateway.session_runtime_workers import tracked_write
+            await tracked_write(self.authority, partial(callback, receipt))
         return receipt
 
     async def _submit(self, params):

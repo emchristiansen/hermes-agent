@@ -6,7 +6,7 @@ that address (``process://<provider>``) as the row's route. Adoption replayed it
 ``base_url`` launch override, which only accepts http(s) endpoints, so the chat could never be opened
 and every bot-to-bot delivery into a Bot Chat holding it was refused with ``invalid_params``.
 
-Real: SessionStore/SessionAuthority, ``resolve_local_target`` -> ``adopt_legacy_session`` ->
+Real: SessionStore/SessionAuthority, ``resolve_local_target_async`` -> ``adopt_legacy_session`` ->
 ``build_policy``, a real config.yaml. Seam: the provider registry lookup gains one external-process
 profile. No process is spawned.
 """
@@ -58,7 +58,7 @@ async def test_a_bot_chat_with_a_held_pick_on_a_process_provider_adopts(home, pr
     """The work-bot shape: a Bot Chat whose composer pick still holds keeps its saved route, which
     carried the provider's ``process://`` address. A ``model.base_url`` the profile still lists for the
     provider is ignored by the runtime too, so it must not change the outcome."""
-    from gateway.session_local_migration import resolve_local_target
+    from gateway.session_local_migration import resolve_local_target_async
     _profile(home, **({'base_url': profile_url} if profile_url else {}))
     store, runner, authority, owner = _owner(home)
     runner._peek_session_state = lambda key: None
@@ -66,7 +66,7 @@ async def test_a_bot_chat_with_a_held_pick_on_a_process_provider_adopts(home, pr
             composer_override_profile={'model': 'profile-model', 'provider': PROVIDER})
     authority._native_legacy_transports = {owner.actor.transport_id: owner.actor}
     try:
-        bot = authority.sessions[resolve_local_target(authority, owner.actor, 'old-bot').session_id]
+        bot = authority.sessions[(await resolve_local_target_async(authority, owner.actor, 'old-bot')).session_id]
         model = _model(runner, bot)
         assert model.get('provider') == PROVIDER
         assert not str(model.get('base_url') or '').startswith('process://')
@@ -79,14 +79,14 @@ async def test_a_bot_chat_with_a_held_pick_on_a_process_provider_adopts(home, pr
 @pytest.mark.parametrize('provider, address', [(PROVIDER, ADDRESS), ('moa', 'moa://local')], ids=['process', 'moa'])
 async def test_an_old_desktop_chat_on_a_process_provider_keeps_its_provider_and_opens(home, provider, address):
     """Not a Bot Chat: the row keeps its saved route, the provider. The address is not part of it."""
-    from gateway.session_local_migration import resolve_local_target
+    from gateway.session_local_migration import resolve_local_target_async
     _profile(home, provider='custom', base_url='http://127.0.0.1:1/v1', api_key='k1')
     store, runner, authority, owner = _owner(home)
     runner._peek_session_state = lambda key: None
     _legacy(authority.persistence, home, 'old-desktop', provider=provider, address=address)
     authority._native_legacy_transports = {owner.actor.transport_id: owner.actor}
     try:
-        live = authority.sessions[resolve_local_target(authority, owner.actor, 'old-desktop').session_id]
+        live = authority.sessions[(await resolve_local_target_async(authority, owner.actor, 'old-desktop')).session_id]
         model = _model(runner, live)
         assert model.get('provider') == provider
         assert not model.get('base_url')

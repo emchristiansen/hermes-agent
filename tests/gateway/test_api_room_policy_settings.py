@@ -4,6 +4,7 @@ These run on the canonical admission path (``admit_api_turn`` / ``check_api_turn
 ``api_policy_scope``) that ``/v1/runs`` uses, including a turn queued by an older build and
 recovered from ``state.db``.
 """
+import asyncio
 import hashlib
 import json
 
@@ -35,7 +36,7 @@ def test_queued_policy_only_admission_from_an_older_build_is_not_recovered(api, 
     owner.sessions.clear()
     scheduled = []
     monkeypatch.setattr(owner, '_schedule', lambda ref: scheduled.append(ref.session_id))
-    recover_api_turns(api)
+    asyncio.run(recover_api_turns(api))
     assert scheduled == []
     # The drain runs the same check before it claims the row.
     with pytest.raises(AuthorityRefusal, match='permission_denied'):

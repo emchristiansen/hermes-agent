@@ -54,7 +54,7 @@ def _bound_topic(tmp_path, *extra_sessions: str):
                                                 {"role": "assistant", "content": "working"}]),
         switch_session=switch, set_model_override=AsyncMock(),
     )
-    runner._clear_conversation_scope = lambda *_a, **_kw: None
+    runner._clear_conversation_scope = AsyncMock()
     return db, runner
 
 

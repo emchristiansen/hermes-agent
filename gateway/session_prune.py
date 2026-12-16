@@ -78,5 +78,5 @@ async def _apply(authority, filters, never_active):
     else:
         outcome = await asyncio.to_thread(prune_sessions)
         result = {'deleted': outcome.count}
-    retire_live_sessions(authority, list(outcome.deleted_ids))
+    await retire_live_sessions(authority, list(outcome.deleted_ids))
     return result

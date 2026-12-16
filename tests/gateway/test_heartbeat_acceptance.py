@@ -49,7 +49,8 @@ async def test_cancelled_admission_is_refunded_but_started_execution_is_not():
             await asyncio.wait_for(started.wait(), 2)
         await adapter.cancel_session_processing(key)
         await asyncio.gather(task, return_exceptions=True)
-        await asyncio.sleep(0)  # task callbacks settle the exact attempt
+        await asyncio.sleep(0)  # let the completion callback register its refund
+        await asyncio.gather(*getattr(runner, "_deferred_agent_workers", {}))
         assert HeartbeatManager('cancel-test').state.fire_count == int(not cancel_before_start)
 
 
@@ -74,6 +75,7 @@ async def test_runner_rejection_does_not_consume_tick_or_overwrite_replacement()
     await runner._heartbeat_poll_once(watch)
     await asyncio.gather(*adapter._background_tasks)
     await asyncio.sleep(0)
+    await asyncio.gather(*getattr(runner, "_deferred_agent_workers", {}))
     assert HeartbeatManager('rejected-test').state.fire_count == 0
 
     async def replaced(event):
@@ -83,5 +85,6 @@ async def test_runner_rejection_does_not_consume_tick_or_overwrite_replacement()
     await runner._heartbeat_poll_once(watch)
     await asyncio.gather(*adapter._background_tasks)
     await asyncio.sleep(0)
+    await asyncio.gather(*getattr(runner, "_deferred_agent_workers", {}))
     state = HeartbeatManager('rejected-test').state
     assert state.prompt == 'replacement' and state.fire_count == 0

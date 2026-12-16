@@ -18,7 +18,7 @@ async def verify_envelope_guards(runner, source):
     from gateway.session_contract import SessionActor, Submission
     from persistence.core.errors import AuthorityRefusal
     authority = runner.session_authority
-    ref = authority.register(source)
+    ref = await authority.register_async(source)
     before = rows(authority, ref.session_id)
     actor = SessionActor('authenticated-viewer', 'default', frozenset({'session:submit'}), 'fixture')
     try:
@@ -51,7 +51,7 @@ async def prepare_crash(runner, adapter, source, peer):
     peer.release.clear()
     await adapter.handle_message(MessageEvent(text='BLOCK_FIFO_CRASH', source=source, message_id='crash-started'))
     assert await asyncio.to_thread(peer.blocked.wait, 5)
-    sid = authority.register(source).session_id
+    sid = (await authority.register_async(source)).session_id
     follower = asyncio.create_task(adapter.handle_message(MessageEvent(  # explicit: plain text would steer
         text='/queue UNKNOWN_FOLLOWER', source=source, message_id='unknown-follower')))
     await async_wait_until(lambda: any(r['request_id'] == 'unknown-follower' for r in rows(authority, sid)),

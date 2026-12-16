@@ -285,8 +285,8 @@ class SessionAuthority:
         if ref.session_id not in self.sessions:
             publish = self._cold_mount(actor, ref.session_id)
             if publish is None:
-                from gateway.session_local_recovery import restore_local_session
-                restore_local_session(self, ref.session_id)
+                from gateway.session_local_recovery import restore_loaded_local_session
+                restore_loaded_local_session(self, ref.session_id)
             else:
                 publish()
         from gateway.session_history_mount import is_history_mount, require_history_access
@@ -341,6 +341,11 @@ class SessionAuthority:
 
     def register(self, source):
         return self._publish_route(source, *self._reserve_route(source))
+
+    async def register_async(self, source):
+        """Reserve the route on a worker and publish its live session on the owner loop."""
+        from gateway.session_runtime_workers import tracked_write
+        return self._publish_route(source, *await tracked_write(self, partial(self._reserve_route, source)))
 
     def _reserve_route(self, source):
         """The durable half of ``register`` (routing entry + reserved row): thread-safe, so async
@@ -1667,6 +1672,8 @@ async def initialize_session_authority(
         raise StoreUnavailable('the session store has no storage interface handle')
     store_key = persistence.scope.hermes_home_key
     epoch = await asyncio.to_thread(persistence.runtime.begin_epoch, instance_id=instance_id)
+    from gateway.session_persistence import initialize_routing
+    await initialize_routing(runner.session_store)
     # Hot-serve builds a profile while the loop serves the others: both writes stay off it.
     from gateway.session_message_redelivery import redeliver_recovered_messages
     # The fence owes each lost no-tool person's turn its redelivery in its own commit (MR-RECOVERY-17).

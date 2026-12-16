@@ -188,6 +188,21 @@ def prepare_local_session(authority, sid, *, catch_up=True):
 
 
 def restore_local_session(authority, sid):
+    """Synchronous clients can initialize a cold store before publishing the receipt."""
+    from gateway.session_persistence import require_routing_worker
+    require_routing_worker(getattr(authority.runner, '_gateway_loop', None))
+    store = authority.runner.session_store
+    if not store._loaded:
+        require_routing_worker(getattr(store, '_routing_owner_loop', None))
+        store._ensure_loaded()
+    return restore_loaded_local_session(authority, sid)
+
+
+def restore_loaded_local_session(authority, sid):
+    """Project a receipt against the index prepared during async owner initialization."""
+    if not authority.runner.session_store._loaded:
+        from gateway.session_persistence import GatewayLoopRoutingWrite
+        raise GatewayLoopRoutingWrite("local session publication requires a loaded routing index")
     prepared = prepare_local_session(authority, sid)
     return publish_local_session(authority, sid, prepared)
 
@@ -257,7 +272,7 @@ def publish_local_session(authority, sid, prepared, *, route_proof=None):
         source = adapter.kept_source(source)
         with routing_lock(store) if route_proof is None else contextlib.nullcontext():
             if route_proof is None:
-                store._ensure_loaded_locked()
+                store._refresh_loaded_routing_locked()
             current = store._entries.get(route)
             if current is not None and current.session_id != target and current.session_id not in receipt.get('lineage', [sid]):
                 if not (_stray_route_target(authority, receipt, current.session_id)
@@ -316,7 +331,7 @@ def transcript_target(authority, ref):
     """The current physical transcript of logical *ref* (a local receipt's entry, else the tip)."""
     live = authority.sessions[ref.session_id]
     if live.source is not None and live.source.platform == Platform.LOCAL:
-        restore_local_session(authority, ref.session_id)
+        restore_loaded_local_session(authority, ref.session_id)
         return authority_persistence(authority).bindings.receipt(ref.session_id).current_target
     return authority.physical_target(ref)
 
@@ -532,7 +547,7 @@ def reset_exhausted_local_session(authority, store, route, exhausted, owner):
         return entry, changed
 
 
-def restore_completion_route(runner, session_key):
+def _missing_completion_route(runner, session_key):
     """Background work that outlived its local session reports after a restart: boot left that ended
     session unrestored, so restore it first, as ``authorize`` does on a viewer's first touch, and its
     completion is noted on it as before. Anything else is left to the delivery's own checks."""
@@ -541,8 +556,21 @@ def restore_completion_route(runner, session_key):
     authority, parsed = active_authority(runner), _parse_session_key(session_key) or {}
     if authority is None or parsed.get('platform') != Platform.LOCAL.value or parsed['chat_id'] in authority.sessions:
         return
-    with contextlib.suppress(AuthorityRefusal):
-        restore_local_session(authority, parsed['chat_id'])
+    return authority, parsed['chat_id']
+
+
+def restore_completion_route(runner, session_key):
+    missing = _missing_completion_route(runner, session_key)
+    if missing:
+        with contextlib.suppress(AuthorityRefusal):
+            restore_local_session(*missing)
+
+
+async def restore_completion_route_async(runner, session_key):
+    missing = _missing_completion_route(runner, session_key)
+    if missing:
+        with contextlib.suppress(AuthorityRefusal):
+            await restore_local_session_async(*missing)
 
 
 def _messaging_lanes():

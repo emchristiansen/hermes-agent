@@ -1,4 +1,5 @@
 """A settled API admission keeps its committed image by reference, not as a second base64 copy."""
+import asyncio
 import base64
 import os
 from pathlib import Path
@@ -44,7 +45,7 @@ def test_settled_rows_drop_inline_base64_but_retry_replay_restart_and_cleanup_ho
         'every settled identical-image turn kept its own base64 copy'
     for row in rows[2:]:
         _settle(owner, row, release=False)  # the owner died between settlement and its media pass
-    recover_api_turns(api)  # startup recovery compacts what the crash left behind
+    asyncio.run(recover_api_turns(api))  # startup recovery compacts what the crash left behind
     assert all(len(payload) < len(IMAGE) for payload in _stored(owner).values())
     # An exact retry still matches the admission digest and returns the settled admission.
     retry = admit_api_turn(api, session_id='chat-0', request_id='turn-0', user_message=_content(),

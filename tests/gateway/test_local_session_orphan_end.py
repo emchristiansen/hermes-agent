@@ -100,7 +100,8 @@ async def test_a_dropped_viewer_ends_the_session_after_its_turn_settles(tmp_path
         return 'done'
     monkeypatch.setattr(finite, 'execute_finite_admission', execute)
     monkeypatch.setattr(delegation, 'refuse_for_session', lambda *a, **k: refused.append(a))
-    monkeypatch.setattr(delegation, 'interrupt_for_session', lambda *a, **k: refused.append(k))
+    from unittest.mock import AsyncMock
+    monkeypatch.setattr(delegation, 'interrupt_gateway_session', AsyncMock(side_effect=lambda **k: refused.append(k)))
     db.admissions.admit(epoch=authority.epoch, principal_id=user, session_id=sid,
                         request_id='r1', payload={'text': 'long turn'})
     authority._schedule(ref)

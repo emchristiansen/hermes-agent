@@ -82,7 +82,7 @@ async def _react(authority, ws, reader, sid, marker, receipt):
     from gateway.session_ancillary import physical_target
     from gateway.session_contract import SessionRef
     target = physical_target(authority, SessionRef(authority.profile_id, sid))
-    user_row, _ = seed_messages(authority.persistence, target, {'role': 'user', 'content': 'REACT_USER_TEXT'},
+    user_row, _ = await asyncio.to_thread(seed_messages, authority.persistence, target, {'role': 'user', 'content': 'REACT_USER_TEXT'},
                                 {'role': 'assistant', 'content': 'REACT_ASSISTANT_TEXT'})
     added = await rpc(ws, 'message.react', session_id=sid, row_id=user_row, emoji='👍')
     assert added.get('result', {}).get('row_id') == user_row, added

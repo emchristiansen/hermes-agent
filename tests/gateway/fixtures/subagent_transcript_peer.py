@@ -120,7 +120,7 @@ async def probe():
             sid = created['result']['session_id']
             live = authority.sessions[sid]
             target = physical_target(authority, SessionRef(str(home), sid))
-            receipt['rows'] = seed(store, target)
+            receipt['rows'] = await asyncio.to_thread(seed, store, target)
             parent = Agent()
             parent.session_id = target
             with runner._agent_cache_lock:
@@ -148,7 +148,7 @@ async def probe():
                 receipt['empty_cursor_probe'] = await transcript(ws, sid, 'sa-2-empty')
                 receipt['peer_live'] = await transcript(peer, sid, 'sa-0-live')
                 # The child writes on while the viewer polls from the cursor it was handed.
-                receipt['rows']['live-child'].append(_append(store, 'live-child', 'assistant', 'live step two'))
+                receipt['rows']['live-child'].append(await asyncio.to_thread(_append, store, 'live-child', 'assistant', 'live step two'))
                 polled_from = full_reads[0]
                 receipt['live_after'] = await transcript(ws, sid, 'sa-0-live', cursor=first['next_cursor'])
                 receipt['live_caught_up'] = await transcript(ws, sid, 'sa-0-live',
@@ -156,7 +156,7 @@ async def probe():
                 receipt['full_reads_while_polling'] = full_reads[0] - polled_from
                 # The child compacts in place (the store write in-place compression commits): its id stays,
                 # the carried tail gets fresh row ids and the rows the viewer holds become archived.
-                _compact(store, 'live-child', [
+                await asyncio.to_thread(_compact, store, 'live-child', [
                     {'role': 'user', 'content': 'live summary'}, {'role': 'assistant', 'content': 'live step two'}],
                     tail_count=1)
                 receipt['live_compacted'] = await transcript(ws, sid, 'sa-0-live',
@@ -166,7 +166,7 @@ async def probe():
                 # A reaction rewrites only a held row's display_metadata (no new row, no deactivation).
                 reacted = next(m['row_id'] for m in receipt['live_compacted']['rows']
                                if m.get('text') == 'live summary')
-                store.messages.set_reaction('live-child', reacted, '\U0001f525', author='user')
+                await asyncio.to_thread(store.messages.set_reaction, 'live-child', reacted, '\U0001f525', author='user')
                 receipt['live_reacted'] = await transcript(
                     ws, sid, 'sa-0-live', cursor=receipt['live_compacted_caught_up']['next_cursor'])
                 # Cursors the owner never issued (another child's, the parent's own, junk) are invalid_params,
@@ -200,8 +200,8 @@ async def probe():
             # A child read before it wrote anything, then appended and compacted before the next poll.
             receipt['empty'] = await transcript(ws, sid, 'sa-2-empty')
             for i, text in enumerate(['empty goal', 'empty step']):
-                _append(store, 'empty-child', 'user' if i == 0 else 'assistant', text)
-            _compact(store, 'empty-child', [{'role': 'user', 'content': 'empty summary'}])
+                await asyncio.to_thread(_append, store, 'empty-child', 'user' if i == 0 else 'assistant', text)
+            await asyncio.to_thread(_compact, store, 'empty-child', [{'role': 'user', 'content': 'empty summary'}])
             receipt['empty_compacted'] = await transcript(ws, sid, 'sa-2-empty', cursor=receipt['empty']['next_cursor'])
             # Ended: gone from the registry, still readable from the store.
             receipt['live_ended'] = await transcript(ws, sid, 'sa-0-live')
@@ -209,7 +209,7 @@ async def probe():
                 receipt[name] = await transcript(ws, sid, name)
             # A reaction on a row of the segment before the rotation: shown archived, owned by the ancestor.
             ancestor = next(m['row_id'] for m in receipt['sa-1-done']['rows'] if m.get('text') == 'done goal')
-            store.messages.set_reaction('done-child-2', ancestor, '\U0001f44d', author='user')
+            await asyncio.to_thread(store.messages.set_reaction, 'done-child-2', ancestor, '\U0001f44d', author='user')
             receipt['done_ancestor_reacted'] = await transcript(ws, sid, 'sa-1-done',
                                                                 cursor=receipt['sa-1-done']['next_cursor'])
             receipt['unknown_session'] = await transcript(ws, 'no-such-session', 'sa-1-done')

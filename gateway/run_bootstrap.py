@@ -963,7 +963,10 @@ async def _start_gateway_runtime(config: Optional[GatewayConfig] = None, replace
         finally:
             unpin_launch_store(_launch_store_pin)
         from gateway.session_persistence import register_gateway_loop
-        register_gateway_loop(asyncio.get_running_loop())
+        from persistence.sqlite._state.write import register_gateway_loop as register_writer_loop
+        loop = asyncio.get_running_loop()
+        register_gateway_loop(loop)
+        register_writer_loop(loop)
         # Old cockpit closer subprocesses compete with every store open and mailbox read.
         # Defer only the captured backlog. Hot profile additions recover immediately.
         runner._boot_cockpits = []
@@ -983,8 +986,6 @@ async def _start_gateway_runtime(config: Optional[GatewayConfig] = None, replace
             runner, _signal_initiated_shutdown)
 
         restart_signal_handler = _start_gateway_make_restart_signal_handler(runner)
-
-        loop = asyncio.get_running_loop()
 
         # Swallow transient network errors from background tasks; one unhandled httpx error would kill us.
         # Issues #31066 / #31110: an unhandled ``telegram.error.TimedOut`` (or peer NetworkError / httpx

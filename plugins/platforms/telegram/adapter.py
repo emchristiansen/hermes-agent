@@ -1043,7 +1043,7 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
                         same_thread_retried = True
                     elif gone and (send_kwargs.get("message_thread_id") or send_kwargs.get("direct_messages_topic_id")):
                         send_kwargs = dead_topic_retry_kwargs(send_kwargs)  # the topic is gone: chat root, no anchor
-                        self._prune_stale_dm_topic_binding(send_kwargs.get("chat_id"), self._metadata_thread_id(metadata), metadata=metadata)
+                        await asyncio.to_thread(self._prune_stale_dm_topic_binding, send_kwargs.get("chat_id"), self._metadata_thread_id(metadata), metadata=metadata)
                     else:
                         raise
                     logger.warning("[%s] Telegram %s rejected (%s), retrying with routing %s", self.name, media_label, _redact_telegram_error_text(send_err),
@@ -3253,12 +3253,12 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
                             logger.warning("[%s] Thread %s not found, retrying once with same thread_id", self.name, effective_thread_id)
                             continue
                         if private_dm_topic_send or private_chat(chat_id):  # telegram_dm_topic_send.py: root, no dead anchor
-                            self._prune_stale_dm_topic_binding(chat_id, effective_thread_id or thread_id, metadata=metadata)
+                            await asyncio.to_thread(self._prune_stale_dm_topic_binding, chat_id, effective_thread_id or thread_id, metadata=metadata)
                             thread_kwargs, reply_to_id, used_thread_fallback, effective_thread_id = {}, None, True, None
                             continue
                         # Thread is genuinely gone: retry without it and prune the stale binding.
                         logger.warning("[%s] Thread %s not found, retrying without message_thread_id", self.name, effective_thread_id)
-                        self._prune_stale_dm_topic_binding(chat_id, effective_thread_id, metadata=metadata)
+                        await asyncio.to_thread(self._prune_stale_dm_topic_binding, chat_id, effective_thread_id, metadata=metadata)
                         used_thread_fallback = True
                         effective_thread_id = None
                         thread_kwargs = {"message_thread_id": None}
@@ -3746,7 +3746,7 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
                 logger.warning(
                     "[%s] Thread %s not found for control message, retrying without message_thread_id", self.name, message_thread_id)
                 # Same prune as the text send path; an anchor into the dead topic must not steer the retry.
-                self._prune_stale_dm_topic_binding(kwargs.get("chat_id"), message_thread_id)
+                await asyncio.to_thread(self._prune_stale_dm_topic_binding, kwargs.get("chat_id"), message_thread_id)
                 return await _await_with_thread_deadline(
                     self._bot.send_message(**dead_topic_retry_kwargs(kwargs)), timeout=_TEXT_SEND_DEADLINE, label="telegram-send",
                     dump_on_blocked_loop=False)

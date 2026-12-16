@@ -261,7 +261,7 @@ def _make_runner(current_source: SessionSource, entries: list[SessionEntry]):
     runner._running_agents = {}
     runner._pending_messages = {}
     runner._release_running_agent_state = MagicMock()
-    runner._clear_session_boundary_security_state = MagicMock()
+    runner._clear_session_boundary_security_state = AsyncMock()
     runner._evict_cached_agent = MagicMock()
     runner._queue_depth = MagicMock(return_value=0)
     titles = {entry.session_id: entry.display_name for entry in entries}

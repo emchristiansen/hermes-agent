@@ -1,5 +1,7 @@
 """SessionDB write phases: local mutex patience and post-commit maintenance."""
 from contextlib import contextmanager
+import asyncio
+import weakref
 import logging
 import sqlite3
 import sys
@@ -65,6 +67,20 @@ def describe_site(site) -> str:
     return " -> ".join(parts) or "?"
 
 
+class GatewayLoopWrite(AssertionError):
+    """A gateway test attempted synchronous state persistence on its event loop."""
+
+
+_gateway_thread = threading.local()
+_gateway_loop_violations: list[str] = []
+
+
+def register_gateway_loop(loop):
+    from .guard import _in_test_context
+    if _in_test_context():
+        _gateway_thread.loop = weakref.ref(loop)
+
+
 class WriterMutexReentered(RuntimeError):
     """The thread that holds the writer mutex asked for it again: a programming error that would
     otherwise wait forever on itself. Raised at once; it is not contention and never retried."""
@@ -99,7 +115,7 @@ def track_writer_mutex(lock, *, db=None, site=None):
 
 
 @contextmanager
-def writer_mutex_until(lock, deadline, *, db=None, site=None):
+def writer_mutex_until(lock, deadline, *, db=None, site=None, reading=False):
     """Take the writer mutex, waiting until ``deadline`` (``math.inf``: until it is free).
 
     A finite deadline is an observation's or a lease renewal's budget: it refuses with
@@ -108,6 +124,16 @@ def writer_mutex_until(lock, deadline, *, db=None, site=None):
     With ``db``, the holder (thread name, write callback, acquire time) is recorded on
     ``db._writer_owner`` while held, so a waiter can name it. Only code locations are
     recorded: no SQL, parameters or frame locals."""
+    registered = getattr(_gateway_thread, "loop", None)
+    if not reading and registered is not None and (loop := registered()) is not None and loop.is_running():
+        try:
+            running = asyncio.get_running_loop()
+        except RuntimeError:
+            running = None
+        if running is loop:
+            message = f"synchronous state.db write on gateway loop from {describe_site(site)}"
+            _gateway_loop_violations.append(message)
+            raise GatewayLoopWrite(message)
     if db is not None:
         refuse_reentry(db, site)
     if not lock.acquire(blocking=False):
@@ -167,7 +193,7 @@ def _log_writer_wait(db, waiter_site, waited_s) -> None:
     and who holds the mutex. Not rate-limited across waiters: each waiter's line is its own progress."""
     owner = getattr(db, "_writer_owner", None)
     if owner is None:
-        holder = "an untracked holder (a read served on the writer connection, a checkpoint or maintenance)"
+        holder = "an untracked holder (a checkpoint or maintenance)"
     else:
         name, site, since = owner
         holder = f"thread {name!r} in {describe_site(site)} (held for {time.monotonic() - since:.1f}s)"
@@ -189,7 +215,7 @@ def _log_writer_owner(db, waiter_site) -> None:
         _owner_logged_at[key] = now
     owner = getattr(db, "_writer_owner", None)
     if owner is None:
-        holder = "an untracked holder (a read served on the writer connection, a checkpoint or maintenance)"
+        holder = "an untracked holder (a checkpoint or maintenance)"
     else:
         name, site, since = owner
         holder = f"thread {name!r} in {describe_site(site)} (held for {now - since:.1f}s)"

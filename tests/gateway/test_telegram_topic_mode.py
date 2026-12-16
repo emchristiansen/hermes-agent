@@ -160,7 +160,7 @@ def _make_runner(session_db=None):
     }
     runner._release_running_agent_state = MagicMock()
     runner._evict_cached_agent = MagicMock()
-    runner._clear_session_boundary_security_state = MagicMock()
+    runner._clear_session_boundary_security_state = AsyncMock()
     runner._set_session_reasoning_override = MagicMock()
     runner._format_session_info = MagicMock(return_value="")
     return runner

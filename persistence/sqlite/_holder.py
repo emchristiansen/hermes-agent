@@ -785,7 +785,7 @@ class StoreHolder:
             patience = _LOOP_READ_PATIENCE_S
         deadline = time.monotonic() + patience
         with writer_mutex_until(self._lock, deadline,
-                                db=self, site="StoreHolder._read_ctx"):
+                                db=self, site="StoreHolder._read_ctx", reading=True):
             if self._conn is None:  # close() raced a still-unwinding reader
                 if not reopen:
                     raise sqlite3.ProgrammingError(f"SessionDB for {self.db_path} is closed")

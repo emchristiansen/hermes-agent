@@ -44,7 +44,7 @@ async def _admit_local_delivery(authority, chat_id, text, metadata):
     from gateway.config import Platform
     from gateway.session_authorities import owner_scope
     from gateway.session_automation import admit_route_wake
-    from gateway.session_local_recovery import local_adapter_map, restore_local_session
+    from gateway.session_local_recovery import local_adapter_map, restore_local_session_async
     from gateway.session_route_recovery import mountable, restore_routed_session
     with owner_scope(authority):
         live = authority.sessions.get(chat_id)
@@ -53,7 +53,7 @@ async def _admit_local_delivery(authority, chat_id, text, metadata):
             # not mounted (a restart): it mounts off the chat, or on it when the chat names it again.
             restore_routed_session(authority, chat_id)
         elif live is None or live.source is None or live.source.platform == Platform.LOCAL:
-            restore_local_session(authority, chat_id)  # a chat closed before this fire, as for completions
+            await restore_local_session_async(authority, chat_id)  # a chat closed before this fire, as for completions
         source = authority.sessions[chat_id].source
         # Off the chat its app viewers take it (as a note); back on the chat (its /resume) it is that
         # conversation's own turn there.

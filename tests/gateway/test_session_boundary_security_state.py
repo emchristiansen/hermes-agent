@@ -1,5 +1,6 @@
 """Regression tests for approval-state cleanup on session boundaries."""
 
+import asyncio
 from datetime import datetime
 from unittest.mock import AsyncMock, MagicMock
 
@@ -150,7 +151,7 @@ def test_clear_session_boundary_security_state_is_scoped():
     slash_confirm_mod.register(session_key, "confirm-target", "reload-mcp", _target_handler)
     slash_confirm_mod.register(other_key, "confirm-other", "reload-mcp", _other_handler)
 
-    runner._clear_session_boundary_security_state(session_key)
+    asyncio.run(runner._clear_session_boundary_security_state(session_key))
 
     # Target session cleared
     assert is_approved(session_key, "recursive delete") is False
@@ -168,7 +169,7 @@ def test_clear_session_boundary_security_state_is_scoped():
     assert slash_confirm_mod.get_pending(other_key) is not None
 
     # Empty session_key is a no-op
-    runner._clear_session_boundary_security_state("")
+    asyncio.run(runner._clear_session_boundary_security_state(""))
     assert is_approved(other_key, "recursive delete") is True
     assert runner._session_state(other_key).persistent.update_prompt_pending
     assert other_key in runner._pending_skills_reload_notes
@@ -190,7 +191,7 @@ def test_clear_session_boundary_security_state_wakes_blocked_approvals():
     approval_mod._gateway_queues[session_key] = [target_entry]
     approval_mod._gateway_queues[other_key] = [other_entry]
 
-    runner._clear_session_boundary_security_state(session_key)
+    asyncio.run(runner._clear_session_boundary_security_state(session_key))
 
     assert target_entry.event.is_set()
     # Withdrawn, not denied: the waiter renders outcome="cancelled" rather than a user deny.

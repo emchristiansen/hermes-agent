@@ -46,7 +46,7 @@ def test_model_commit_republishes_session_info(monkeypatch):
     monkeypatch.setattr(session_local, "publish_local_policy", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(session_local, "local_session_info", lambda *_args: {"model": "switched"})
 
-    _project_committed(authority, SessionRef("profile", "session"), "model", {})
+    asyncio.run(_project_committed(authority, SessionRef("profile", "session"), "model", {}))
 
     assert published == [("session", {"model": "switched"}, "session.info")]
 

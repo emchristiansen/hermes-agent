@@ -1,4 +1,5 @@
 """A settled API admission row keeps only what exact-retry projections read."""
+import asyncio
 import base64
 import json
 import os
@@ -46,7 +47,7 @@ def test_settled_api_rows_drop_what_no_terminal_reader_needs(api, owner, case, r
     owner.persistence.admissions.settle(epoch=owner.epoch, admission_id=row['admission_id'],
                                         generation=started.generation, outcome='completed')
     if sweep:
-        recover_api_turns(api)
+        asyncio.run(recover_api_turns(api))
     else:
         compact_settled_api_payloads(authority_persistence(owner), row['admission_id'])
     assert check(_stored(owner, row['admission_id'])), _stored(owner, row['admission_id'])

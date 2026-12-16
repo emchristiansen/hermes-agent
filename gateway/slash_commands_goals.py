@@ -3,6 +3,7 @@ Bound onto ``GatewayRunner`` through ``GatewaySlashCommandsMixin``."""
 
 from __future__ import annotations
 
+import asyncio
 import logging
 
 from agent.i18n import t
@@ -131,16 +132,16 @@ class GatewayGoalCommandsMixin:
         if not args or lower == "status":
             return mgr.status_line()
         if lower == "pause":
-            state = mgr.pause()
+            state = await asyncio.to_thread(mgr.pause)
             return t("gateway.heartbeat.paused", prompt=state.prompt) if state else t("gateway.heartbeat.none_set")
         if lower == "resume":
-            state = mgr.resume()
+            state = await asyncio.to_thread(mgr.resume)
             if state is None:
                 return t("gateway.heartbeat.no_resume")
             _watch()
             return t("gateway.heartbeat.resumed", interval=format_interval(state.interval_seconds), prompt=state.prompt)
         if lower in {"clear", "stop", "off"}:
-            had = mgr.clear()
+            had = await asyncio.to_thread(mgr.clear)
             if quick_key:
                 self._unregister_heartbeat_watch(quick_key)
             return t("gateway.heartbeat.cleared") if had else t("gateway.heartbeat.none_set")
@@ -160,7 +161,7 @@ class GatewayGoalCommandsMixin:
             return t("gateway.heartbeat.interval_too_small", min_seconds=MIN_INTERVAL_SECONDS)
         if not prompt.strip():
             return t("gateway.heartbeat.prompt_required")
-        state, err = _mgr_call(t("gateway.heartbeat.invalid_prefix"), mgr.set, prompt, interval, errors=(ValueError,))
+        state, err = await asyncio.to_thread(_mgr_call, t("gateway.heartbeat.invalid_prefix"), mgr.set, prompt, interval, errors=(ValueError,))
         if err:
             return err
         _watch()
@@ -290,18 +291,18 @@ class GatewayGoalCommandsMixin:
                 idx = int(rest.split()[0])
             except ValueError:
                 return t("gateway.subgoal.remove_not_int")
-            removed, err = _mgr_call(
+            removed, err = await asyncio.to_thread(_mgr_call,
                 "/subgoal remove", mgr.remove_subgoal, idx, errors=(IndexError, RuntimeError)
             )
             return err or t("gateway.subgoal.removed", index=idx, text=removed)
         if verb == "clear":
-            prev, err = _mgr_call("/subgoal clear", mgr.clear_subgoals, errors=(RuntimeError,))
+            prev, err = await asyncio.to_thread(_mgr_call, "/subgoal clear", mgr.clear_subgoals, errors=(RuntimeError,))
             if err:
                 return err
             if not prev:
                 return t("gateway.subgoal.none_to_clear")
             return t("gateway.subgoal.cleared_one" if prev == 1 else "gateway.subgoal.cleared_other", count=prev)
-        text, err = _mgr_call("/subgoal", mgr.add_subgoal, args)
+        text, err = await asyncio.to_thread(_mgr_call, "/subgoal", mgr.add_subgoal, args)
         if err:
             return err
         idx = len(mgr.state.subgoals) if mgr.state else 0
@@ -341,7 +342,7 @@ class GatewayGoalCommandsMixin:
                 route = {k: v for k, v in route.items() if v}
         except Exception:
             route = {}
-        result = dispatch_loop_command(mgr, (event.get_command_args() or "").strip(), route=route)
+        result = await asyncio.to_thread(dispatch_loop_command, mgr, (event.get_command_args() or "").strip(), route=route)
         output = result.get("output") or ""
         if result.get("created") and _quiet_bool(lambda: goal_blocks_loop_tick(mgr.session_id)):
             output += t("gateway.loop.goal_defers_note")
