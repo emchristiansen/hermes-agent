@@ -447,3 +447,88 @@ async def test_a_live_mount_detaches_when_its_lane_publishes_another_conversatio
     cold.authority.authorize(writer, _ref('unrouted'), 'session:submit')
     assert cold.authority.sessions['unrouted'].route == 'agent:main:detached:unrouted'
     cold.authority.authorize(writer, _ref(fresh.session_id), 'session:submit')
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('retire', [False, True])
+async def test_cold_resolve_waits_for_writer_while_loop_releases_it(tmp_path, monkeypatch, retire):
+    import asyncio
+    import math
+    import threading
+    import time
+
+    from persistence.core.errors import AuthorityRefusal
+    from persistence.sqlite import _holder
+
+    def use_delete(conn, *, db_label):
+        return conn.execute("PRAGMA journal_mode=DELETE").fetchone()[0]
+
+    monkeypatch.setattr(_holder, 'apply_wal_with_fallback', use_delete)
+    _seed(tmp_path, 'lane-a', _source())
+    cold = await _cold(tmp_path)
+    db = raw_holder(cold.authority.persistence)
+    assert db._read_one('PRAGMA journal_mode')[0] == 'delete'
+    loop = asyncio.get_running_loop()
+    entered = asyncio.Event()
+    release = threading.Event()
+    deadlines = []
+    mutex = _holder.writer_mutex_until
+
+    def release_on_loop():
+        if retire:
+            cold.authority.retired = True
+        release.set()
+
+    def observe(lock, deadline, **kwargs):
+        if lock is db._lock and kwargs.get('site') == 'StoreHolder._read_ctx':
+            deadlines.append(deadline)
+            loop.call_soon_threadsafe(release_on_loop)
+        return mutex(lock, deadline, **kwargs)
+
+    def hold(conn):
+        loop.call_soon_threadsafe(entered.set)
+        return release.wait(60)
+
+    writer = asyncio.create_task(asyncio.to_thread(db._execute_write, hold))
+    try:
+        await asyncio.wait_for(entered.wait(), 60)
+        monkeypatch.setattr(_holder, 'writer_mutex_until', observe)
+        started = time.monotonic()
+        if retire:
+            with pytest.raises(AuthorityRefusal, match='runtime_retired'):
+                await cold.authority.resolve(cold.actor, _ref('lane-a'))
+            assert 'lane-a' not in cold.authority.sessions
+        else:
+            handle = await cold.authority.resolve(cold.actor, _ref('lane-a'))
+            assert handle.ref == _ref('lane-a')
+        assert await writer
+        assert deadlines and all(math.isfinite(d) and d >= started + 60 for d in deadlines)
+    finally:
+        release.set()
+        await writer
+
+
+@pytest.mark.asyncio
+async def test_route_replaced_during_source_resolution_cannot_mount_attached(tmp_path, monkeypatch):
+    from dataclasses import replace
+
+    route = _seed(tmp_path, 'old', _source())
+    cold = await _cold(tmp_path)
+    runner = cold.authority.runner
+    restore = runner._restored_source
+    replaced = []
+
+    def reset_before_publication(entry):
+        source = restore(entry)
+        if not replaced and cold.store._lock.acquire(blocking=False):
+            try:
+                cold.store._entries[route] = replace(entry, session_id='new')
+                replaced.append(route)
+            finally:
+                cold.store._lock.release()
+        return source
+
+    monkeypatch.setattr(runner, '_restored_source', reset_before_publication)
+    await cold.authority.authorize_async(cold.actor, _ref('old'), 'session:read')
+    live = cold.authority.sessions['old']
+    assert live.detached if replaced else live.route == route

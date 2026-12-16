@@ -61,12 +61,12 @@ async def resolve_titled_session_async(authority, actor, name, *, missing_ok=Fal
     sid, moved = await asyncio.to_thread(_titled_target, authority, name, missing_ok)
     with _hide_foreign_title():
         if moved is not None:
-            authority.authorize(actor, moved, 'session:read')
+            await authority.authorize_async(actor, moved, 'session:read')
             return moved
         return await resolve_local_target_async(authority, actor, sid) if sid is not None else None
 
 
-def resolve_latest_session(authority, actor, family, workspace=None):
+async def resolve_latest_session(authority, actor, family, workspace=None):
     """The most recently active session of a surface family (``cli`` = classic CLI incl. its finite
     one-shot runs, ``tui``), scoped to ``workspace`` (git root / cwd) first and then global: the
     classic ``hermes -c`` / ``--resume latest`` rule (``hermes_cli.main._resolve_last_session``),
@@ -76,7 +76,7 @@ def resolve_latest_session(authority, actor, family, workspace=None):
     families = {'cli': sorted(CLI_FAMILY_SOURCES), 'tui': ['tui']}
     if family not in families or (workspace is not None and (not isinstance(workspace, str) or not workspace)):
         raise AuthorityRefusal('invalid_params')
-    from gateway.session_local_migration import resolve_local_target
+    from gateway.session_local_migration import resolve_local_target_async
     from gateway.session_persistence import authority_persistence
     from persistence.conversation.sessions import SessionWindow
     store = authority_persistence(authority)
@@ -86,11 +86,12 @@ def resolve_latest_session(authority, actor, family, workspace=None):
         # A launch stub (the CLI crashed or a resume failed before the first turn) is the newest row
         # and carries the surface from its insert. It has no messages and no admission, so it is never
         # "latest"; a session whose first prompt is admitted but not yet written still is.
-        for row in store.sessions.search_sessions(sources=sources, local_created_sources=[family], window=SessionWindow(limit=50),
-                                                  workspace_key=scope, skip_launch_stubs=True):
-            tip = store.lineage.tip(row.session.session_id)
+        for row in await asyncio.to_thread(
+                store.sessions.search_sessions, sources=sources, local_created_sources=[family],
+                window=SessionWindow(limit=50), workspace_key=scope, skip_launch_stubs=True):
+            tip = await asyncio.to_thread(store.lineage.tip, row.session.session_id)
             try:
-                return resolve_local_target(authority, actor, tip)
+                return await resolve_local_target_async(authority, actor, tip)
             except AuthorityRefusal as exc:
                 if exc.reason not in {'permission_denied', 'not_found', 'profile_mismatch'}:
                     raise

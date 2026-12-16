@@ -156,7 +156,8 @@ class SQLiteCoordinationRepository(DeliveryObligationVerbs, SubagentLedgerVerbs)
         conn, done = _setup_done.get(holder, (None, set()))
         if conn is holder._conn and step in done:
             return
-        deadline = time.monotonic() + LEDGER_PATIENCE_S
+        started = time.monotonic()
+        deadline = started + LEDGER_PATIENCE_S
         # Both locks are taken against the ledgers' lock wait, as every write takes the writer lock: a long write
         # elsewhere refuses the setup with ``StoreContention`` instead of holding every ledger verb behind it.
         if not _setup_lock.acquire(timeout=max(0.0, deadline - time.monotonic())):
@@ -177,7 +178,7 @@ class SQLiteCoordinationRepository(DeliveryObligationVerbs, SubagentLedgerVerbs)
                             done.add(step)
                     return
                 except StoreContention:
-                    if not holder._sleep_before_write_retry(deadline, LEDGER_PATIENCE_S):
+                    if not holder._sleep_before_write_retry(started, deadline):
                         raise
         finally:
             _setup_lock.release()

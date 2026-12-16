@@ -86,7 +86,12 @@ async def run(params, board_db):
         # A restart also surfaces as a refused or reset dial, a failed handshake, or an answer
         # that never came.
         except (GatewayClientError, WebSocketException, OSError, TimeoutError) as exc:
-            if not restartable(exc):
+            if _owner_store_busy(exc):
+                # The owner answered: its write waited out a budget and wrote nothing. That is the
+                # host's condition, not the card's, and asking again is safe (``kanban.run`` is
+                # idempotent per attempt), so it counts as an answer and is asked again.
+                claim.answered = time.monotonic()
+            elif not restartable(exc):
                 raise
             if claim.silent_for() >= OWNER_WAIT_S:
                 if (not connected and isinstance(exc, GatewayUnavailableError)
@@ -105,6 +110,15 @@ async def run(params, board_db):
         # Jittered (1-2 s first, up to 16 s): workers of one dead owner do not all redial, and so
         # start a replacement, in the same instant.
         await asyncio.sleep(jittered_backoff(failures, base_delay=1.0, max_delay=8.0, jitter_ratio=1.0))
+
+
+def _owner_store_busy(exc):
+    """The owner's ``storage_unavailable`` refusal for writer contention (``error.data.cause`` is
+    ``locked``: nothing was written). Any other ``storage_unavailable`` (a missing receipt, a
+    damaged store) stays final."""
+    from hermes_cli.gateway_client import GatewayRPCError
+    return (isinstance(exc, GatewayRPCError) and str(exc) == 'storage_unavailable'
+            and exc.data.get('cause') == 'locked')
 
 
 def _owner_restart_grace(owner, params, board_db):

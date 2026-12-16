@@ -30,13 +30,17 @@ def _reader(authority, actor, sid):
 
 
 def mount_history(authority, actor, sid):
+    return can_mount_history(authority, actor, sid) and publish_history(authority, sid)
+
+
+def can_mount_history(authority, actor, sid):
     """Mount *sid* read-only for its owner; False when another loader owns it or the actor may not."""
     from gateway.session_persistence import authority_persistence
     from persistence.authority.vocabulary import LEGACY_LOCAL_SOURCES
     from persistence_assembly import store_owner_name
     store = authority_persistence(authority)
     row = store.sessions.get(sid)
-    if (row.source in LEGACY_LOCAL_SOURCES | {'local'}
+    if (row is None or row.source in LEGACY_LOCAL_SOURCES | {'local'}
             or row.profile_name not in (None, '', store_owner_name(store.scope.profile_dir) or 'default')
             or not _reader(authority, actor, sid)):
         return False
@@ -45,6 +49,10 @@ def mount_history(authority, actor, sid):
             return False  # restore_api_session's
     except ValueError:
         return False  # a stored binding that does not decode is still restore_api_session's
+    return True
+
+
+def publish_history(authority, sid):
     authority._require_admission_open()
     from gateway.session_authority import LiveSession
     authority.sessions.setdefault(sid, LiveSession(None, _ROUTE_PREFIX + sid))

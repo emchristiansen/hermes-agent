@@ -69,7 +69,7 @@ async def _handle(connection, method, _ref, params):
     authority = connection.authority
     ref = SessionRef(authority.profile_id, request.owner.session_id)
     # Capability before existence, as every authority verb: a refused caller learns nothing about the id.
-    authorize(connection, ref, params, 'session:read' if method == 'connectors.operation.status' else 'session:control')
+    await authorize(connection, ref, params, 'session:read' if method == 'connectors.operation.status' else 'session:control')
     if ref.session_id not in authority.sessions:
         raise AuthorityRefusal('not_found')
     route = authority.sessions[ref.session_id].route

@@ -11,6 +11,7 @@ import contextvars
 from concurrent.futures import ThreadPoolExecutor
 import json
 import logging
+import math
 import os
 from pathlib import Path
 import queue
@@ -106,14 +107,25 @@ def receipt_budget_s():
     The owner answers ``worker.persist`` only after its receipt transaction, which may itself wait
     ``StoreHolder._TRANSCRIPT_WRITE_PATIENCE_S`` for the write lock (``apply_worker_receipt``). A budget
     inside that window abandons receipts the owner goes on to commit: the lost ACK becomes a sticky
-    ``worker_receipt_timeout`` and interrupts the turn even though every write landed.
+    ``worker_receipt_timeout`` and interrupts the turn even though every write landed. That patience is
+    ``math.inf`` (a receipt write never fails on a timer), so this is too: the call waits for the reply
+    or for the observed close of the link.
     """
     # The patience moved with the legacy store's SessionDB to the SQLite holder (upstream v0.23.5).
     from persistence.sqlite._holder import StoreHolder
     return StoreHolder._TRANSCRIPT_WRITE_PATIENCE_S + _OWNER_DISPATCH_MARGIN_S
 
 
-# One dial's WebSocket upgrade deadline. A failed dial is retried within ``receipt_budget_s``.
+# How long a worker redials an owner it cannot reach before anything is sent; past it the call fails
+# with nothing sent and the write stays in the worker's journal for the next owner to adopt (no loss).
+# Provenance: 120 s is the value this wait had through 2026-12-07, when it was ``receipt_budget_s()``
+# (transcript patience 60 s + ``_OWNER_DISPATCH_MARGIN_S``); the inference engineer split it out that day
+# when the receipt wait became unbounded, so an owner that is down still hands its worker's writes to
+# the journal instead of holding the worker for ever. It is about an owner restart's length: reconsider
+# against measured gateway restart times (journal: stop to ready) before changing it.
+OWNER_DIAL_PATIENCE_S = 120.0
+
+# One dial's WebSocket upgrade deadline. A failed dial is retried within ``OWNER_DIAL_PATIENCE_S``.
 _OPEN_TIMEOUT_S = 5.0
 
 
@@ -158,7 +170,9 @@ class _OwnerLink:
 
     def receive(self, timeout):
         try:
-            reply = self.replies.get(timeout=timeout)
+            # An infinite budget (the owner's writes never fail on a timer) waits for the reply or the
+            # observed close; queue.get cannot take math.inf itself.
+            reply = self.replies.get(timeout=None if math.isinf(timeout) else timeout)
         except queue.Empty:
             raise TimeoutError('worker_receipt_timeout') from None
         if isinstance(reply, BaseException):
@@ -212,8 +226,8 @@ class WorkerRPC:
 
     def _dial(self):
         """``_connection``, redialed while the owner stays unreached. Nothing has been sent, so a
-        redial repeats no request; the patience matches a sent call's wait for its reply."""
-        deadline, pause = time.monotonic() + receipt_budget_s(), 0.25
+        redial repeats no request; past ``OWNER_DIAL_PATIENCE_S`` the call fails unsent and is journalled."""
+        deadline, pause = time.monotonic() + OWNER_DIAL_PATIENCE_S, 0.25
         while True:
             try:
                 return self._connection()

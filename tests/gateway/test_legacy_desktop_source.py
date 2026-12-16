@@ -81,7 +81,8 @@ def test_a_login_labelled_desktop_row_belongs_to_that_login_only(tmp_path):
         _authorize(store, alice, 'oidc-row')
 
 
-def test_a_served_login_controls_its_own_stamped_chat_over_http(tmp_path):
+@pytest.mark.asyncio
+async def test_a_served_login_controls_its_own_stamped_chat_over_http(tmp_path):
     """#143547 DB-15: a remote Desktop signed in as ``basic:alice`` archives, pins and renames the
     chats it created over plain HTTP (transport ``http``, no native ticket). The claim gate refused
     every non-native transport before ``authorize_history`` could read the login stamp."""
@@ -99,15 +100,15 @@ def test_a_served_login_controls_its_own_stamped_chat_over_http(tmp_path):
     alice, bob, host = (SessionActor(subject, str(tmp_path), caps, 'http')
                         for subject in (_login('alice'), _login('bob'), 'uid:1'))
 
-    def control(actor, sid):
+    async def control(actor, sid):
         params = {'session_id': sid, 'request_id': 'r-' + sid, 'operation': 'archive'}
-        return _authorize_control(authority, actor, SessionRef(str(tmp_path), sid), params)
+        return await _authorize_control(authority, actor, SessionRef(str(tmp_path), sid), params)
 
-    assert control(alice, 'alice-row') is True
+    assert await control(alice, 'alice-row') is True
     for stranger, sid in ((bob, 'alice-row'), (host, 'alice-row'), (alice, 'unstamped'),
                           (alice, 'alice-other-profile')):
         with pytest.raises(AuthorityRefusal, match='permission_denied'):
-            control(stranger, sid)
+            await control(stranger, sid)
 
 
 @pytest.mark.asyncio

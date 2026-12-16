@@ -38,8 +38,8 @@ async def test_session_resume_still_remaps_legacy_cli_source(monkeypatch):
     resolved = []
 
     monkeypatch.setattr(
-        'gateway.session_local_migration.resolve_local_target',
-        lambda authority, actor, sid: resolved.append(sid) or owner_ref)
+        'gateway.session_local_migration.resolve_local_target_async',
+        AsyncMock(side_effect=lambda authority, actor, sid: resolved.append(sid) or owner_ref))
 
     authority = SimpleNamespace(
         profile_id='fixture',
@@ -53,7 +53,7 @@ async def test_session_resume_still_remaps_legacy_cli_source(monkeypatch):
         ),
         sessions={owner_id: SimpleNamespace(source=SimpleNamespace(platform=None), route=f'agent:main:cli:dm:{owner_id}',
                                             event_stream=SessionEvents())},
-        authorize=lambda *a, **k: None,
+        authorize_async=AsyncMock(return_value=None),
         attach=AsyncMock(return_value=_attach_snapshot(owner_ref)),
     )
     connection = AuthorityConnection(
