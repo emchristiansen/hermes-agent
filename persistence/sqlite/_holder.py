@@ -773,8 +773,14 @@ class StoreHolder:
         if pooled_only:
             yield None
             return
-        # Match ordinary writer patience when the read pool falls back to the writer.
-        with writer_mutex_until(self._lock, time.monotonic() + self._WRITE_PATIENCE_S,
+        # A fallback reader shares the reader budget, even when writes wait indefinitely.
+        # A loop callback must try without waiting since the writer may need that loop to progress.
+        deadline = time.monotonic()
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            deadline += _READ_PERMIT_PATIENCE_S
+        with writer_mutex_until(self._lock, deadline,
                                 db=self, site="StoreHolder._read_ctx", reading=True):
             if self._conn is None:  # close() raced a still-unwinding reader
                 if not reopen:
