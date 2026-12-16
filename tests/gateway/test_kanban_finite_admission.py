@@ -56,6 +56,7 @@ def test_kanban_submission_enters_single_query_approval_context(tmp_path, monkey
 
     authority = SimpleNamespace(profile_id=str(tmp_path), submit=submit,
                                 persistence=SimpleNamespace(scope=profile_scope(home=tmp_path),
+                                                            bindings=SimpleNamespace(receipt=lambda sid: SimpleNamespace(current_target=sid)),
                                                             sessions=SimpleNamespace(get=lambda sid: None)))
     actor = SessionActor('owner', str(tmp_path), frozenset({'session:create'}), 'transport')
     connection = SimpleNamespace(authority=authority, actor=actor, native_owner=True, resume=resume)
