@@ -12,6 +12,7 @@ import logging
 import threading
 import time
 from collections import Counter
+from functools import partial
 from typing import Any, Callable, Dict, Optional
 
 from gateway.run_auto_resume import GatewayAutoResumeMixin
@@ -80,6 +81,16 @@ class GatewaySessionWatchersMixin(GatewayAutoResumeMixin):
             self._sweep_agent_cache_under_pressure()
         except Exception as e:
             logger.debug("Agent cache pressure sweep failed: %s", e)
+        # The board may end an attempt after the admission settles.
+        from gateway.session_authorities import serving_authorities
+        from gateway.session_runtime_workers import tracked_write
+        from persistence.core.errors import STORE_FAILURES
+        for authority in serving_authorities(self):
+            try:
+                await tracked_write(authority, partial(authority.persistence.bindings.retire_kanban_receipts,
+                                                       epoch=authority.epoch, session_id=None))
+            except STORE_FAILURES:
+                logger.warning("Kanban receipt maintenance failed for %s", authority.profile_id, exc_info=True)
         # Prune stale SessionStore entries: the dict + sessions.json otherwise grow unbounded.
         prune_ts = getattr(self, "_last_session_store_prune_ts", 0.0)  # tests may omit
         if time.time() - prune_ts > _SESSION_STORE_PRUNE_INTERVAL:

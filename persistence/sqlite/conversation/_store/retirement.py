@@ -150,7 +150,8 @@ def _local_conversations(conn):
     Malformed receipts name nothing."""
     from persistence.sqlite.conversation._store.local import POLICY_PREFIX
     members, derived = {}, set()
-    for (raw,) in conn.execute('SELECT value FROM state_meta WHERE key GLOB ?', (POLICY_PREFIX + '*',)):
+    for (raw,) in conn.execute("SELECT value FROM state_meta WHERE key GLOB ? UNION ALL SELECT value FROM kanban_closed_bindings "
+                               "WHERE json_array_length(value, '$.lineage') > 1", (POLICY_PREFIX + '*',)):
         try:
             receipt = json.loads(raw)
         except (TypeError, ValueError):

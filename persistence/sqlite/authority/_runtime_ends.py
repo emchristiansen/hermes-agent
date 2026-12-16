@@ -83,6 +83,9 @@ def _persist_close(holder, *, epoch, session_id, record):
         _epoch(conn, epoch)
         conn.execute('INSERT INTO state_meta(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value',
                      (CLOSE_PREFIX + session_id, record))
+        conn.execute('INSERT INTO state_meta(key,value) SELECT key,value FROM kanban_closed_bindings WHERE session_id=?',
+                     (session_id,))
+        conn.execute('DELETE FROM kanban_closed_bindings WHERE session_id=?', (session_id,))
     holder._execute_write(write)
 
 

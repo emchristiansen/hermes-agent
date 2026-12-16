@@ -243,6 +243,10 @@ class InMemorySessionBindingRepository(ApiBindingVerbs, LineageWriteVerbs):
     def __init__(self, backend: InMemoryBackend) -> None:
         self._backend = backend
 
+    def retire_kanban_receipts(self, *, epoch: int, session_id: str | None) -> None:
+        # The reference store has no external Kanban board to attest an ended attempt.
+        return None
+
     def _state(self) -> AuthorityState:
         return authority_state(self._backend, self._backend.scope)
 

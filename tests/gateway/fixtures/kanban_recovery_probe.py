@@ -189,7 +189,7 @@ def main():
                     assert (answer['receipt']['status'], answer['receipt']['outcome']) == ('terminal', 'interrupted'), answer
                     assert answer['session_id'] == first['target_session_id']
                     with closing(sqlite3.connect((owner / 'state.db').as_uri() + '?mode=ro', uri=True)) as db:
-                        frozen = json.loads(db.execute('SELECT value FROM state_meta WHERE key=?',
+                        frozen = json.loads(db.execute('SELECT value FROM local_binding_records WHERE key=?',
                             ('gateway.local_policy.v1:' + first['target_session_id'],)).fetchone()[0])
                         assert frozen['policy']['model'] == 'frozen-model', frozen
                         private = json.loads(frozen['policy']['kanban_json'])

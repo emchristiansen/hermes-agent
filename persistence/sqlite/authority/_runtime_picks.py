@@ -16,10 +16,11 @@ def local_snapshot(holder, conn, session_id):
     from ..conversation._store.local import POLICY_PREFIX
     from ..conversation._store.local_lineage import validate_local_lineage
     from ._runtime_guards import require_target_advanceable
-    row = conn.execute('SELECT value FROM state_meta WHERE key=?', (POLICY_PREFIX + session_id,)).fetchone()
+    row = conn.execute('SELECT value FROM local_binding_records WHERE key=?', (POLICY_PREFIX + session_id,)).fetchone()
     if row is None:
         raise AuthorityRefusal('runtime_coordination_required')
-    saved = json.loads(row[0])
+    from .kanban_receipts import hydrated
+    saved = hydrated(conn, json.loads(row[0]))
     target = validate_local_lineage(conn, saved)
     require_target_advanceable(holder, conn, list({session_id, target}))
     revision = conn.execute('SELECT runtime_revision FROM sessions WHERE id=?', (target,)).fetchone()[0]
@@ -40,8 +41,11 @@ def _commit_policy(holder, conn, session_id, prepared):
     from ..conversation._store.local import POLICY_PREFIX
     snapshot = validate_prepared(holder, conn, session_id, prepared)
     saved = snapshot['receipt']
+    from .kanban_receipts import packed, store_snapshot
     saved['policy'] = prepared['policy']
-    conn.execute('UPDATE state_meta SET value=? WHERE key=?', (_json(saved), POLICY_PREFIX + session_id))
+    saved, snapshot_body = packed(saved)
+    store_snapshot(conn, session_id, snapshot_body)
+    conn.execute('UPDATE local_binding_records SET value=? WHERE key=?', (_json(saved), POLICY_PREFIX + session_id))
     conn.execute('UPDATE sessions SET runtime_generation=runtime_generation+1 WHERE id=?', (session_id,))
     generation = conn.execute('SELECT runtime_generation FROM sessions WHERE id=?', (session_id,)).fetchone()[0]
     return snapshot, generation
@@ -136,7 +140,7 @@ def picks_on(conn, session_id, before=None):
         "AND json_extract(value, '$.result.operation') IN ('model', 'reasoning', 'workspace') "
         "AND COALESCE(json_extract(value, '$.result.status'), '') != 'deferred' "
         "AND json_extract(value, '$.result.session_id')=?" + bound, (session_id, *(() if before is None else (before,))))}
-    saved = conn.execute('SELECT value FROM state_meta WHERE key=?', (POLICY_PREFIX + session_id,)).fetchone()
+    saved = conn.execute('SELECT value FROM local_binding_records WHERE key=?', (POLICY_PREFIX + session_id,)).fetchone()
     if saved is None:
         return picked
     if 'picks' in (receipt := json.loads(saved[0])):

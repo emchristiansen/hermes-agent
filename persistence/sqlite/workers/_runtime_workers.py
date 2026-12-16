@@ -15,7 +15,7 @@ def runtime_lineage(conn, session_id):
     targets = {session_id, local_physical_target(conn, session_id)}
     row = conn.execute('SELECT chat_id FROM sessions WHERE id=?', (session_id,)).fetchone()
     if row and row['chat_id']:
-        saved = conn.execute('SELECT value FROM state_meta WHERE key=?', (POLICY_PREFIX + row['chat_id'],)).fetchone()
+        saved = conn.execute('SELECT value FROM local_binding_records WHERE key=?', (POLICY_PREFIX + row['chat_id'],)).fetchone()
         if saved is not None and session_id in json.loads(saved[0]).get('lineage', [row['chat_id']]):
             targets.update({row['chat_id'], local_physical_target(conn, row['chat_id'])})
     frontier = list(targets)

@@ -336,7 +336,7 @@ def session_current_segments(holder: StoreHolder, session_ids: Iterable[str]) ->
     SQL), else the compression tip of a row compression ended. Ids with no session row are absent."""
     with holder._read_ctx() as conn:
         rows = conn.execute(
-            "SELECT s.id, s.end_reason, (SELECT json_extract(m.value, '$.entry.session_id') FROM state_meta m "
+            "SELECT s.id, s.end_reason, (SELECT json_extract(m.value, '$.entry.session_id') FROM local_binding_records m "
             "WHERE m.key = ? || s.id AND json_valid(m.value)) AS entry FROM sessions s "
             "WHERE s.id IN (SELECT value FROM json_each(?))", (POLICY_PREFIX, _ids(session_ids))).fetchall()
         # Only a row compression ended has a tip past itself: walked on this one connection.

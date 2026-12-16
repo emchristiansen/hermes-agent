@@ -72,6 +72,10 @@ def failing_after_first_write(holder: Any) -> Iterator[None]:
 def assert_one_write(store: Any, call: Callable[[], Any]) -> None:
     """``call`` is one write transaction: a failure after its first mutating statement leaves every table as it
     was, and the call itself opens exactly one write and no read."""
+    assert_transactions(store, call, {"write": 1, "read": 0})
+
+
+def assert_transactions(store, call, expected):
     holder = store.holder()
     before = dump(store.store_path)
     with failing_after_first_write(holder), pytest.raises(InjectedFailure):
@@ -79,7 +83,7 @@ def assert_one_write(store: Any, call: Callable[[], Any]) -> None:
     assert dump(store.store_path) == before
     with counted_transactions(holder) as counts:
         assert outcome(call)[0] == "ok"
-    assert counts == {"write": 1, "read": 0}
+    assert counts == expected
 
 
 def build_seed(store: Any, seed: Callable[[Any], Any]) -> None:

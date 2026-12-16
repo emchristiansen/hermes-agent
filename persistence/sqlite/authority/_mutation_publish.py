@@ -104,11 +104,12 @@ def _child_policy(policy, child, prepared):
 def branch_in_transaction(holder, conn, session_id, payload, prepared=None):
     from ..conversation._store.local import POLICY_PREFIX
     from ..conversation._store.local_lineage import validate_local_lineage
-    row = conn.execute('SELECT value FROM state_meta WHERE key=?',
+    row = conn.execute('SELECT value FROM local_binding_records WHERE key=?',
                        (POLICY_PREFIX + session_id,)).fetchone()
     if row is None:
         raise AuthorityRefusal('runtime_coordination_required')
-    saved = json.loads(row[0])
+    from . import kanban_receipts
+    saved = kanban_receipts.hydrated(conn, json.loads(row[0]))
     target = validate_local_lineage(conn, saved)
     require_idle(holder, conn, list({session_id, target}))
     request_id = prepared['request_id'] if prepared else 'branch:' + uuid.uuid4().hex
@@ -152,14 +153,16 @@ def branch_in_transaction(holder, conn, session_id, payload, prepared=None):
     receipt['picks'] = sorted(picks_on(conn, session_id))
     conn.execute("INSERT INTO gateway_routing(scope,session_key,entry_json,updated_at) VALUES('',?,?,?)",
                  (route, _json(entry.to_dict()), now.timestamp()))
-    conn.execute('INSERT INTO state_meta(key,value) VALUES(?,?)', (POLICY_PREFIX + child, _json(receipt)))
+    compact, snapshot = kanban_receipts.packed(receipt)
+    kanban_receipts.store_snapshot(conn, child, snapshot)
+    conn.execute('INSERT INTO state_meta(key,value) VALUES(?,?)', (POLICY_PREFIX + child, _json(compact)))
     return {session_id}, {'branched_session_id': child, 'copied_messages': len(ids)}
 
 
 def reset_in_transaction(holder, conn, session_id, payload):
     from ..conversation._store.local import POLICY_PREFIX
     from ..conversation._store.local_lineage import advance_local_target, validate_local_lineage
-    saved = conn.execute('SELECT value FROM state_meta WHERE key=?',
+    saved = conn.execute('SELECT value FROM local_binding_records WHERE key=?',
                          (POLICY_PREFIX + session_id,)).fetchone()
     if saved is None:
         raise AuthorityRefusal('runtime_coordination_required')

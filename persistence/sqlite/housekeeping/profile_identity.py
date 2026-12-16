@@ -73,7 +73,7 @@ def _rekey_session_receipts(conn, prefix: str, old: str, new: str) -> int:
     stays as stored: it is the home that minted the receipt, and a local session id hashes it.
     """
     rewritten = 0
-    rows = conn.execute("SELECT key, value FROM state_meta WHERE key GLOB ?", (prefix + "*",)).fetchall()
+    rows = conn.execute("SELECT key, value FROM local_binding_records WHERE key GLOB ?", (prefix + "*",)).fetchall()
     for key, raw in rows:
         if (payload := _receipt(raw)) is None:
             continue
@@ -85,7 +85,7 @@ def _rekey_session_receipts(conn, prefix: str, old: str, new: str) -> int:
         if isinstance(entry, dict) and _rekey_entry(entry, old, new):
             changed = True
         if changed:
-            conn.execute("UPDATE state_meta SET value=? WHERE key=?",
+            conn.execute("UPDATE local_binding_records SET value=? WHERE key=?",
                          (json.dumps(payload, ensure_ascii=False), key))
             rewritten += 1
     return rewritten
