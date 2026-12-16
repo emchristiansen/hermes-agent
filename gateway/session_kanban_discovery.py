@@ -105,7 +105,7 @@ async def kanban_run(connection, ref, params):
     from gateway.session_retirement import LISTING_READ
     token = LISTING_READ.set(True)  # a lookup must not reset a retired route's idle timer
     try:
-        authority.authorize(connection.actor, ref, 'session:read')
+        await authority.authorize_async(connection.actor, ref, 'session:read')
     except AuthorityRefusal as exc:
         if exc.reason == 'not_found':
             raise AuthorityRefusal('stale_kanban_claim') from exc

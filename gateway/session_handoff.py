@@ -20,10 +20,10 @@ def handlers(connection):
             'handoff.fail': partial(fail, connection)}
 
 
-def _session(connection, ref, params, fields, capability):
+async def _session(connection, ref, params, fields, capability):
     if set(params) - fields or not isinstance(ref.session_id, str) or not ref.session_id:
         raise RuntimeStoreError('invalid_params')
-    authorize(connection, ref, params, capability)
+    await authorize(connection, ref, params, capability)
 
 
 class HandoffRefusal(RuntimeStoreError):
@@ -81,7 +81,7 @@ async def check_settled(store, session_id):
 
 
 async def request(connection, ref, params):
-    _session(connection, ref, params, {'session_id', 'profile', 'platform'}, 'session:control')
+    await _session(connection, ref, params, {'session_id', 'profile', 'platform'}, 'session:control')
     platform_name = params.get('platform')
     if not isinstance(platform_name, str) or not platform_name.strip():
         raise HandoffRefusal('invalid_params', 'platform required', field='platform')
@@ -107,7 +107,7 @@ async def request(connection, ref, params):
 
 
 async def state(connection, ref, params):
-    _session(connection, ref, params, {'session_id', 'profile'}, 'session:read')
+    await _session(connection, ref, params, {'session_id', 'profile'}, 'session:read')
     coordination = authority_persistence(connection.authority).coordination
     record = await asyncio.to_thread(coordination.get_handoff, session_id=ref.session_id)
     return {field: str(getattr(record, field, None) or '') for field in ('state', 'platform', 'error')}
@@ -116,7 +116,7 @@ async def state(connection, ref, params):
 async def fail(connection, ref, params):
     """A client's poll timeout: fails a handoff no watcher claimed yet. A claimed (``running``) row is
     the watcher's to settle, so the write is a compare-and-swap on ``pending``."""
-    _session(connection, ref, params, {'session_id', 'profile', 'error'}, 'session:control')
+    await _session(connection, ref, params, {'session_id', 'profile', 'error'}, 'session:control')
     reason = params.get('error')
     reason = (reason.strip() if isinstance(reason, str) else '')[:500] or 'handoff failed'
     coordination = authority_persistence(connection.authority).coordination

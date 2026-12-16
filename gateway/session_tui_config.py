@@ -169,10 +169,10 @@ def _write_profile_config(connection, edit):
         return result
 
 
-def _authorize_write(connection, ref, params):
+async def _authorize_write(connection, ref, params):
     """Profile-level like ``config.get`` (a session is optional), plus the control capability."""
     from gateway.session_config import _authorize
-    policy = _authorize(connection, ref, params)
+    policy = await _authorize(connection, ref, params)
     if 'session:control' not in connection.actor.capabilities:
         raise AuthorityRefusal('permission_denied')
     return policy
@@ -193,7 +193,7 @@ async def config_set(connection, ref, params):
         return await busy_config(connection, ref, params, write=True)
     if set(params) - {'session_id', 'profile', 'key', 'value'}:
         raise AuthorityRefusal('invalid_params')
-    policy = _authorize_write(connection, ref, params)
+    policy = await _authorize_write(connection, ref, params)
     value = params.get('value')
     if key == 'fast':
         return await _set_fast(connection, ref, policy, value)
@@ -294,7 +294,7 @@ async def _set_fast(connection, ref, policy, value):
         if service_tier_word(tier) not in options:
             raise AuthorityRefusal('fast_unavailable')
     from gateway.session_busy_controls import service_tier_config
-    service_tier_config(connection, ref, {'session_id': ref.session_id, 'value': raw})
+    await service_tier_config(connection, ref, {'session_id': ref.session_id, 'value': raw})
     return {'key': 'fast', 'value': service_tier_word(tier)}
 
 
@@ -357,8 +357,8 @@ async def _set_command_setting(connection, ref, params):
     if (set(params) - {'session_id', 'profile', 'key', 'value', 'scope'} or not ref.session_id
             or params.get('scope', 'session') not in ('session', 'global')):
         raise AuthorityRefusal('invalid_params')
-    _authorize_write(connection, ref, params)
-    connection.authority.authorize(connection.actor, ref, 'session:control')
+    await _authorize_write(connection, ref, params)
+    await connection.authority.authorize_async(connection.actor, ref, 'session:control')
     value, scope = _word(params.get('value')), params.get('scope', 'session')
     if params['key'] == 'yolo':
         if scope != 'global':

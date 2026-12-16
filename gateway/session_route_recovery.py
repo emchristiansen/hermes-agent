@@ -40,17 +40,6 @@ def _messaging_platform(label):
     return None if platform in (Platform.LOCAL, Platform.API_SERVER) else platform
 
 
-def _routed_entry(authority, sid, route):
-    """The routing entry that still names *sid* under *route*, else None."""
-    store = authority.runner.session_store
-    with routing_lock(store):
-        entry = store._entry_locked(route)
-    if (entry is None or entry.origin is None or entry.session_key != route
-            or authority.logical_owner(entry.session_id) != sid):
-        return None
-    return entry
-
-
 def _row_source(row, platform, profile):
     """The row's persisted origin, else its columns (``channel_directory`` reads rows the same way)."""
     from gateway.session import SessionSource
@@ -89,9 +78,9 @@ def _row_entry(row, platform, route, profile):
                         transport_profile=row.transport_profile)
 
 
-def _mount_plan(authority, sid):
-    """``(route, entry, routed)`` for a row a route or a messaging-platform row can stand for, else
-    None. Reads only: ``restore_routed_session`` mounts it, the stored picker lists it."""
+def prepare_routed_session(authority, sid):
+    """Read the route and its ownership once, retaining the snapshot for publication."""
+    from gateway.session_local_startup import _route_snapshot
     row = authority_persistence(authority).sessions.get(sid)
     route = row.session_key if row is not None else None
     platform = _messaging_platform(row.source) if route else None
@@ -102,27 +91,43 @@ def _mount_plan(authority, sid):
     profile = store._named_profile_for_key(route)
     if profile != (registry.profile_name(authority) if registry is not None else None):
         return None
-    routed = _routed_entry(authority, sid, route)
-    entry = routed or _row_entry(row, platform, route, profile)
-    return None if entry is None else (route, entry, routed)
+    with routing_lock(store):
+        current = store._entry_locked(route)
+        snapshot = _route_snapshot(store, route)
+    detached = current is not None and authority.logical_owner(current.session_id) != sid
+    if current is None or detached or current.origin is None or current.session_key != route:
+        current = _row_entry(row, platform, route, profile)
+    return None if current is None else (route, current, detached, snapshot)
 
 
 def restore_routed_session(authority, sid):
     """Publish *sid* as its lane would after a restart; None when this row is not one a route or a
     messaging-platform row can stand for."""
+    plan = prepare_routed_session(authority, sid)
+    return publish_routed_session(authority, sid, plan) if plan else None
+
+
+def publish_routed_session(authority, sid, plan):
     from gateway.session_authority import LiveSession
     from gateway.session_contract import SessionRef
-    plan = _mount_plan(authority, sid)
-    if plan is None:
-        return None
-    route, entry, routed = plan
+    from gateway.session_local_startup import _route_snapshot
+    from gateway.session_route_retry import RouteAdvanced
+    route, entry, detached, snapshot = plan
+    store = authority.runner.session_store
+    if not store._lock.acquire(blocking=False):
+        raise RouteAdvanced()
+    try:
+        if _route_snapshot(store, route) != snapshot:
+            raise RouteAdvanced()
+    finally:
+        store._lock.release()
     authority._require_admission_open()
     # Re-pin the persisted receiving bot so delivery after a restart goes through it or nowhere,
     # never the default bot by heuristic (gateway/AGENTS.md § Identity survives the process).
     source = authority.runner._restored_source(entry)
     if sid not in authority.sessions:
         live = authority.sessions[sid] = LiveSession(source, route)
-        if routed is None and _names_another_conversation(authority, sid, route):
+        if detached:
             from gateway.session_detached import detach
             detach(authority, live, sid)  # the lane moved past it: its turns stay off the chat
     return SessionRef(authority.profile_id, sid)
@@ -130,7 +135,7 @@ def restore_routed_session(authority, sid):
 
 def mountable(authority, sid):
     """``restore_routed_session`` would mount *sid* (this profile's messaging lineage root)."""
-    return _mount_plan(authority, sid) is not None
+    return prepare_routed_session(authority, sid) is not None
 
 
 def messaging_owner_ref(authority, ref):

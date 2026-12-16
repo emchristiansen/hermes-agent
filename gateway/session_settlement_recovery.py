@@ -300,17 +300,18 @@ async def settle_and_deliver(authority, live, ref, row, response, outcome):
                     status = await recover_failed_settlement(authority, row)
                 except AuthorityRefusal:
                     # Ownership moved; this owner may only release its process-local observers.
-                    authority._pause(ref, 'unknown_execution')
+                    await authority._pause(ref, 'unknown_execution')
                     return False
                 # Discard can race the off-loop recovery stamp; its terminal decision wins.
                 from gateway.session_authority import admission_row
-                current = admission_row(authority_persistence(authority).admissions.get(admission_id=admission_id))
+                current = admission_row(await asyncio.to_thread(
+                    authority_persistence(authority).admissions.get, admission_id=admission_id))
                 status = current['status']
                 if status == 'unknown':
                     from gateway.session_ingress import retain_unsettled_delivery
                     retain_unsettled_delivery(authority, admission_id)
                     authority._publish_pending(ref)
-                    authority._pause(ref, 'unknown_execution')
+                    await authority._pause(ref, 'unknown_execution')
                     return False
                 # A write can commit before reporting failure. Re-read its exact result,
                 # then publish the terminal outcome rather than inventing uncertainty.
