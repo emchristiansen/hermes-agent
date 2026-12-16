@@ -1,5 +1,6 @@
 """Server-only binding of API transcript identities to the existing TurnRunner."""
 import asyncio
+from functools import partial
 import hashlib
 import logging
 
@@ -7,7 +8,7 @@ from gateway.config import Platform
 from gateway.session import SessionEntry, SessionSource, _is_path_unsafe
 from gateway.session_contract import SessionRef
 from gateway.session_persistence import routing_lock, authority_persistence
-from persistence.core.errors import AuthorityRefusal, StoreUnavailable
+from persistence.core.errors import AuthorityRefusal, StoreContention, StoreUnavailable
 
 
 def _handle(store, persistence):
@@ -103,7 +104,7 @@ def _pin_api_identity(runner, source, *, transport_profile=None):
 
 
 def run_steps(steps):
-    """Drive a write-step generator (see ``run_steps_off_loop``) inline: tests and sync callers."""
+    """Drive a storage-step generator (see ``run_steps_off_loop``) inline: tests and sync callers."""
     result = error = None
     while True:
         try:
@@ -117,7 +118,7 @@ def run_steps(steps):
 
 
 async def run_steps_off_loop(authority, steps, *, orphaned=None):
-    """Drive a write-step generator on the owner loop, each yielded SQLite write in a worker thread
+    """Drive a storage-step generator on the owner loop, each yielded SQLite operation in a worker thread
     in admission order (``tracked_write(ordered=True)``): a held writer must not freeze every session.
     The whole drive is one tracked, shielded task, so a cancelled caller cannot separate a commit
     from the steps after it; ``orphaned(result)`` then runs when the drive completes."""
@@ -160,7 +161,7 @@ def bind_api_session(authority, session_id, *, hosted_dispatch=None, declared_ke
 
 def bind_api_steps(authority, session_id, *, hosted_dispatch=None, declared_key=None, caller_key=None,
                    walked_from=None):
-    """``bind_api_session`` as write steps (``run_steps``): the binding transaction is yielded.
+    """``bind_api_session`` as storage steps (``run_steps``): the binding transaction is yielded.
 
     ``caller_key`` is this request's validated ``X-Hermes-Session-Key`` even when an explicit
     session id selected the conversation (``declared_key`` is set only when the key selected it).
@@ -179,14 +180,14 @@ def bind_api_steps(authority, session_id, *, hosted_dispatch=None, declared_key=
         from gateway.hosted_room_peer import HostedMemberDispatch
         dispatch = HostedMemberDispatch.from_mapping(hosted_dispatch)
         room_identity = [dispatch.home_install_id, dispatch.room_id, dispatch.member_id, dispatch.target_profile]
-        room_generation, expected = hosted_member_session(persistence, room_identity)
+        room_generation, expected = yield partial(hosted_member_session, persistence, room_identity)
         if expected != session_id:
             raise AuthorityRefusal('admission_conflict')
         storage_source, title = 'bot_room', f'Group: {dispatch.room_id}'
     from gateway.session_history_mount import is_history_mount
     if session_id in authority.sessions and not is_history_mount(authority.sessions[session_id]):
         if (authority.sessions[session_id].source.platform != Platform.API_SERVER
-                or persistence.sessions.get(session_id).source != storage_source):
+                or (yield partial(persistence.sessions.get, session_id)).source != storage_source):
             raise AuthorityRefusal('permission_denied')
     # An API session is the shared-listener row of the transport matrix: the launch profile's
     # ``api_server`` adapter receives ``/p/<name>/`` and answers it, while the turn RUNS under the
@@ -224,7 +225,7 @@ def bind_api_steps(authority, session_id, *, hosted_dispatch=None, declared_key=
         persistence.bindings.bind_api(epoch=authority.epoch, binding=binding, gate=authority.gate_refusal(),
                                       walked_from=walked_from)
     yield write
-    return restore_api_session(authority, session_id)
+    return (yield from restore_api_steps(authority, session_id))
 
 
 def _heal_replacement(persistence, caller, holder):
@@ -261,7 +262,25 @@ def api_storage_source(store, session_id, fallback):
 
 
 def restore_api_session(authority, session_id):
-    return publish_api_session(authority, session_id, prepare_api_session(authority, session_id))
+    return run_steps(restore_api_steps(authority, session_id))
+
+
+class ApiIndexBusy(StoreContention):
+    """Publication lost the index lock without seeing a change in the route."""
+
+
+def restore_api_steps(authority, session_id):
+    from gateway.session_route_retry import RouteAdvanced
+
+    # Repeat only the read and publication, never the preceding binding transaction.
+    for attempt in range(3):
+        plan = yield partial(prepare_api_session, authority, session_id)
+        try:
+            return publish_api_session(authority, session_id, plan)
+        except (ApiIndexBusy, RouteAdvanced) as exc:
+            if attempt == 2:
+                # A committed FIFO head must keep its waiter and use the drain's storage backoff.
+                raise StoreContention('API route did not stabilize') from exc
 
 
 def prepare_api_session(authority, session_id):
@@ -307,7 +326,7 @@ def publish_api_session(authority, session_id, plan):
     source = entry.origin
     store = authority.runner.session_store
     if not store._lock.acquire(blocking=False):
-        raise RouteAdvanced()
+        raise ApiIndexBusy('API session index is busy')
     try:
         current = store._entries.get(entry.session_key)
         if (current.session_id if current else None) != previous:

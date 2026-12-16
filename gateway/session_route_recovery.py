@@ -114,22 +114,22 @@ def publish_routed_session(authority, sid, plan):
     from gateway.session_route_retry import RouteAdvanced
     route, entry, detached, snapshot = plan
     store = authority.runner.session_store
+    # Re-pin the persisted receiving bot so delivery after a restart goes through it or nowhere,
+    # never the default bot by heuristic (gateway/AGENTS.md § Identity survives the process).
+    source = authority.runner._restored_source(entry)
     if not store._lock.acquire(blocking=False):
         raise RouteAdvanced()
     try:
         if _route_snapshot(store, route) != snapshot:
             raise RouteAdvanced()
+        authority._require_admission_open()
+        if sid not in authority.sessions:
+            live = authority.sessions[sid] = LiveSession(source, route)
+            if detached:
+                from gateway.session_detached import detach
+                detach(authority, live, sid)  # the lane moved past it: its turns stay off the chat
     finally:
         store._lock.release()
-    authority._require_admission_open()
-    # Re-pin the persisted receiving bot so delivery after a restart goes through it or nowhere,
-    # never the default bot by heuristic (gateway/AGENTS.md § Identity survives the process).
-    source = authority.runner._restored_source(entry)
-    if sid not in authority.sessions:
-        live = authority.sessions[sid] = LiveSession(source, route)
-        if detached:
-            from gateway.session_detached import detach
-            detach(authority, live, sid)  # the lane moved past it: its turns stay off the chat
     return SessionRef(authority.profile_id, sid)
 
 

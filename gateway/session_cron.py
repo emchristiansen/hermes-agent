@@ -122,7 +122,7 @@ async def _create(authority, actor, params):
         raise AuthorityRefusal('invalid_params')
     execution_id, request_id = request_id, cron_request_id(jid, request_id)
     sid = local_session_id(authority.profile_id, actor.subject, request_id)
-    if authority_persistence(authority).sessions.get(sid) is not None:
+    if await asyncio.to_thread(authority_persistence(authority).sessions.get, sid) is not None:
         return await restore_local_session_async(authority, sid), request_id
     if ':' in execution_id:
         # Fresh admissions only: ``cron:<job>:<execution>`` then splits at its one ``:`` after the
