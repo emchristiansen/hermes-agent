@@ -596,7 +596,7 @@ class GatewaySessionCommandsMixin:
         # Answer the refusals the re-sent turn would hit BEFORE the transcript rewrite: /retry
         # passes the post-command gates as a canonical command, the plain-text re-send does not,
         # and a refusal after the rewrite leaves the transcript shorter and loses the user's turn.
-        readmission_reply = self._retry_readmission_reply(source, last_user_msg)
+        readmission_reply = await self._retry_readmission_reply(source, last_user_msg)
         if readmission_reply is not None:
             return readmission_reply
 
@@ -700,7 +700,7 @@ class GatewaySessionCommandsMixin:
         finally:
             retry_admission.unbind(token)
 
-    def _retry_readmission_reply(self, source: SessionSource, resend_text: str) -> Optional[str]:
+    async def _retry_readmission_reply(self, source: SessionSource, resend_text: str) -> Optional[str]:
         """Refusal the /retry re-send would meet in ``_handle_message``, if any — checked before the
         transcript rewrite so a refused /retry leaves the transcript untouched.  Mirrors the gates
         the re-sent plain-text turn passes after canonical command dispatch: the emergency-stop
@@ -714,12 +714,12 @@ class GatewaySessionCommandsMixin:
             return paused_notice
         if getattr(self, "_external_drain_active", False):
             return t("gateway.busy.draining_maintenance")
-        authority_reply = self._retry_authority_refusal(source)
+        authority_reply = await self._retry_authority_refusal(source)
         if authority_reply is not None:
             return authority_reply
         return self._active_session_limit_message(self._session_key_for_source(source))
 
-    def _retry_authority_refusal(self, source: SessionSource) -> Optional[str]:
+    async def _retry_authority_refusal(self, source: SessionSource) -> Optional[str]:
         """The routed authority's own admission refusals for the re-send (#139257): a draining or
         retiring runtime (``runtime_draining``) and a full FIFO (``queue_full``), the gates
         ``admit_native`` applies. Same not-race-free caveat as the caller."""
@@ -733,11 +733,15 @@ class GatewaySessionCommandsMixin:
             authority._require_admission_open()
         except AuthorityRefusal:
             return t("gateway.busy.drain_rejected", action=self._status_action_gerund())
-        entry = self.session_store.lookup_by_session_key(self._session_key_for_source(source))
-        if entry is None:
-            return None
-        rows = _authority_store(authority).admissions.list(session_id=authority.logical_owner(entry.session_id))
-        if sum(row.status == "queued" for row in rows) >= ADMISSION_QUEUE_MAX:
+        key = self._session_key_for_source(source)
+        def queue_full():
+            entry = self.session_store.lookup_by_session_key(key)
+            if entry is None:
+                return False
+            rows = _authority_store(authority).admissions.list(session_id=authority.logical_owner(entry.session_id))
+            return sum(row.status == "queued" for row in rows) >= ADMISSION_QUEUE_MAX
+
+        if await asyncio.to_thread(queue_full):
             from gateway.session_ingress import QUEUE_FULL_REPLY
             return QUEUE_FULL_REPLY
         return None

@@ -1,7 +1,7 @@
 """The managed worker's display history read paints a compacted tool result once, as the archived original, like the
 owner's display reads; its model history keeps the stub."""
 
-from persistence.sqlite.workers._compression import worker_history
+from persistence.sqlite.workers._compression import project_worker_history, worker_history
 from tests.persistence_sqlite.conversation.test_compacted_tool_paints_once import FULL, SID, STUB, compact_with_stub, seed
 
 
@@ -9,7 +9,8 @@ def _history(holder, *, display: bool) -> list:
     payload = {"target": SID, "include_ancestors": True, "include_inactive": False, "repair_alternation": False,
                "include_row_ids": True, "include_compacted": display}
     with holder._read_ctx() as conn:
-        return worker_history(holder, conn, SID, payload)["messages"]
+        rows = worker_history(holder, conn, SID, payload)
+    return project_worker_history(holder, rows, payload)["messages"]
 
 
 def test_worker_display_history_paints_a_compacted_tool_result_once(backend, scope_a):

@@ -39,7 +39,7 @@ def verify_claim(holder, params, claim):
     """The claim check of a request already addressed to ``params['session_id']`` (the caller resolves a publication
     replay's target with ``worker_retry_target`` first)."""
     target = params['session_id']
-    with holder._read_ctx() as conn:
+    with holder._read_ctx(wait_for_permit=False) as conn:
         row = conn.execute('SELECT * FROM worker_executions WHERE execution_id=?',
                            (params['execution_id'],)).fetchone()
         if row is None:

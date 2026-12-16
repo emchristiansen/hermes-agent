@@ -25,7 +25,7 @@ DICT = {'model': PROFILE, 'providers': {'mock': {'name': 'Mock', 'api': URL, 'ke
 ], ids=['provider-only', 'with-api-mode'])
 async def test_a_bare_custom_desktop_row_resumes_on_the_profiles_route(monkeypatch, config, model_config):
     from gateway import run
-    from gateway.session_local_migration import resolve_local_target
+    from gateway.session_local_migration import resolve_local_target_async
     from hermes_constants import get_hermes_home
     from tests.gateway.test_session_follow_profile_config import _owner, _route
     home = get_hermes_home()
@@ -40,7 +40,7 @@ async def test_a_bare_custom_desktop_row_resumes_on_the_profiles_route(monkeypat
         seed_session(authority.persistence, 'old-desktop', 'desktop', cwd=str(home), model='mock-model',
                      model_config=model_config)
         authority._native_legacy_transports = {owner.actor.transport_id: owner.actor}
-        live = authority.sessions[(await resolve_local_target(authority, owner.actor, 'old-desktop')).session_id]
+        live = authority.sessions[(await resolve_local_target_async(authority, owner.actor, 'old-desktop')).session_id]
         assert _route(runner, live) == ('mock-model', URL, 'profile-key')
         from gateway.run_turn_prepare import GatewayTurnPrepareMixin
         _model, runtime = GatewayTurnPrepareMixin._resolve_session_agent_runtime(runner, source=live.source)

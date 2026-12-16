@@ -4,7 +4,7 @@ Reuse upstream authority-only value shapes; these overrides do not widen METHODS
 """
 from typing import Literal
 
-from pydantic import RootModel
+from pydantic import Field, RootModel
 
 from .base import JsonValue, Params, Result
 from .common import CanonicalClientIdentity, ProfileParams, TranscriptMessage
@@ -304,6 +304,17 @@ class CanonicalCorrectionParams(CanonicalControlParams):
     text: str
 
 
+class CanonicalSteerSender(Params):
+    profile: str
+    session: str
+
+
+class CanonicalSteerParams(CanonicalCorrectionParams):
+    # Human steers omit this field.
+    # The handler requires both sender fields when it is present and rejects explicit null.
+    steer_sender: CanonicalSteerSender = Field(default=None, json_schema_extra=lambda schema: schema.pop('default', None))
+
+
 class CanonicalCorrectionAck(Result):
     status: Literal['queued', 'redirected', 'rejected']
     text: str
@@ -367,7 +378,7 @@ for _name, _params, _result in (
     ('session.resume', CanonicalResumeParams, CanonicalSnapshot),
     ('session.list', CanonicalListParams, CanonicalListResult),
     ('session.interrupt', CanonicalControlParams, CanonicalSessionHandle),
-    ('session.steer', CanonicalCorrectionParams, CanonicalCorrectionResult),
+    ('session.steer', CanonicalSteerParams, CanonicalCorrectionResult),
     ('session.redirect', CanonicalCorrectionParams, CanonicalCorrectionResult),
     ('session.events.since', CanonicalEventsParams, CanonicalEventsResult),
     ('prompt.submit', CanonicalSubmitParams, CanonicalSubmitResult),

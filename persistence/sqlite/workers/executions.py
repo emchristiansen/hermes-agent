@@ -79,6 +79,15 @@ class SQLiteWorkerExecutionRepository:
     def __init__(self, store: SQLiteStore) -> None:
         self._store = store
 
+    def _has_receipt(self, execution_id, sequence):
+        """Scheduling hint only: the receipt transaction still checks every fence and digest."""
+        if not isinstance(execution_id, str) or type(sequence) is not int or not 0 < sequence < 2**63:
+            return False
+        with refused(), self._store.holder()._read_ctx(wait_for_permit=False) as conn:
+            return conn.execute(
+                "SELECT 1 FROM worker_receipts WHERE execution_id=? AND sequence=?", (execution_id, sequence)
+            ).fetchone() is not None
+
     def _persist(self, operation: str, payload: Any, *, epoch: Any, execution_id: Any, session_id: Any,
                  generation: Any, sequence: Any) -> Any:
         with refused():

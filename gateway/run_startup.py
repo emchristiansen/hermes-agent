@@ -13,16 +13,21 @@ import faulthandler
 import logging
 import os
 import signal
+import threading
 import time
 from contextlib import nullcontext, suppress
 from contextvars import copy_context
+from itertools import islice
 from pathlib import Path
+from queue import SimpleQueue
+from types import CoroutineType, GeneratorType
 from agent.i18n import t
 from gateway.config import Platform
 from gateway.delivery import looks_like_telegram_private_chat_id, prime_revived_egress
 from gateway.platforms.base import BasePlatformAdapter
 from gateway.platforms.event import MessageEvent, MessageType
 from gateway.session import SessionSource, build_session_key
+from gateway.session_persistence import submit_routing
 from gateway.restart import (
     DEFAULT_GATEWAY_CRON_DRAIN_TIMEOUT, GATEWAY_FATAL_CONFIG_EXIT_CODE, is_global_startup_conflict
 )
@@ -40,6 +45,9 @@ if TYPE_CHECKING:
 logger = logging.getLogger("gateway.run")
 # What adapters' ``get_chat_info`` reports for a chat every member reads (a handoff home that is no DM).
 _HANDOFF_SHARED_CHAT_TYPES = frozenset({"group", "channel", "forum", "room", "supergroup", "thread"})
+# Bound the work and memory spent on task dumps during a gateway stall.
+_TASK_DUMP_LIMIT = 128
+_TASK_DUMP_AWAIT_DEPTH = 32
 
 
 def recover_left_core_in(home: Path, *, hydrate_secrets: bool = True) -> list[str]:
@@ -900,14 +908,69 @@ class GatewayStartupMixin:
             with _log_suppressed(logging.DEBUG, "faulthandler.enable() unavailable", exc_info=True):
                 faulthandler.enable(file=self._open_faulthandler_log(), all_threads=True)
         # SIGUSR2 stack dump to file for service managers that drop stderr; POSIX-only.
-        # chain=False: SIGUSR2's default disposition is "terminate", so chaining to it
-        # dumps the stacks and then kills the gateway the operator was trying to inspect.
         _sigusr2 = getattr(signal, "SIGUSR2", None)
         if _sigusr2 is not None and hasattr(faulthandler, "register"):
             with _log_suppressed(logging.DEBUG, "Could not set up faulthandler file logging", exc_info=True):
-                faulthandler.register(
-                    _sigusr2, file=self._open_faulthandler_log(), all_threads=True, chain=False,
-                )
+                sink = self._open_faulthandler_log()
+                try:
+                    loop = asyncio.get_running_loop()
+                except RuntimeError:
+                    loop = None
+                writer_busy = threading.Lock()
+                dumps: SimpleQueue[list[str]] = SimpleQueue()
+
+                def write_dumps() -> None:
+                    while True:
+                        lines = dumps.get()
+                        try:
+                            sink.write("".join(lines))
+                            sink.flush()
+                        except (OSError, ValueError):
+                            # The diagnostics sink may fail while the gateway is still serving.
+                            pass
+                        finally:
+                            writer_busy.release()
+
+                def dump_tasks():
+                    # A blocked sink must not queue additional writers or delay gateway shutdown.
+                    if not writer_busy.acquire(blocking=False):
+                        return
+                    try:
+                        lines = ["Asyncio task stacks:\n"]
+                        for task in islice(asyncio.all_tasks(loop), _TASK_DUMP_LIMIT):
+                            lines.append("Task:\n")
+                            awaiting = task.get_coro()
+                            for _ in range(_TASK_DUMP_AWAIT_DEPTH):
+                                if isinstance(awaiting, CoroutineType):
+                                    suspended, awaiting = awaiting.cr_frame, awaiting.cr_await
+                                elif isinstance(awaiting, GeneratorType):
+                                    suspended, awaiting = awaiting.gi_frame, awaiting.gi_yieldfrom
+                                else:
+                                    break
+                                if suspended is not None:
+                                    code = suspended.f_code
+                                    lines.append(f"  {code.co_filename}:{suspended.f_lineno} in {code.co_name}\n")
+                        dumps.put_nowait(lines)
+                    except Exception:
+                        # No writer took ownership, so the next SIGUSR2 can attempt a new snapshot.
+                        writer_busy.release()
+
+                chain = False
+                if loop is not None:
+                    try:
+                        loop.add_signal_handler(_sigusr2, dump_tasks)
+                    except (NotImplementedError, RuntimeError, ValueError, OSError):
+                        # A non-main-thread loop cannot install an asyncio signal handler.
+                        pass
+                    else:
+                        try:
+                            threading.Thread(target=write_dumps, name="gateway-task-dump", daemon=True).start()
+                        except (RuntimeError, OSError):
+                            loop.remove_signal_handler(_sigusr2)
+                        else:
+                            chain = True
+                faulthandler.register(_sigusr2, file=sink, all_threads=True, chain=chain)
+                self._faulthandler_sink = sink
 
     async def _start_log_startup_environment(self) -> None:
         """Bind the gateway loop, disarm the startup watchdog, and log the startup environment."""
@@ -1177,27 +1240,29 @@ class GatewayStartupMixin:
     async def _start_recover_previous_run(self) -> None:
         """Plugins, relay, hooks, then crash/clean-exit recovery of processes and sessions."""
         from gateway.run import _hermes_home
-        self._start_register_plugins_relay_hooks()
+        started = time.monotonic()
+        await asyncio.to_thread(self._start_register_plugins_relay_hooks)
         self._start_relay_provision_retry()
         # Plugins that load later (force re-discovery, install/enable nudge) re-wire live adapters (#87770).
         with _log_suppressed(logging.WARNING, "plugin re-wire subscription failed", exc_info=True):
             from hermes_cli.plugins import get_plugin_manager
             self._subscribe_plugin_rewire(get_plugin_manager())
-        self.hooks.discover_and_load()
+        await asyncio.to_thread(self.hooks.discover_and_load)
+        logger.info("Registered plugins and hooks in %.3fs", time.monotonic() - started)
         # Recover background processes from checkpoint (crash recovery). ``_checkpoint_path`` is
         # scope-relative, so a served secondary's turn wrote ITS home's processes.json; recover each
         # served profile's file under its scope or those processes are never re-adopted.
         with _log_suppressed(logging.WARNING, "Process checkpoint recovery: %s"):
             from tools.process_registry import process_registry
-            recovered = process_registry.recover_from_checkpoint()
-            recovered += self._recover_secondary_process_checkpoints(process_registry)
+            recovered = await asyncio.to_thread(process_registry.recover_from_checkpoint)
+            recovered += await asyncio.to_thread(self._recover_secondary_process_checkpoints, process_registry)
             if recovered:
                 logger.info("Recovered %s background process(es) from previous run", recovered)
         # The gateway owns delegation state: replay durable completions the previous
         # process never delivered. Explicit here, never at tools import (clients).
         with _log_suppressed(logging.WARNING, "Could not restore async delegation completions: %s"):
             from tools.async_delegation import restore_undelivered_completions
-            restore_undelivered_completions(process_registry.completion_queue)
+            await asyncio.to_thread(restore_undelivered_completions, process_registry.completion_queue)
         # Recover the turns the last process left marked (in flight, or reply not yet ledgered).
         # SKIP after a clean exit — the previous process already drained.
         _clean_marker = _hermes_home / ".clean_shutdown"
@@ -1223,7 +1288,7 @@ class GatewayStartupMixin:
         # Stuck-loop detection: a session active across 3+ consecutive restarts is auto-suspended.
         with _log_suppressed(logging.DEBUG, "Stuck-loop detection failed: %s"):
             # Auto-suspend it so the user gets a clean slate on the next message. See #7536.
-            stuck = await asyncio.to_thread(self._suspend_stuck_loop_sessions)
+            stuck = await submit_routing(self._suspend_stuck_loop_sessions)
             if stuck:
                 logger.warning("Auto-suspended %d stuck-loop session(s)", stuck)
 

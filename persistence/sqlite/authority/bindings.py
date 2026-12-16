@@ -23,6 +23,7 @@ from persistence.authority.bindings import (
     SessionBinding,
 )
 from persistence.authority.vocabulary import OwnerRule
+from persistence.core.errors import AuthorityRefusal
 from persistence.core.identity import JsonValue, SessionId
 from session_rules.legacy_local import login_label
 
@@ -69,6 +70,14 @@ class SQLiteSessionBindingRepository:
     def reset_target(self, *, epoch: int, parent_session_id: SessionId, entry: Mapping[str, JsonValue]) -> None:
         with refused():
             _local.reset_local_target(self._store.holder(), epoch=epoch, parent_session_id=parent_session_id, entry=dict(entry))
+
+    def reset_exhausted_target(self, *, epoch: int, parent_session_id: SessionId, entry: Mapping[str, JsonValue],
+                               transfer_from: tuple[SessionId, ...]) -> list[str]:
+        with refused():
+            if parent_session_id not in transfer_from:
+                raise AuthorityRefusal('admission_conflict')
+            return _local.reset_local_target(self._store.holder(), epoch=epoch, parent_session_id=parent_session_id,
+                                             entry=dict(entry), transfer_from=transfer_from)
 
     def end_idle(self, *, epoch: int, session_id: SessionId, target_id: SessionId, reason: str) -> int:
         with refused():

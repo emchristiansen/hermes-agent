@@ -368,6 +368,8 @@ async def test_a_start_within_the_horizon_strips_a_pruned_route_from_an_older_mi
         store._write_sessions_json = mirror
         store._save_sessions_json(stale[0])
         _restart(store)
+        # The locked load queues mirror cleanup for after the index lock is released.
+        await store.finish_routing_saves()
         assert key not in store._entries
         assert key not in _mirror(store), 'the start kept the pruned route in the mirror'
         _past_the_horizon(served.alpha_db, served.launch_db)

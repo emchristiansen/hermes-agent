@@ -35,12 +35,7 @@ logger = logging.getLogger("hermes_state")
 _READ_POOL_MAX = 8
 
 # Ceiling ALIVE in this PROCESS across every state.db (a multiplexed gateway
-# opens one per profile); three profiles' worth, then readers degrade likewise.
-# _READ_POOL_MAX bounds one file. A multiplexed gateway serves N profiles from one process and each profile
-# has its OWN state.db, so a per-file ceiling still lets the descriptor cost grow with the profile count —
-# the same shape as the per-instance bug, one level out (#98573). Past it, readers on the (N+1)th file
-# degrade to their writer connection instead of opening descriptors, which is the same trade _READ_POOL_MAX
-# makes and for the same reason: a slow read path is recoverable, a process-wide EMFILE is not.
+# opens one per profile), independently of the ceiling per file.
 _READ_POOL_PROCESS_MAX = 24
 
 # Warn past this many store holders on one file in one process (diagnostic:
@@ -59,6 +54,37 @@ _FD_HEADROOM_RESERVE = 64
 # briefly so a read burst isn't a syscall per query (staleness lets through at most the
 # ceiling's worth of opens).
 _FD_USAGE_CACHE_SECONDS = 0.25
+
+class LowDescriptorHeadroom(Exception):
+    """No new SQLite reader can be opened until process descriptor use falls."""
+
+
+class ReadPoolFull(Exception):
+    """A connection can be opened when another read returns its slot."""
+
+
+# A process permit freed on another path, or an idle connection returned on this path,
+# can satisfy a waiter. The generation closes the race between checkout and sleeping.
+_read_available = threading.Condition()
+_read_generation = 0
+
+
+def read_generation():
+    with _read_available:
+        return _read_generation
+
+
+def reader_available():
+    global _read_generation
+    with _read_available:
+        _read_generation += 1
+        _read_available.notify_all()
+
+
+def wait_for_reader(generation, timeout):
+    with _read_available:
+        return _read_available.wait_for(lambda: _read_generation != generation, timeout=timeout)
+
 
 _process_read_permits = threading.BoundedSemaphore(_READ_POOL_PROCESS_MAX)
 
@@ -208,14 +234,13 @@ class _PathReadBudget:
             self._members.discard(db)
 
     def acquire(self, requester: "StoreHolder") -> bool:
-        """Take a permit for a new read connection, or refuse (caller degrades to the
-        locked writer connection). Gates, broadest first: fd headroom, process
+        """Try to take a permit for a new read connection. Gates, broadest first: fd headroom, process
         ceiling, this file's ceiling."""
         if not _fd_headroom_ok():
             global _read_open_denied_fd_headroom
             with _read_budgets_lock:
                 _read_open_denied_fd_headroom += 1
-            return False
+            raise LowDescriptorHeadroom
         if not self._acquire_process_permit():
             return False
         if self._acquire_path_permit(requester):
@@ -227,6 +252,7 @@ class _PathReadBudget:
         """Return one connection's permits. Pairs with a successful acquire()."""
         self.permits.release()
         _process_read_permits.release()
+        reader_available()
 
     def _acquire_process_permit(self) -> bool:
         # Another thread may take a freed permit first: legitimate loss, no looping.
@@ -271,9 +297,7 @@ def _read_budget_for(db_path) -> _PathReadBudget:
         return budget
 
 
-# A read that finds every permit out is served on the writer connection under SessionDB._lock, so it queues
-# behind every writer, including one parked on a slow -shm lock (network filesystems). It used to be DEBUG,
-# invisible where it mattered; now one WARNING per database per window, counting the degraded reads between.
+# Report pressure once per database per window, counting intervening permit misses.
 _POOL_EXHAUSTION_WARN_INTERVAL_S = 60.0
 _pool_exhaustion_lock = threading.Lock()
 _pool_exhaustion_warned_at: dict[str, float] = {}
@@ -281,7 +305,7 @@ _pool_exhaustion_suppressed: dict[str, int] = {}
 
 
 def note_read_pool_exhausted(db_path) -> None:
-    """Log (rate-limited) that a read degraded to the locked writer connection for ``db_path``."""
+    """Log a rate-limited reader permit miss for ``db_path``."""
     key = str(db_path)
     now = time.monotonic()
     with _pool_exhaustion_lock:
@@ -292,9 +316,7 @@ def note_read_pool_exhausted(db_path) -> None:
         _pool_exhaustion_warned_at[key] = now
         suppressed = _pool_exhaustion_suppressed.pop(key, 0)
     logger.warning(
-        "read pool at capacity (%d) for %s; serving this read from the locked writer connection, so it waits "
-        "behind every in-flight write%s. Sustained, this means long writes or slow storage (a network "
-        "filesystem) are holding readers too. Logged at most once per %.0fs per database.",
+        "read pool at capacity (%d) for %s; reader permit unavailable%s. Logged at most once per %.0fs per database.",
         _READ_POOL_MAX, db_path,
         f" ({suppressed} more reads since the last warning)" if last is not None else "",
         _POOL_EXHAUSTION_WARN_INTERVAL_S,

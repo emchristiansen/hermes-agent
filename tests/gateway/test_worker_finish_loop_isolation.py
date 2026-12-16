@@ -99,7 +99,7 @@ async def test_postcommit_writer_lock_leaves_finish_and_loop_serviceable(runtime
         assert locked.wait(5)
         return result
 
-    def fallback():
+    def fallback(**kwargs):
         if locked.is_set():
             loop.call_soon_threadsafe(reading.set)
 

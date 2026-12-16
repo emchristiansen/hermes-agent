@@ -1,10 +1,11 @@
-"""A Bot Chat delivery the FIFO definitely refused (nothing committed, e.g. ``permission_denied``)
-turns its pre-admission pin into a terminal ``failed`` receipt the bulk scan reads without a
-warning and never re-sends (#139138). A pin with no such proof stays a malformed record."""
+"""A verified change of owner leaves a terminal Bot Chat receipt.
+Other pre-admission refusals leave the delivery ID retryable.
+"""
 import logging
 
 import pytest
 
+from gateway.session_route_retry import DifferentRouteOwner
 from persistence.core.errors import AuthorityRefusal
 
 pytest_plugins = ['tests.gateway.test_session_bot_retry']
@@ -18,7 +19,7 @@ def _refuse(monkeypatch, reason):
     real, refusing = session_automation.snapshot_automation, [True]
     def snapshot(*args, **kwargs):
         if refusing:
-            raise AuthorityRefusal(reason)
+            raise reason if isinstance(reason, AuthorityRefusal) else AuthorityRefusal(reason)
         return real(*args, **kwargs)
     monkeypatch.setattr(session_automation, 'snapshot_automation', snapshot)
     return refusing
@@ -34,8 +35,8 @@ async def test_refused_delivery_leaves_a_terminal_receipt_the_scan_accepts(bot, 
     from gateway.session_bot_mailbox import scan_receipts
     from tools.bot_live_delivery import read_delivery_result
     params = dict(id=KEY, profile='default', message='ping')
-    refusing = _refuse(monkeypatch, 'permission_denied')
-    with pytest.raises(AuthorityRefusal, match='permission_denied'):
+    refusing = _refuse(monkeypatch, DifferentRouteOwner())
+    with pytest.raises(AuthorityRefusal, match='admission_conflict'):
         await deliver(bot.connection, params)
     receipt = read_delivery_result(bot.home, KEY)
     assert (receipt['status'], receipt['reason']) == ('failed', 'agent_blocked'), receipt
@@ -52,22 +53,8 @@ async def test_refused_delivery_leaves_a_terminal_receipt_the_scan_accepts(bot, 
     assert bot.authority.persistence.admissions.list(session_id=bot.chat, pending_only=False) == []
 
 
-@pytest.mark.parametrize('reason', ['invalid_params', 'admission_conflict'])
-@pytest.mark.asyncio
-async def test_a_final_refusal_answers_every_resend_with_its_receipt(bot, monkeypatch, reason):
-    """A refusal about the delivery itself is final for that id, like ``permission_denied``."""
-    from gateway.session_bot import deliver
-    params = dict(id=KEY, profile='default', message='ping')
-    refusing = _refuse(monkeypatch, reason)
-    with pytest.raises(AuthorityRefusal, match=reason):
-        await deliver(bot.connection, params)
-    refusing.clear()
-    again = await deliver(bot.connection, params)
-    assert (again['status'], again['refused'], again['reason']) == ('failed', True, 'agent_blocked'), again
-    assert bot.authority.persistence.admissions.list(session_id=bot.chat, pending_only=False) == []
-
-
-@pytest.mark.parametrize('reason', ['runtime_draining', 'storage_unavailable', 'stale_epoch'])
+@pytest.mark.parametrize('reason', ['runtime_draining', 'storage_unavailable', 'stale_epoch',
+                                    'invalid_params', 'admission_conflict', 'permission_denied'])
 @pytest.mark.asyncio
 async def test_a_transient_refusal_leaves_the_same_id_resendable(bot, monkeypatch, reason):
     """An owner-state refusal (a drain for restart/update, storage, a fenced epoch) says nothing
@@ -82,6 +69,7 @@ async def test_a_transient_refusal_leaves_the_same_id_resendable(bot, monkeypatc
     refusing.clear()
     again = await deliver(bot.connection, params)
     assert not again.get('refused') and again['admission_id'], again
+    assert (await deliver(bot.connection, params))['admission_id'] == again['admission_id']
     rows = bot.authority.persistence.admissions.list(session_id=bot.chat, pending_only=False)
     assert [row.request_id for row in rows] == ['bot:' + KEY]
 
@@ -133,9 +121,9 @@ async def test_a_refused_delivery_answers_through_the_deliver_contract(bot, monk
     # The fixture's profile_id is no home path: route ``profile`` to this authority, as for a real home.
     monkeypatch.setattr(connection, '_sibling_for', lambda profile: None)
     request = {'id': 1, 'method': 'bot_relay.deliver', 'params': dict(id=KEY, profile='default', message='ping')}
-    refusing = _refuse(monkeypatch, 'permission_denied')
+    refusing = _refuse(monkeypatch, DifferentRouteOwner())
     first = await connection.dispatch(request)
-    assert first['error']['data']['reason'] == 'permission_denied', first
+    assert first['error']['data']['reason'] == 'admission_conflict', first
     refusing.clear()
     again = await connection.dispatch(request)
     assert 'result' in again, again
@@ -159,8 +147,8 @@ async def test_a_refused_receipt_keeps_the_whole_delivery_identity(bot, monkeypa
     category or message conflicts, exactly as an admission-backed receipt does."""
     from gateway.session_bot import deliver
     params = dict(id=KEY, profile='default', message='ping', author=AUTHOR)
-    refusing = _refuse(monkeypatch, 'permission_denied')
-    with pytest.raises(AuthorityRefusal, match='permission_denied'):
+    refusing = _refuse(monkeypatch, DifferentRouteOwner())
+    with pytest.raises(AuthorityRefusal, match='admission_conflict'):
         await deliver(bot.connection, params)
     refusing.clear()
     with pytest.raises(AuthorityRefusal, match='admission_conflict'):
@@ -190,3 +178,189 @@ async def test_a_pin_without_refusal_proof_still_warns(bot, monkeypatch, caplog)
     with caplog.at_level(logging.DEBUG, logger='gateway.session_bot'):
         await scan_receipts(bot.home)
     assert _scan_warnings(caplog, KEY)
+
+
+@pytest.mark.asyncio
+async def test_automatic_retry_survives_three_compressions_after_preparation(bot, monkeypatch):
+    import asyncio
+    from gateway import session_bot, session_local_recovery
+    from tests.gateway.test_local_resume_compression_child import _compress
+    from tests.gateway.test_session_bot_retry import _settle_quietly
+    from tools.bot_live_delivery import read_delivery_result
+
+    authority = bot.authority
+    target = session_bot._target
+    prepare = session_local_recovery.prepare_local_session
+    children = []
+
+    def advance_after_prepare(*args, **kwargs):
+        result = prepare(*args, **kwargs)
+        _, _, route, entry, _ = result
+        parent = entry.session_id
+        child = f'retry-child-{len(children)}'
+        db = authority.persistence
+        _compress(db, parent, child, db.sessions.get(parent).source)
+        assert authority.runner.session_store.advance_compression_session(route, parent, child)
+        children.append(child)
+        return result
+
+    async def racing_target(authority, actor):
+        if actor.transport_id == 'bot-delivery-retry' and not children:
+            with monkeypatch.context() as patch:
+                patch.setattr(session_local_recovery, 'prepare_local_session', advance_after_prepare)
+                return await target(authority, actor)
+        return await target(authority, actor)
+
+    monkeypatch.setattr(session_bot, '_target', racing_target)
+    bot.errors.append('HTTP 503 Service Unavailable')
+    params = dict(id=KEY, profile='default', message='ping')
+    # Isolate the completion watcher so an independent publication wake cannot admit the
+    # retry between route exhaustion and inspecting its receipt.
+    with monkeypatch.context() as patch:
+        patch.setattr('gateway.session_bot_mailbox._start_refresh', lambda *args: None)
+        await session_bot.deliver(bot.connection, params)
+        await _settle_quietly(bot)
+    assert len(children) == 3
+    rows = authority.persistence.admissions
+    assert [r.request_id for r in rows.list(session_id=bot.chat, pending_only=False)] == ['bot:' + KEY]
+    assert read_delivery_result(bot.home, KEY)['status'] == 'claimed'
+    admit = authority.admit_automation
+
+    async def admit_pinned(adapter, event, identity):
+        assert event.metadata['gateway_session_id'] == bot.chat
+        return await admit(adapter, event, identity)
+
+    monkeypatch.setattr(authority, 'admit_automation', admit_pinned)
+    await asyncio.gather(session_bot.deliver(bot.connection, params), session_bot.recover_bot_deliveries(authority))
+    await _settle_quietly(bot)
+    original, retry = rows.list(session_id=bot.chat, pending_only=False)
+    assert [original.request_id, retry.request_id] == ['bot:' + KEY, 'bot:' + KEY + ':retry']
+    assert retry.payload['local_automation_v1']['target'] == children[-1]
+    assert read_delivery_result(bot.home, KEY)['retry_admission_id'] == retry.admission_id
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('switch_at', ['target', 'admission'])
+async def test_automatic_retry_refuses_a_target_owned_by_another_conversation(bot, monkeypatch, switch_at):
+    import asyncio
+    from gateway import session_bot
+    from tests.gateway.test_session_bot_retry import _settle_quietly
+    from tools.bot_live_delivery import read_delivery_result
+
+    authority = bot.authority
+    target = session_bot._target
+    admit = authority.admit_automation
+    store = authority.runner.session_store
+    replacements = []
+
+    async def switch(route):
+        entry = await asyncio.to_thread(store.reset_session, route)
+        replacements.append(entry.session_id)
+        return entry
+
+    async def changed_target(authority, actor):
+        ref, live, entry, displaced = await target(authority, actor)
+        if actor.transport_id == 'bot-delivery-retry' and switch_at == 'target':
+            entry = await switch(live.route)
+        return ref, live, entry, displaced
+
+    async def changed_admission(adapter, event, identity):
+        if identity.endswith(':retry'):
+            assert switch_at == 'admission', 'the target check should have refused the retry'
+            await switch(event.metadata['gateway_session_key'])
+        return await admit(adapter, event, identity)
+
+    monkeypatch.setattr(session_bot, '_target', changed_target)
+    monkeypatch.setattr(authority, 'admit_automation', changed_admission)
+    bot.errors.append('HTTP 503 Service Unavailable')
+    params = dict(id=KEY, profile='default', message='ping')
+    await session_bot.deliver(bot.connection, params)
+    await _settle_quietly(bot)
+    assert read_delivery_result(bot.home, KEY)['retry']['refused'] == 'admission_conflict'
+    assert (await session_bot.deliver(bot.connection, params))['status'] == 'failed'
+    await session_bot.recover_bot_deliveries(authority)
+    assert len(replacements) == 1
+    for sid in (bot.chat, replacements[0]):
+        assert not authority.persistence.admissions.match(session_id=sid, request_id='bot:' + KEY + ':retry')
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('pooled', [True, False])
+async def test_retry_validates_the_binding_at_one_generation(bot, monkeypatch, pooled):
+    from concurrent.futures import ThreadPoolExecutor
+    from gateway import session_bot
+    from tests.gateway.test_local_resume_compression_child import _compress
+    from tests.gateway.test_session_bot_retry import _settle_quietly
+
+    db = bot.authority.persistence
+    probe = db.bindings.compression_adoptable
+    target = session_bot._target
+    child = 'binding-validation-child'
+    advanced = []
+
+    def advance(binding):
+        result = probe(binding)
+        if not advanced:
+            advanced.append(binding.current_target)
+            def publish():
+                _compress(db, binding.current_target, child, db.sessions.get(binding.current_target).source)
+                assert bot.authority.runner.session_store.advance_compression_session(
+                    binding.route, binding.current_target, child)
+            with ThreadPoolExecutor(max_workers=1) as writer:
+                writer.submit(publish).result(timeout=60)
+        return result
+
+    async def retry_target(authority, actor):
+        if actor.transport_id == 'bot-delivery-retry':
+            with monkeypatch.context() as patch:
+                if not pooled:
+                    from tests.fixtures.storage_holder import raw_holder
+                    patch.setattr(raw_holder(db), '_checkout_read_conn', lambda **kwargs: None)
+                patch.setattr(db.bindings, 'compression_adoptable', advance)
+                return await target(authority, actor)
+        return await target(authority, actor)
+
+    monkeypatch.setattr(session_bot, '_target', retry_target)
+    bot.errors.append('HTTP 503 Service Unavailable')
+    params = dict(id=KEY, profile='default', message='ping')
+    await session_bot.deliver(bot.connection, params)
+    await _settle_quietly(bot)
+    await session_bot.deliver(bot.connection, params)
+    await _settle_quietly(bot)
+    assert advanced == [bot.chat]
+    original, retry = db.admissions.list(session_id=bot.chat, pending_only=False)
+    assert [original.request_id, retry.request_id] == ['bot:' + KEY, 'bot:' + KEY + ':retry']
+    assert retry.payload['local_automation_v1']['target'] == child
+
+
+@pytest.mark.asyncio
+async def test_a_released_title_requires_a_fresh_delivery(bot, monkeypatch):
+    from gateway import session_bot
+    from tests.fixtures.storage_seed import seed_session
+    from tests.gateway.test_session_bot_retry import _settle_quietly
+
+    db = bot.authority.persistence
+    monkeypatch.setattr('gateway.run._load_gateway_config',
+                        lambda *_path: {'platform_toolsets': {'cli': []}, 'model': {'default': 'fixture'}})
+    db.sessions.set_title(bot.chat, 'Earlier conversation')
+    former = 'retired-api-chat'
+    seed_session(db, former, 'api_server', title='Bot Chat')
+    retitle = db.sessions.retitle_canonical_bot_chat
+
+    def already_released(sid, title):
+        # The route reset owns the first successful conditional rename.
+        assert retitle(sid, title)
+        return retitle(sid, title)
+
+    params = dict(id=KEY, profile='default', message='ping', session_id=former)
+    with monkeypatch.context() as patch:
+        patch.setattr(db.sessions, 'retitle_canonical_bot_chat', already_released)
+        with pytest.raises(AuthorityRefusal, match='admission_conflict'):
+            await session_bot.deliver(bot.connection, params)
+
+    replacement = db.sessions.get_by_title('Bot Chat').session_id
+    assert replacement != former
+    assert not db.admissions.match(request_id='bot:' + KEY)
+    answer = await session_bot.deliver(bot.connection, dict(params, session_id=replacement))
+    await _settle_quietly(bot)
+    assert [row.admission_id for row in db.admissions.match(request_id='bot:' + KEY)] == [answer['admission_id']]

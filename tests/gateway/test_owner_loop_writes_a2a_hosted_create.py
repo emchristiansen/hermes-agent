@@ -134,14 +134,14 @@ def test_existing_hosted_create_repairs_cold_mirror_while_loop_serves_callbacks(
             store._save()
 
     asyncio.run_coroutine_threadsafe(evict(), loop).result()
-    save = store._save
+    save = store._persist_routing_data
     entered, callback = threading.Event(), threading.Event()
 
-    def repair():
+    def repair(*args):
         entered.set()
-        return save()
+        return save(*args)
 
-    monkeypatch.setattr(store, '_save', repair)
+    monkeypatch.setattr(store, '_persist_routing_data', repair)
     # Match the existing hosted writer probe's five-second timeout.
     probe_timeout = 5
     with closing(sqlite3.connect(store_location(authority.persistence.scope))) as writer:

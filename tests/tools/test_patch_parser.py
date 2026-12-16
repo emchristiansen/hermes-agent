@@ -861,6 +861,137 @@ class TestMoveThenUpdateSameFile:
         assert "already exists" in (result.error or "")
 
 
+def test_move_to_without_content_delta_in_mixed_patch(tmp_path):
+    from tools.environments.local import LocalEnvironment
+    from tools.file_operations import ShellFileOperations
+
+    original = b"keep these bytes\r\nincluding the last line"
+    source = tmp_path / "source.txt"
+    destination = tmp_path / "renamed.txt"
+    edited = tmp_path / "edited.txt"
+    source.write_bytes(original)
+    edited.write_text("before\n", encoding="utf-8")
+    patch = (
+        "*** Begin Patch\n"
+        "*** Update File: source.txt\n"
+        "*** Move to: renamed.txt\n"
+        "@@\n"
+        " keep these bytes\n"
+        "*** Update File: edited.txt\n"
+        "@@\n"
+        "-before\n"
+        "+after\n"
+        "*** End Patch"
+    )
+
+    result = ShellFileOperations(LocalEnvironment(cwd=str(tmp_path))).patch_v4a(patch)
+
+    assert result.success, result.error
+    assert not source.exists()
+    assert destination.read_bytes() == original
+    assert edited.read_bytes() == b"after\n"
+    assert result.files_modified == ["source.txt -> renamed.txt", "edited.txt"]
+
+
+def test_lone_move_to_without_hunks(tmp_path):
+    from tools.environments.local import LocalEnvironment
+    from tools.file_operations import ShellFileOperations
+
+    source = tmp_path / "source.txt"
+    destination = tmp_path / "renamed.txt"
+    source.write_bytes(b"no trailing newline")
+    patch = (
+        "*** Begin Patch\n"
+        "*** Update File: source.txt\n"
+        "*** Move to: renamed.txt\n"
+        "*** End Patch"
+    )
+
+    result = ShellFileOperations(LocalEnvironment(cwd=str(tmp_path))).patch_v4a(patch)
+
+    assert result.success, result.error
+    assert not source.exists()
+    assert destination.read_bytes() == b"no trailing newline"
+    assert result.files_modified == ["source.txt -> renamed.txt"]
+
+
+def test_move_to_applies_hunks_at_the_destination():
+    patch = (
+        "*** Begin Patch\n"
+        "*** Update File: before.txt\n"
+        "*** Move to: after.txt\n"
+        "@@\n"
+        "-old text\n"
+        "+new text\n"
+        "*** End Patch"
+    )
+    operations, error = parse_v4a_patch(patch)
+    assert error is None
+    file_ops = _DictFileOps({"before.txt": "old text\n"})
+
+    result = apply_v4a_operations(operations, file_ops)
+
+    assert result.success, result.error
+    assert file_ops.files == {"after.txt": "new text\n"}
+    assert result.files_modified == ["before.txt -> after.txt", "after.txt"]
+
+
+def test_move_to_reports_a_typed_failure_for_an_occupied_destination(tmp_path):
+    from tools.environments.local import LocalEnvironment
+    from tools.file_operations import ShellFileOperations
+
+    source = tmp_path / "source.txt"
+    destination = tmp_path / "occupied.txt"
+    source.write_bytes(b"source")
+    destination.write_bytes(b"destination")
+    patch = (
+        "*** Begin Patch\n"
+        "*** Update File: source.txt\n"
+        "*** Move to: occupied.txt\n"
+        "*** End Patch"
+    )
+
+    result = ShellFileOperations(LocalEnvironment(cwd=str(tmp_path))).patch_v4a(patch)
+
+    assert result.success is False
+    assert result.files_modified == []
+    assert result.to_dict()["move_failures"] == [{
+        "source": "source.txt",
+        "destination": "occupied.txt",
+        "detail": "destination already exists — move would overwrite",
+    }]
+    assert source.read_bytes() == b"source"
+    assert destination.read_bytes() == b"destination"
+
+
+def test_failed_move_to_does_not_apply_its_hunks_to_the_destination():
+    class RejectedMove(_DictFileOps):
+        def move_file(self, src, dst):
+            self.files[dst] = "old text\n"
+            return SimpleNamespace(error="the destination appeared during the move")
+
+    patch = (
+        "*** Begin Patch\n"
+        "*** Update File: before.txt\n"
+        "*** Move to: after.txt\n"
+        "@@\n"
+        "-old text\n"
+        "+new text\n"
+        "*** End Patch"
+    )
+    operations, error = parse_v4a_patch(patch)
+    assert error is None
+    file_ops = RejectedMove({"before.txt": "old text\n"})
+
+    result = apply_v4a_operations(operations, file_ops)
+
+    assert result.success is False
+    assert result.files_modified == []
+    assert result.move_failures[0].source == "before.txt"
+    assert result.move_failures[0].destination == "after.txt"
+    assert file_ops.files == {"before.txt": "old text\n", "after.txt": "old text\n"}
+
+
 class TestCrlfPatchBody:
     """A CRLF-encoded patch body must not inject stray carriage returns."""
 

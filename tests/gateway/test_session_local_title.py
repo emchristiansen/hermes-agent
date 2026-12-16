@@ -9,7 +9,7 @@ from gateway.config import Platform
 from gateway.session import SessionSource
 from gateway.session_authority import LiveSession, SessionAuthority
 from gateway.session_contract import SessionActor
-from gateway.session_local_title import resolve_titled_session
+from gateway.session_local_title import resolve_titled_session_async
 from persistence.core.errors import AuthorityRefusal
 from persistence_assembly import open_persistence, profile_scope
 from tests.fixtures.storage_holder import raw_holder
@@ -45,7 +45,7 @@ def test_title_resolves_like_classic_cli_and_never_confirms_foreign_titles(tmp_p
         human = SessionActor('human', 'owned', frozenset({'session:read'}), 'viewer')
 
         def resolve(title):
-            return asyncio.run(resolve_titled_session(authority, human, title)).session_id
+            return asyncio.run(resolve_titled_session_async(authority, human, title)).session_id
         # Latest "<title> #N" continuation wins over the bare title (classic lineage rule).
         assert resolve('thread') == 'local-a2'
         assert resolve('thread #2') == 'local-a2'
@@ -54,7 +54,7 @@ def test_title_resolves_like_classic_cli_and_never_confirms_foreign_titles(tmp_p
         for foreign in ('private', 'telegram thread', 'nope'):
             with pytest.raises(AuthorityRefusal, match='not_found'):
                 resolve(foreign)
-        assert asyncio.run(resolve_titled_session(authority, human, 'nope', missing_ok=True)) is None
+        assert asyncio.run(resolve_titled_session_async(authority, human, 'nope', missing_ok=True)) is None
         with pytest.raises(AuthorityRefusal, match='invalid_params'):
             resolve('')
 
@@ -66,7 +66,7 @@ def test_resolve_titled_session_skips_deliberately_archived_bot_chat(tmp_path):
         assert db.sessions.set_hidden('local-retired', True)
         _write_sql(db, 'UPDATE sessions SET archived = 1, auto_archived = 0 WHERE id = ?', ('local-retired',))
         human = SessionActor('human', 'owned', frozenset({'session:read'}), 'viewer')
-        assert asyncio.run(resolve_titled_session(authority, human, 'Bot Chat', missing_ok=True)) is None
+        assert asyncio.run(resolve_titled_session_async(authority, human, 'Bot Chat', missing_ok=True)) is None
 
 
 def test_resolve_titled_session_finds_recoverable_auto_archived_bot_chat(tmp_path):
@@ -77,6 +77,6 @@ def test_resolve_titled_session_finds_recoverable_auto_archived_bot_chat(tmp_pat
         db.sessions.end('local-reaped', 'ws_orphan_reap')
         _write_sql(db, 'UPDATE sessions SET archived = 1 WHERE id = ?', ('local-reaped',))  # pre-#139779 reaper state
         human = SessionActor('human', 'owned', frozenset({'session:read'}), 'viewer')
-        ref = asyncio.run(resolve_titled_session(authority, human, 'Bot Chat', missing_ok=True))
+        ref = asyncio.run(resolve_titled_session_async(authority, human, 'Bot Chat', missing_ok=True))
         assert ref is not None
         assert ref.session_id == 'local-reaped'
