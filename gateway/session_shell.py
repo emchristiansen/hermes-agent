@@ -29,7 +29,7 @@ async def shell_exec(connection, ref, params):
             or not ref.session_id or not isinstance(command, str) or not command.strip()):
         raise AuthorityRefusal('invalid_params')
     from gateway.session_busy_controls import authorize
-    authorize(connection, ref, params, 'session:control')
+    await authorize(connection, ref, params, 'session:control')
     authority = connection.authority
     authority._require_admission_open()
     from gateway.session_local import authorize_local_source

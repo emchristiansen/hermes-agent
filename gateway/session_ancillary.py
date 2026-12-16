@@ -44,7 +44,7 @@ async def subagent_control(connection, ref, params, *, steer):
         raise AuthorityRefusal('invalid_params')
     if ref.session_id not in connection.authority.sessions:
         raise AuthorityRefusal('not_found')
-    authorize(connection, ref, params, 'session:control')
+    await authorize(connection, ref, params, 'session:control')
     live, sub = connection.authority.sessions[ref.session_id], params['subagent_id']
     with live.event_stream.lock:
         _require_current_route(connection.authority, ref)
@@ -70,7 +70,7 @@ async def show_tools(connection, ref, params):
     authority = connection.authority
     if ref.session_id not in authority.sessions:
         raise AuthorityRefusal('not_found')
-    authorize(connection, ref, params, 'session:read')
+    await authorize(connection, ref, params, 'session:read')
     from gateway.session_authorities import owner_scope
     from gateway.session_policy import policy_for_source
     policy = policy_for_source(authority.runner, authority.sessions[ref.session_id].source)
@@ -114,7 +114,7 @@ async def reload_skills(connection, ref, params):
     authority = connection.authority
     if ref.session_id not in authority.sessions:
         raise AuthorityRefusal('not_found')
-    authorize(connection, ref, params, 'session:control')
+    await authorize(connection, ref, params, 'session:control')
     from gateway.session_authorities import owner_scope
     from gateway.session_policy import policy_for_source, policy_scope
     policy = policy_for_source(authority.runner, authority.sessions[ref.session_id].source)
@@ -150,7 +150,7 @@ async def attach_file(connection, ref, params):
         raise AuthorityRefusal('invalid_params')
     if ref.session_id not in connection.subscriptions:
         raise AuthorityRefusal('permission_denied')
-    authorize(connection, ref, params, 'session:submit')
+    await authorize(connection, ref, params, 'session:submit')
     if staged_upload is not None and not _reachable_upload_home(connection, staged_upload.get('profile_home')):
         raise AuthorityRefusal('permission_denied')
     from gateway.session_policy import policy_for_source
@@ -210,7 +210,7 @@ async def approvals(connection, ref, params, *, ack=False):
     authority = connection.authority
     if ref.session_id not in authority.sessions:
         raise AuthorityRefusal('not_found')
-    authorize(connection, ref, params, 'session:read')
+    await authorize(connection, ref, params, 'session:read')
     live = authority.sessions[ref.session_id]
     with live.event_stream.lock:
         pending = [(route, prompt) for route, prompt in live.controls.pending.values() if prompt['kind'] == 'approval']
@@ -233,7 +233,7 @@ async def read(connection, ref, params, *, kind):
     # Cold adoption belongs to session.resume, never an ancillary poll.
     if ref.session_id not in authority.sessions:
         raise AuthorityRefusal('not_found')
-    authorize(connection, ref, params, 'session:read')
+    await authorize(connection, ref, params, 'session:read')
     # In a worker thread (it inherits the dispatch's owner scope): the projection takes the session's
     # event lock, which every streamed token takes too, reads state.db (compression lineage, local
     # receipt, control meta) and the process registry under its lock. Clients poll these every 1-5 s per
@@ -271,13 +271,13 @@ def _project(authority, ref, params, kind):
     return {'processes': process_snapshot(authority, ref, agent, records)}
 
 
-def _owned_targets(connection, ref, params, *, select):
+async def _owned_targets(connection, ref, params, *, select):
     """``(registry, ids)``: the session's own processes (what ``process.list`` shows) that
     ``select(process)`` keeps; ``(None, [])`` when no process was ever registered here."""
     authority = connection.authority
     if ref.session_id not in authority.sessions:
         raise AuthorityRefusal('not_found')
-    authorize(connection, ref, params, 'session:control')
+    await authorize(connection, ref, params, 'session:control')
     live = authority.sessions[ref.session_id]
     with live.event_stream.lock:
         _require_current_route(authority, ref)
@@ -298,7 +298,7 @@ async def kill_process(connection, ref, params):
     if (set(params) - {'session_id', 'process_id', 'profile'} or not ref.session_id
             or not isinstance(params.get('process_id'), str) or not params['process_id']):
         raise AuthorityRefusal('invalid_params')
-    registry, ids = _owned_targets(connection, ref, params, select=lambda p: p.id == params['process_id'])
+    registry, ids = await _owned_targets(connection, ref, params, select=lambda p: p.id == params['process_id'])
     if not ids:
         # Never ``not_found``: Desktop reads that reason as "this chat is gone" (dokterdok N64).
         raise AuthorityRefusal('process_not_found')
@@ -397,7 +397,7 @@ async def _commit_session_mcp(connection, ref, params):
     live = authority.sessions.get(sid) if sid else None
     if live is None or live.source is None or live.source.platform != Platform.LOCAL:
         return None
-    authorize(connection, ref, params, 'session:control')
+    await authorize(connection, ref, params, 'session:control')
     from gateway.session_policy_refresh import commit_refresh
     try:
         return 'applied' if await commit_refresh(authority, ref, mcp_only=True) else 'unchanged'
@@ -414,7 +414,7 @@ async def stop_processes(connection, ref, params):
     ``persist_on_release`` job of THIS session is still reached (#41225)."""
     if set(params) - {'session_id', 'profile'} or not isinstance(ref.session_id, str) or not ref.session_id:
         raise AuthorityRefusal('invalid_params')
-    registry, targets = _owned_targets(connection, ref, params,
+    registry, targets = await _owned_targets(connection, ref, params,
                                        select=lambda p: not p.exited or p._scope_stop_pending)
 
     def kill():

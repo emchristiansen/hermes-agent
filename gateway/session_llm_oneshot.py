@@ -234,7 +234,7 @@ async def oneshot(connection, ref, params):
     _validate(params)
     authority = connection.authority
     if ref.session_id:
-        authorize(connection, ref, params, 'session:read')
+        await authorize(connection, ref, params, 'session:read')
         runtime = _session_runtime(authority, ref)
     else:
         from gateway.session_authorities import require_serving

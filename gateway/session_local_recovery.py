@@ -369,9 +369,18 @@ def _fit_archive(live_rows, display):
     return kept[::-1], truncated
 
 
+async def transcript_target_async(authority, ref):
+    live = authority.sessions[ref.session_id]
+    if live.source is not None and live.source.platform == Platform.LOCAL:
+        await restore_local_session_async(authority, ref.session_id)
+        receipt = await asyncio.to_thread(authority_persistence(authority).bindings.receipt, ref.session_id)
+        return receipt.current_target
+    return await asyncio.to_thread(authority.physical_target, ref)
+
+
 async def prepare_history(authority, ref):
     """``local_history``'s lineage read, off the owner loop; the locked part re-reads only the live tip."""
-    target = transcript_target(authority, ref)
+    target = await transcript_target_async(authority, ref)
     return target, await asyncio.to_thread(display_rows, authority_persistence(authority), target)
 
 
@@ -428,8 +437,10 @@ def local_history(authority, ref, prepared=None):
     compaction since then re-reads the lineage here. When the byte budget left older archived rows out
     (``display_rows``), the first row carries ``archived_truncated: true``.
     """
-    store = authority_persistence(authority)
-    target = transcript_target(authority, ref)
+    return history_at_target(authority_persistence(authority), transcript_target(authority, ref), prepared)
+
+
+def history_at_target(store, target, prepared):
     read_live, display, truncated = (prepared[1] if prepared is not None and prepared[0] == target
                                      else display_rows(store, target))
     live = _live_rows(store, target)

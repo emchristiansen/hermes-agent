@@ -26,7 +26,7 @@ async def subagent_transcript(connection, ref, params, binding, held, limit, inl
     # Cold adoption belongs to session.resume, never a child poll.
     if ref.session_id not in authority.sessions:
         raise AuthorityRefusal('not_found')
-    authorize(connection, ref, params, 'session:read')
+    await authorize(connection, ref, params, 'session:read')
     return await asyncio.to_thread(_read, authority, authority.sessions[ref.session_id], ref, binding, held,
                                    limit, inline_images)
 

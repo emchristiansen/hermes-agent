@@ -89,7 +89,7 @@ async def resolve_local_target_async(authority, actor, sid):
         if 'session:read' not in actor.capabilities:
             raise AuthorityRefusal('permission_denied')
         if ref.session_id in authority.sessions:
-            authority.authorize(actor, ref, 'session:read')
+            await authority.authorize_async(actor, ref, 'session:read')
             if not bound:
                 return ref
         elif not bound and await asyncio.to_thread(authority_persistence(authority).sessions.get, ref.session_id) is None:
@@ -97,7 +97,7 @@ async def resolve_local_target_async(authority, actor, sid):
         await restore_local_session_async(authority, ref.session_id)
         if bound and ref.session_id != sid:
             await asyncio.to_thread(_verify_restored_target, authority, ref, sid)
-        authority.authorize(actor, ref, 'session:read')
+        await authority.authorize_async(actor, ref, 'session:read')
         return ref
     store_owner = await asyncio.to_thread(authority_persistence(authority).sessions.store_owner)
     receipt = _legacy_receipt(authority, actor, row, store_owner=store_owner)
