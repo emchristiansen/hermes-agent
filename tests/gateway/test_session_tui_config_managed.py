@@ -4,6 +4,8 @@ kept winning on every read. A managed scope that pins something else must not bl
 """
 from types import SimpleNamespace
 
+from unittest.mock import AsyncMock
+
 import pytest
 import hermes_yaml as yaml
 from persistence.core.errors import AuthorityRefusal
@@ -81,11 +83,11 @@ def test_owner_global_reasoning_level_is_refused_before_anything_changes(home, m
 
     async def commit(authority, actor, ref, value, persist_global):
         calls.append(("commit", persist_global))
-    monkeypatch.setattr(session_tui_config, "_authorize_write", lambda *a: None)
+    monkeypatch.setattr(session_tui_config, "_authorize_write", AsyncMock(return_value=None))
     monkeypatch.setattr(session_setting_commands, "commit_reasoning_command", commit)
     runner = SimpleNamespace(_apply_reasoning_selection=lambda route, platform, value, persist_global: calls.append(
         ("apply", persist_global)))
-    authority = SimpleNamespace(profile_id=str(home), authorize=lambda *a: None, runner=runner,
+    authority = SimpleNamespace(profile_id=str(home), authorize_async=AsyncMock(return_value=None), runner=runner,
                                 sessions={"s": SimpleNamespace(route="s")})
     connection = SimpleNamespace(authority=authority, actor=SimpleNamespace(subject="owner"))
     params = {"session_id": "s", "key": "reasoning", "value": "high", "scope": scope}

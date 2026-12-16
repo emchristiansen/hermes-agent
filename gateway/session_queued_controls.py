@@ -77,7 +77,8 @@ def pending_rows(authority, ref):
 async def _queued(connection, ref, admission_id):
     from gateway.session_authority import admission_row
     receipt = await connection.authority.receipt(connection.actor, ref, admission_id)
-    return receipt, admission_row(authority_persistence(connection.authority).admissions.get(admission_id=admission_id))
+    return receipt, admission_row(await asyncio.to_thread(
+        authority_persistence(connection.authority).admissions.get, admission_id=admission_id))
 
 
 def steer_transfers(authority, session_id, generation):
@@ -183,7 +184,7 @@ def _deliver(authority, session_id, generation, agent, row):
 
 async def steer_queued(connection, ref, params):
     authority, admission_id = connection.authority, params['admission_id']
-    authority.authorize(connection.actor, ref, 'session:control')
+    await authority.authorize_async(connection.actor, ref, 'session:control')
     receipt, row = await _queued(connection, ref, admission_id)
     if steer_replayed(row):
         if row['outcome'] == STEERING:

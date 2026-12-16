@@ -252,7 +252,7 @@ async def _target(authority, actor):
             except AuthorityRefusal:
                 await asyncio.to_thread(title.check, store)
                 raise
-        authority.authorize(actor, ref, 'session:submit')
+        await authority.authorize_async(actor, ref, 'session:submit')
         live = authority.sessions[ref.session_id]
         route = live.route
         entry = await asyncio.to_thread(routes.lookup_by_session_key, route)
@@ -977,7 +977,7 @@ async def _receipt_answer(authority, actor, home, record, identity, retry_path=N
     _require_same_delivery(record, actor, *identity)
     if not record.get('admission_id'):
         return _refused_answer(record)
-    authority.authorize(actor, SessionRef(authority.profile_id, record['session_id']), 'session:submit')
+    await authority.authorize_async(actor, SessionRef(authority.profile_id, record['session_id']), 'session:submit')
     if retry_path is not None:
         await _maybe_retry(authority, home, retry_path, record)
     return await _publish_result(authority, home, record)
