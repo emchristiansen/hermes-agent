@@ -163,7 +163,7 @@ class SessionLifecycleMixin:
 
     def _update_entry(self, session_key: str, mutate) -> bool:
         """Persist metadata separately from structural changes to the session ID."""
-        with routing_lock(self):
+        with self._candidate_gate, routing_lock(self):
             entry = self._entry_locked(session_key)
             if entry is None:
                 return False
@@ -184,7 +184,7 @@ class SessionLifecycleMixin:
 
     def _update_all_entries_locked(self, mutate) -> int:
         """Persist changed markers together, including rows for unavailable platforms."""
-        with routing_lock(self):
+        with self._candidate_gate, routing_lock(self):
             self._ensure_loaded_locked()
             changed = {key: entry.to_dict() for key, entry in self._entries.items() if mutate(entry)}
             held = getattr(self, "_unparsed_routes", None) or {}

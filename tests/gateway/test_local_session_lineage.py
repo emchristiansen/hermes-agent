@@ -8,6 +8,7 @@ import pytest
 from tests.fixtures.storage_holder import policy_key, raw_holder
 from tests.fixtures.storage_read import session_row
 from tests.fixtures.storage_seed import seed_session
+from tests.lock_contention import ContentionObservedLock
 
 
 @pytest.mark.asyncio
@@ -97,7 +98,7 @@ async def test_local_lineage_transitions_preserve_owner_or_roll_back(tmp_path, m
     # A local receipt reset commits before publishing its replacement to loop readers.
     writing, looked_up = threading.Event(), threading.Event()
     # Bound both rendezvous so a reader holding the wrong lock fails the test.
-    rendezvous_seconds = 10
+    rendezvous_seconds = 60
 
     def wait_for_lookup(callback, **kwargs):
         writing.set()
@@ -106,21 +107,35 @@ async def test_local_lineage_transitions_preserve_owner_or_roll_back(tmp_path, m
 
     with monkeypatch.context() as during_reset:
         during_reset.setattr(holder, '_execute_write', wait_for_lookup)
+        gate, save = ContentionObservedLock(), ContentionObservedLock()
+        # The metadata writer can reach either lock while reset owns both.
+        save.contended = gate.contended
+        during_reset.setattr(second.session_store, '_candidate_write_lock', gate, raising=False)
+        during_reset.setattr(second.session_store, '_save_lock', save, raising=False)
         pending = asyncio.create_task(asyncio.to_thread(second.session_store.reset_session, live.route))
         try:
             assert await asyncio.to_thread(writing.wait, rendezvous_seconds)
             assert second.session_store.lookup_by_session_key(live.route).session_id == 'compressed'
+            metadata = asyncio.create_task(asyncio.to_thread(
+                second.session_store.set_session_metadata, live.route, 'color', 'blue'))
+            assert await asyncio.to_thread(gate.contended.wait, rendezvous_seconds)
         finally:
             looked_up.set()
             reset = await pending
+        assert await metadata
     await asyncio.to_thread(second.session_store._persist_routing_data, *older_snapshot)
     routing = db.routing.load_routing_entries(routing_scope=second.session_store._routing_scope())
-    assert json.loads(routing[live.route])['session_id'] == reset.session_id
+    persisted = json.loads(routing[live.route])
+    assert persisted['session_id'] == db.bindings.receipt(ref.session_id).current_target == reset.session_id
+    assert persisted['metadata']['color'] == 'blue'
     assert reset.session_id != 'compressed'
     assert session_row(db, reset.session_id)['cwd'] == params['cwd']
     assert session_row(db, reset.session_id)['model'] == params['model']
     third = runner()
     recovered = await initialize_session_authority(third, profile_id='fixture', instance_id='third')
+    reopened = third.session_store.lookup_by_session_key(live.route)
+    assert reopened.session_id == reset.session_id
+    assert reopened.metadata['color'] == 'blue'
     snapshot = await recovered.attach(actor, ref)
     assert snapshot.history == ()  # reset is a deliberate history boundary, not a fork
     assert snapshot.pending[0].admission_id == queued.admission_id

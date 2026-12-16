@@ -1142,7 +1142,7 @@ class SessionStore(
     ) -> None:
         """Update lightweight session metadata after an interaction; internal turns pass
         ``touch_activity=False`` so the reset-policy clock does not advance."""
-        with routing_lock(self):
+        with self._candidate_gate, routing_lock(self):
             entry = self._entry_locked(session_key)
             if entry is None:
                 return

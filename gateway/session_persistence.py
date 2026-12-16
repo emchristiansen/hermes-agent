@@ -1020,7 +1020,7 @@ class SessionPersistenceMixin:
 
     def _save_entries(self) -> None:
         """Snapshot latest state under ``_lock`` and persist after releasing it."""
-        with self._lock:
+        with self._candidate_gate, self._lock:
             data, generation = self._snapshot_routing_locked()
         self._persist_routing_data(data, generation)
 
@@ -1061,7 +1061,7 @@ class SessionPersistenceMixin:
         """Upsert one routing entry at the revision reserved when its contents were captured."""
         require_routing_worker(getattr(self, "_routing_owner_loop", None))
         if revision is None:
-            with self._lock:
+            with self._candidate_gate, self._lock:
                 entry = self._entries.get(session_key)
                 if entry is None:
                     return
