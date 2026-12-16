@@ -73,13 +73,13 @@ class HostedRoomAuthorityRPC:
         return await getattr(self, '_' + operation)(params)
 
     async def _resolve_exact(self, params):
-        if authority_persistence(self.authority).sessions.get(self.ref.session_id) is None:
+        if await asyncio.to_thread(authority_persistence(self.authority).sessions.get, self.ref.session_id) is None:
             return None
         return await self._resume(params)
 
     async def _create(self, params):
         store = authority_persistence(self.authority)
-        if store.sessions.get(self.ref.session_id) is not None:
+        if await asyncio.to_thread(store.sessions.get, self.ref.session_id) is not None:
             return await self._resume(params)
         from gateway.run import _load_gateway_config, _resolve_gateway_model
         from gateway.session_policy import build_policy
@@ -118,8 +118,10 @@ class HostedRoomAuthorityRPC:
     async def _rows(self):
         await self.authority.authorize_async(self.principal, self.ref, 'session:read')
         from gateway.session_authority import admission_row
-        rows = [admission_row(row) for row in authority_persistence(self.authority).admissions.list(
-            session_id=self.ref.session_id, pending_only=False)]
+        records = await asyncio.to_thread(authority_persistence(self.authority).admissions.list,
+                                          session_id=self.ref.session_id, pending_only=False)
+        await self.authority.authorize_async(self.principal, self.ref, 'session:read')
+        rows = [admission_row(row) for row in records]
         result = []
         for row in rows:
             if not same_owner(row['principal_id'], self.principal.subject) or not row['request_id'].startswith('hosted:'):
@@ -136,7 +138,7 @@ class HostedRoomAuthorityRPC:
 
     async def _terminal(self, row, task, generation, *, notify=True):
         from gateway.session_results import admission_result
-        saved = admission_result(authority_persistence(self.authority), row['admission_id'])
+        saved = await asyncio.to_thread(admission_result, authority_persistence(self.authority), row['admission_id'])
         # Unknown discard and queued cancellation never ran: no result exists to recover.
         if saved is None and row['outcome'] not in _RESULTLESS_OUTCOMES:
             raise AuthorityRefusal('storage_unavailable')
@@ -199,15 +201,17 @@ class HostedRoomAuthorityRPC:
                 await self._terminal(row, task, generation)
 
     async def _history(self, params):
-        from gateway.session_local_recovery import local_history, prepare_history, validate_transcript_route
+        from gateway.session_local_recovery import history_at_target, prepare_history, transcript_target_async
         # Authorize (restoring a cold room session) before the read names its live entry, and again after
         # the await (``_rows``): a delete in between answers not_found, never a KeyError.
         await self.authority.authorize_async(self.principal, self.ref, 'session:read')
         prepared = await prepare_history(self.authority, self.ref)
-        await validate_transcript_route(self.authority, self.ref)
         rows = await self._rows()
-        history = self.authority.unless_deleted(
-            self.ref, lambda: list(local_history(self.authority, self.ref, prepared)))
+        target = await transcript_target_async(self.authority, self.ref)
+        history = await asyncio.to_thread(
+            self.authority.unless_deleted, self.ref, partial(
+                history_at_target, authority_persistence(self.authority), target, prepared))
+        await self.authority.authorize_async(self.principal, self.ref, 'session:read')
         for row, task, generation in rows:
             if row['status'] == 'terminal':
                 receipt = await self._terminal(row, task, generation)

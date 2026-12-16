@@ -365,17 +365,6 @@ async def validate_transcript_route(authority, ref):
             raise
 
 
-async def transcript_target_async(authority, ref):
-    live = authority.sessions.get(ref.session_id)
-    if live is None:
-        raise AuthorityRefusal('not_found')
-    if live.source is not None and live.source.platform == Platform.LOCAL:
-        await validate_transcript_route(authority, ref)
-        receipt = await asyncio.to_thread(authority_persistence(authority).bindings.receipt, ref.session_id)
-        return receipt.current_target
-    return authority.physical_target(ref)
-
-
 # A resume reply's rows reach Ink twice (``messages`` and ``display_messages``). Archived rows are display-only
 # and fill only what the live rows leave of this budget, so they keep the reply well under the gateway clients'
 # 8 MiB WebSocket frame cap (``hermes_cli/gateway_client.py``) and never push a reply main could send past it.
@@ -424,9 +413,32 @@ def _fit_archive(live_rows, display):
     return kept[::-1], truncated
 
 
+async def transcript_target_async(authority, ref):
+    sid = ref.session_id
+    live = authority.sessions.get(sid)
+    if live is None:
+        raise AuthorityRefusal('not_found')
+    store = authority_persistence(authority)
+    try:
+        if live.source is not None and live.source.platform == Platform.LOCAL:
+            await restore_local_session_async(authority, sid)
+            receipt = await asyncio.to_thread(store.bindings.receipt, sid)
+            target = receipt.current_target
+        else:
+            target = await asyncio.to_thread(authority.physical_target, ref)
+    except AuthorityRefusal:
+        # A delete can commit before the owner loop retires the live entry.
+        if await asyncio.to_thread(store.sessions.get, sid) is None:
+            raise AuthorityRefusal('not_found') from None
+        raise
+    if authority.sessions.get(sid) is not live:
+        raise AuthorityRefusal('not_found')
+    return target
+
+
 async def prepare_history(authority, ref):
     """``local_history``'s lineage read, off the owner loop; the locked part re-reads only the live tip."""
-    target = transcript_target(authority, ref)
+    target = await transcript_target_async(authority, ref)
     return target, await asyncio.to_thread(display_rows, authority_persistence(authority), target)
 
 
@@ -483,8 +495,10 @@ def local_history(authority, ref, prepared=None):
     compaction since then re-reads the lineage here. When the byte budget left older archived rows out
     (``display_rows``), the first row carries ``archived_truncated: true``.
     """
-    store = authority_persistence(authority)
-    target = transcript_target(authority, ref)
+    return history_at_target(authority_persistence(authority), transcript_target(authority, ref), prepared)
+
+
+def history_at_target(store, target, prepared):
     read_live, display, truncated = (prepared[1] if prepared is not None and prepared[0] == target
                                      else display_rows(store, target))
     live = _live_rows(store, target)

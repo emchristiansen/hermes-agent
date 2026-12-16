@@ -58,13 +58,13 @@ def _execution_state(pending) -> str:
     return 'unknown' if 'unknown' in statuses else ('running' if 'started' in statuses else 'idle')
 
 
-def _readable(authority, actor, session_id) -> bool:
+async def _readable(authority, actor, session_id) -> bool:
     if session_id not in authority.sessions:
         return False  # retired since the snapshot: a listing never restores a session
     from gateway.session_retirement import LISTING_READ
     token = LISTING_READ.set(True)
     try:
-        authority.authorize(actor, SessionRef(actor.profile_id, session_id), 'session:read')
+        await authority.authorize_async(actor, SessionRef(actor.profile_id, session_id), 'session:read')
     except AuthorityRefusal as exc:
         if exc.reason not in _SKIPPED_REASONS:
             raise
@@ -81,7 +81,7 @@ async def live_entries(authority, actor) -> list[LiveEntry]:
     entries = []
     snapshot = tuple(authority.sessions)
     for start in range(0, len(snapshot), LISTING_BATCH):
-        batch = [sid for sid in snapshot[start:start + LISTING_BATCH] if _readable(authority, actor, sid)]
+        batch = [sid for sid in snapshot[start:start + LISTING_BATCH] if await _readable(authority, actor, sid)]
         if not batch:
             continue
         rows, pending = await asyncio.to_thread(_store_facts, authority_persistence(authority), batch)

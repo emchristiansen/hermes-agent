@@ -86,9 +86,10 @@ async def resolve_latest_session(authority, actor, family, workspace=None):
         # A launch stub (the CLI crashed or a resume failed before the first turn) is the newest row
         # and carries the surface from its insert. It has no messages and no admission, so it is never
         # "latest"; a session whose first prompt is admitted but not yet written still is.
-        for row in store.sessions.search_sessions(sources=sources, local_created_sources=[family], window=SessionWindow(limit=50),
-                                                  workspace_key=scope, skip_launch_stubs=True):
-            tip = store.lineage.tip(row.session.session_id)
+        for row in await asyncio.to_thread(
+                store.sessions.search_sessions, sources=sources, local_created_sources=[family],
+                window=SessionWindow(limit=50), workspace_key=scope, skip_launch_stubs=True):
+            tip = await asyncio.to_thread(store.lineage.tip, row.session.session_id)
             try:
                 return await resolve_local_target_async(authority, actor, tip)
             except AuthorityRefusal as exc:

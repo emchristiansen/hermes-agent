@@ -262,7 +262,10 @@ def api_storage_source(store, session_id, fallback):
 
 
 def restore_api_session(authority, session_id):
-    from gateway.session_authority import LiveSession
+    return publish_api_session(authority, session_id, prepare_api_session(authority, session_id))
+
+
+def prepare_api_session(authority, session_id):
     persistence = authority_persistence(authority)
     receipt = persistence.bindings.api_binding(session_id)
     if receipt is None:
@@ -295,7 +298,26 @@ def restore_api_session(authority, session_id):
         if current is not None and current.session_id not in persistence.lineage.lineage(session_id):
             if not _heal_replacement(persistence, session_id, current.session_id):
                 raise AuthorityRefusal('admission_conflict')
-        store._entries[entry.session_key] = current if current is not None and current.session_id == target else entry
+        return entry, current.session_id if current else None
+
+
+def publish_api_session(authority, session_id, plan):
+    from gateway.session_authority import LiveSession
+    from gateway.session_route_retry import RouteAdvanced
+    entry, previous = plan
+    source = entry.origin
+    store = authority.runner.session_store
+    with store._candidate_gate:
+        if not store._lock.acquire(blocking=False):
+            raise RouteAdvanced()
+        try:
+            current = store._entries.get(entry.session_key)
+            if (current.session_id if current else None) != previous:
+                raise RouteAdvanced()
+            if current is None or current.session_id != entry.session_id:
+                store._entries[entry.session_key] = entry
+        finally:
+            store._lock.release()
     from gateway.session_history_mount import is_history_mount
     live = authority.sessions.get(session_id)
     if live is None:

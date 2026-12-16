@@ -79,8 +79,8 @@ async def _readable_target(connection, ref, params):
         from gateway.session_listing import legacy_readable
         if exc.reason != 'not_found':
             raise
-        tip = authority_persistence(authority).lineage.tip(ref.session_id)
-        if not legacy_readable(authority, connection.actor, tip):
+        tip = await asyncio.to_thread(authority_persistence(authority).lineage.tip, ref.session_id)
+        if not await asyncio.to_thread(legacy_readable, authority, connection.actor, tip):
             raise
         return tip
     from gateway.session_local_recovery import transcript_target_async

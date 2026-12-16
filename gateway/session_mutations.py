@@ -49,12 +49,13 @@ async def _authorize_control(authority, actor, ref, params, owner=None):
     # A receipt authorizes only its original principal's exact retry; the
     # transaction still verifies the entire digest and current epoch.
     store = authority_persistence(authority)
-    if not store.runtime.has_mutation_receipt(actor.subject, ref.session_id, params['request_id']):
-        ref = owner or _owner_ref(authority, ref, params)
+    if not await asyncio.to_thread(store.runtime.has_mutation_receipt, actor.subject, ref.session_id, params['request_id']):
+        ref = owner or await asyncio.to_thread(_owner_ref, authority, ref, params)
         if ref.session_id not in authority.sessions:
             # Import receipts confer ownership; merely knowing an old ID does not: unclaimed history needs the
             # login that created it or a same-profile native transport (the registry's answer).
-            cold_history = store.bindings.authorize_history(
+            cold_history = await asyncio.to_thread(
+                store.bindings.authorize_history,
                 session_id=ref.session_id, profile_id=actor.profile_id, subject=actor.subject,
                 may_create='session:create' in actor.capabilities,
                 native_transport=getattr(authority, '_native_legacy_transports', {}).get(actor.transport_id) == actor,
@@ -67,7 +68,7 @@ async def _authorize_control(authority, actor, ref, params, owner=None):
             from gateway.session_history_mount import is_history_mount
             if operation == 'delete':
                 from gateway.session_history_mount import require_history_leaf
-                require_history_leaf(authority, ref.session_id)
+                await asyncio.to_thread(require_history_leaf, authority, ref.session_id)
             if not (operation in {'delete', 'archive', 'sidebar'} and is_history_mount(authority.sessions[ref.session_id])):
                 # Stored history is read-only, but deleting it retires its own lineage only, and
                 # archiving or pinning it flags that lineage's rows only.
@@ -117,7 +118,7 @@ async def _owned_mutation(authority, actor, ref, params):
     if (params.get('operation') in {*_POLICY, 'compress', 'reset', 'rewind'}
             and ref.session_id not in authority.sessions and 'request_id' in params):
         await _authorize_control(authority, actor, ref, params)
-    owner = _owner_ref(authority, ref, params)
+    owner = await asyncio.to_thread(_owner_ref, authority, ref, params)
     live = authority.sessions.get(owner.session_id)
     if live is None:
         return await _mutate_session(authority, actor, ref, params, owner=owner)
