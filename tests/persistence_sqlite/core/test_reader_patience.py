@@ -95,7 +95,8 @@ def test_without_a_patience_the_reader_waits_the_backend_read_wait(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_delete_reader_leaves_owner_loop_free_to_release_writer(tmp_path, monkeypatch):
+@pytest.mark.parametrize("stalled", [False, True])
+async def test_loop_fallback_waits_only_the_base_budget(tmp_path, monkeypatch, stalled):
     def use_delete(conn, *, db_label):
         return conn.execute("PRAGMA journal_mode=DELETE").fetchone()[0]
 
@@ -113,9 +114,24 @@ async def test_delete_reader_leaves_owner_loop_free_to_release_writer(tmp_path, 
         writer = asyncio.create_task(asyncio.to_thread(db._execute_write, hold))
         try:
             await asyncio.wait_for(entered.wait(), 60)
-            loop.call_soon(release.set)
-            with pytest.raises(WriterMutexTimeout):
-                db._read_one("SELECT 1")
+            if stalled:
+                # The writer depends on this loop, so only a finite read deadline can break the cycle.
+                loop.call_soon(release.set)
+                start = time.monotonic()
+                with pytest.raises(WriterMutexTimeout):
+                    db._read_one("SELECT 1")
+                assert _about(time.monotonic() - start, 20.0)
+            else:
+                from persistence.sqlite._state import write
+                waiting = write.waiting_for_writer
+
+                def release_on_contention(lock):
+                    if lock is db._lock:
+                        release.set()
+                    return waiting(lock)
+
+                monkeypatch.setattr(write, "waiting_for_writer", release_on_contention)
+                assert db._read_one("SELECT 1")[0] == 1
             assert await writer
             assert db._read_one("SELECT 1")[0] == 1
         finally:

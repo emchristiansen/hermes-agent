@@ -24,7 +24,7 @@ from gateway.session_pending_controls import PendingControls
 from gateway.session_persistence import authority_persistence, compression_owner
 from gateway.session_producer_lifecycle import drop_producer_turn, mark_producer_admission
 from hermes_cli.observability.shared_metrics_busy import busy_row_settled
-from persistence.authority.admissions import GateRefusal
+from persistence.authority.admissions import GateRefusal, RouteAdvanced
 # OWNER_RESTART: the ``unknown`` outcome a Kanban card attempt lost to its owner's end carries until its board has
 # the restart result (``session_unattended_unknown``); re-exported for the gateway's readers.
 from persistence.authority.vocabulary import OWNER_RESTART, STEERING  # noqa: F401
@@ -267,7 +267,7 @@ class SessionAuthority:
     async def authorize_async(self, actor, ref, capability):
         from gateway.session_history_mount import is_history_mount, require_history_access
         from gateway.session_api import ApiIndexBusy
-        from gateway.session_route_retry import RouteAdvanced, read_stable_route
+        from gateway.session_route_retry import read_stable_route
         self._check_actor(actor, ref, capability)
         if ref.session_id not in self.sessions:
             await read_stable_route(self._restore_cold, actor, ref, capability, advanced=(RouteAdvanced, ApiIndexBusy))
@@ -1298,7 +1298,11 @@ class SessionAuthority:
                 from gateway.session_api import reopen_api_session
                 from gateway.session_api_turn import check_api_turn_async
                 from gateway.session_runtime_workers import tracked_write
-                await check_api_turn_async(self, ref, first['payload'])
+                try:
+                    await check_api_turn_async(self, ref, first['payload'])
+                except RouteAdvanced:
+                    # A concurrent cancellation may already have advanced the FIFO.
+                    return 'route_advanced', first
                 await tracked_write(self, partial(reopen_api_session, self, ref))
             elif first is not None and live.detached:
                 # The chat's /new ended its row; the app's turn makes it live again, as an API row's
@@ -1395,6 +1399,7 @@ class SessionAuthority:
         """The drain's next ``(row, first)``, waiting out transient storage and a classic turn on the
         route; None when the drain must exit (paused, or stopping with committed rows left queued)."""
         backoff, conflicted, refusing = 0.0, None, None
+        unstable_head, exhaustions = None, 0
         while True:
             # The refusal handling's own reads and writes share the claim's storage retry, which finishes
             # that exact refusal first: once its cancellation commits, the claim no longer sees the row.
@@ -1404,6 +1409,16 @@ class SessionAuthority:
                     refusing = None
                 try:
                     row, first = await self._claim_next(ref, live)
+                    if row == 'route_advanced':
+                        head = first['admission_id']
+                        if head != unstable_head:
+                            unstable_head, exhaustions = head, 0
+                        exhaustions += 1
+                        # Allow one fresh claim after the publication retries run out.
+                        # Storage backoff neither spends nor resets this head's budget.
+                        if exhaustions >= 2:
+                            refusing = head, 'admission_conflict'
+                        continue
                 except AuthorityRefusal as exc:
                     if exc.reason == 'unknown_execution':
                         # An automation turn nobody is waiting on settles interrupted (GW-10); only a
