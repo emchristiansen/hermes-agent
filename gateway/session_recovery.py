@@ -4,6 +4,8 @@ peer). Mixin split out of ``gateway/session.py``; bound onto ``SessionStore`` vi
 
 from __future__ import annotations
 
+from gateway.session_persistence import routing_lock
+
 import logging
 import json
 import math
@@ -372,7 +374,7 @@ class SessionRecoveryMixin:
         if not legacy_key:
             return
         migrated: Optional[SessionEntry] = None
-        with self._candidate_gate, self._lock:
+        with self._candidate_gate, routing_lock(self):
             self._ensure_loaded_locked()
             legacy_entry = self._entries.get(legacy_key)
             if session_key not in self._entries and legacy_entry is not None:

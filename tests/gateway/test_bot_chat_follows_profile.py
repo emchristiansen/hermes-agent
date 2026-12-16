@@ -9,7 +9,7 @@ that launch never reads the profile. A Bot Chat an earlier build already froze f
 the first time a client opens it; its creation request is not rewritten.
 
 Real: SessionStore/SessionAuthority/AuthorityConnection, ``session_bot._target`` (the delivery
-door), ``resolve_local_target`` -> ``adopt_legacy_session``, ``session.resume`` (the policy
+door), ``resolve_local_target_async`` -> ``adopt_legacy_session``, ``session.resume`` (the policy
 refresh on open), a real config.yaml and ``GatewayTurnPrepareMixin._resolve_session_agent_runtime``.
 Seam: a SimpleNamespace runner. No endpoint is contacted.
 """
@@ -61,7 +61,7 @@ async def test_bot_chat_follows_profile_whoever_creates_it(home, first):
     runner._peek_session_state = lambda key: None
     try:
         if first == 'delivery':
-            _ref, live, _entry = await _target(authority, owner.actor)
+            _ref, live, _entry, _ = await _target(authority, owner.actor)
         elif first == 'desktop':
             live = await _create_bot_chat(owner, authority, home, 'gui-first', title='Bot Chat', hidden=True)
         else:
@@ -122,7 +122,7 @@ async def test_delivery_resumes_a_creation_staged_without_the_follow_flag(home):
             'request_id': request_id, 'source': 'cli', 'cwd': str(Path.home())})
         commit_local_session(authority.persistence, epoch=authority.epoch, receipt=receipt)
         staged = restore_local_session(authority, receipt['session_id'])
-        ref, live, _entry = await _target(authority, owner.actor)
+        ref, live, _entry, _ = await _target(authority, owner.actor)
         assert ref.session_id == staged.session_id
         assert authority.persistence.sessions.get_by_title('Bot Chat').session_id == staged.session_id
         assert not _follows(runner, live)
@@ -165,7 +165,7 @@ def _legacy(db, profile, sid, **row):
 @pytest.mark.asyncio
 @pytest.mark.parametrize('marker', ['title', 'follow-marker'])
 async def test_adopted_legacy_bot_chat_keeps_following(home, marker):
-    from gateway.session_local_migration import resolve_local_target
+    from gateway.session_local_migration import resolve_local_target_async
     from gateway.session_policy import policy_for_source
     _profile(home, 'profile-model', 2, 'k2', agent={'reasoning_effort': 'low'})
     store, runner, authority, owner = _owner(home)
@@ -181,8 +181,8 @@ async def test_adopted_legacy_bot_chat_keeps_following(home, marker):
             title='Bot Chat' if marker == 'title' else 'Renamed later')
     authority._native_legacy_transports = {owner.actor.transport_id: owner.actor}
     try:
-        tui = authority.sessions[(await resolve_local_target(authority, owner.actor, 'old-tui')).session_id]
-        bot = authority.sessions[(await resolve_local_target(authority, owner.actor, 'old-bot')).session_id]
+        tui = authority.sessions[(await resolve_local_target_async(authority, owner.actor, 'old-tui')).session_id]
+        bot = authority.sessions[(await resolve_local_target_async(authority, owner.actor, 'old-bot')).session_id]
         route = _route(runner, tui)
         reasoning = policy_for_source(runner, tui.source).current_reasoning_config(runner)
         assert (route[:2], reasoning.get('effort')) == (('saved-model', 'http://127.0.0.1:1/v1'), 'high')
@@ -204,7 +204,7 @@ async def test_adopted_legacy_bot_chat_keeps_following(home, marker):
 
 @pytest.mark.asyncio
 async def test_adopted_desktop_chat_keeps_its_saved_route(home):
-    from gateway.session_local_migration import resolve_local_target
+    from gateway.session_local_migration import resolve_local_target_async
     from gateway.session_policy import policy_for_source
     _profile(home, 'profile-model', 2, 'k2', agent={'reasoning_effort': 'low'})
     store, runner, authority, owner = _owner(home)
@@ -215,7 +215,7 @@ async def test_adopted_desktop_chat_keeps_its_saved_route(home):
         'reasoning_config': {'enabled': True, 'effort': 'high'}})
     authority._native_legacy_transports = {owner.actor.transport_id: owner.actor}
     try:
-        live = authority.sessions[(await resolve_local_target(authority, owner.actor, 'old-desktop')).session_id]
+        live = authority.sessions[(await resolve_local_target_async(authority, owner.actor, 'old-desktop')).session_id]
         reasoning = policy_for_source(runner, live.source).current_reasoning_config(runner)
         route = _route(runner, live)
         assert not _follows(runner, live)
@@ -236,7 +236,7 @@ async def test_adopting_a_bot_chat_with_no_profile_model_stays_openable(home, sh
     open stays there after a model is added. The saved row's model is enough to open, and the
     chat follows once the profile has a default.
     """
-    from gateway.session_local_migration import resolve_local_target
+    from gateway.session_local_migration import resolve_local_target_async
     if shape == 'empty':
         (home / 'config.yaml').write_text('{}\n')
     else:
@@ -248,12 +248,12 @@ async def test_adopting_a_bot_chat_with_no_profile_model_stays_openable(home, sh
             model_config={'provider': 'custom', 'base_url': 'http://127.0.0.1:9/v1'})
     authority._native_legacy_transports = {owner.actor.transport_id: owner.actor}
     try:
-        opened = await resolve_local_target(authority, owner.actor, 'old-bot')
+        opened = await resolve_local_target_async(authority, owner.actor, 'old-bot')
         stored = authority.persistence.bindings.receipt(opened.session_id).policy['model']
         assert isinstance(stored, str) and stored.strip()
         _profile(home, 'added-model', 2, 'sk-added')
         authority.sessions.pop(opened.session_id, None)
-        again = await resolve_local_target(authority, owner.actor, 'old-bot')
+        again = await resolve_local_target_async(authority, owner.actor, 'old-bot')
         live = authority.sessions[again.session_id]
         assert _follows(runner, live)
         assert _route(runner, live)[:2] == ('added-model', 'http://127.0.0.1:2/v1')
@@ -265,7 +265,7 @@ async def test_adopting_a_bot_chat_with_no_profile_model_stays_openable(home, sh
 
 @pytest.mark.asyncio
 async def test_adopted_bot_chat_keeps_a_composer_pick_until_the_profile_moves(home):
-    from gateway.session_local_migration import resolve_local_target
+    from gateway.session_local_migration import resolve_local_target_async
     _profile(home, 'profile-model', 2, 'k2')
     store, runner, authority, owner = _owner(home)
     runner._peek_session_state = lambda key: None
@@ -273,7 +273,7 @@ async def test_adopted_bot_chat_keeps_a_composer_pick_until_the_profile_moves(ho
         'composer_override_profile': {'model': 'profile-model', 'provider': 'custom'}})
     authority._native_legacy_transports = {owner.actor.transport_id: owner.actor}
     try:
-        bot = authority.sessions[(await resolve_local_target(authority, owner.actor, 'old-bot')).session_id]
+        bot = authority.sessions[(await resolve_local_target_async(authority, owner.actor, 'old-bot')).session_id]
         assert _follows(runner, bot)
         assert _route(runner, bot)[:2] == ('picked-model', 'http://127.0.0.1:2/v1')
         assert _key(runner, authority, bot) == 'k2'
@@ -401,7 +401,7 @@ async def test_opening_leaves_other_chats_and_deliberate_freezes_frozen(home, ki
 async def test_opening_a_frozen_adopted_bot_chat_holds_its_composer_pick_until_the_profile_moves(home, monkeypatch):
     """An earlier build adopted this pre-upgrade Bot Chat frozen. The open applies adoption's rule."""
     from gateway import session_local_migration
-    from gateway.session_local_migration import resolve_local_target
+    from gateway.session_local_migration import resolve_local_target_async
     _profile(home, 'profile-model', 2, 'k2')
     store, runner, authority, owner = _owner(home)
     runner._peek_session_state = lambda key: None
@@ -412,7 +412,7 @@ async def test_opening_a_frozen_adopted_bot_chat_holds_its_composer_pick_until_t
         with monkeypatch.context() as earlier:
             earlier.setattr(session_local_migration, 'legacy_bot_chat_launch',
                             lambda row, params, mode, config: (params, mode))
-            ref = await resolve_local_target(authority, owner.actor, 'old-bot')
+            ref = await resolve_local_target_async(authority, owner.actor, 'old-bot')
         bot = authority.sessions[ref.session_id]
         assert not _follows(runner, bot)
         await _open(authority, ref)
@@ -456,7 +456,7 @@ async def test_a_held_pick_never_sends_its_named_entrys_new_key_to_the_old_endpo
     """A held composer pick on the named entry ``picked`` keeps the endpoint it was made on. Once that
     entry moves to another endpoint and key, its credential belongs there: the hold ends."""
     from gateway import session_local_migration
-    from gateway.session_local_migration import resolve_local_target
+    from gateway.session_local_migration import resolve_local_target_async
     _named_profile(home, monkeypatch, section, credential, 'http://127.0.0.1:5/v1', 'picked-key-one')
     store, runner, authority, owner = _owner(home)
     runner._peek_session_state = lambda key: None
@@ -469,7 +469,7 @@ async def test_a_held_pick_never_sends_its_named_entrys_new_key_to_the_old_endpo
             if path == 'open':
                 earlier.setattr(session_local_migration, 'legacy_bot_chat_launch',
                                 lambda row, params, mode, config: (params, mode))
-            ref = await resolve_local_target(authority, owner.actor, 'old-bot')
+            ref = await resolve_local_target_async(authority, owner.actor, 'old-bot')
         if path == 'open':
             await _open(authority, ref)
         bot = authority.sessions[ref.session_id]
@@ -584,7 +584,7 @@ async def test_a_reasoning_choice_after_the_follow_beats_the_profile_level(home,
     runner._set_session_reasoning_override = lambda route, value: None
     try:
         if first == 'delivery':
-            ref, live, _entry = await _target(authority, owner.actor)
+            ref, live, _entry, _ = await _target(authority, owner.actor)
         else:
             ref, _params = _frozen_bot_chat(authority, owner.actor, home)
             live = authority.sessions[ref.session_id]

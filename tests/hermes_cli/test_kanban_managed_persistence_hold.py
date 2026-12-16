@@ -695,3 +695,66 @@ def test_refused_unblock_names_its_actual_reason(board, tmp_path, capsys):
     assert f"run {task.current_run_id} owner admission is not terminal yet (started)" in refusal(
         "--expected-terminal-run", str(task.current_run_id))
     assert "only a clean self-scheduled yield" in refusal()
+
+
+def test_fenced_unblock_writes_reason_only_when_fence_accepts(board, tmp_path):
+    """Rejected fenced unblock attempts must not publish a success-looking UNBLOCK comment;
+    an accepted fenced unblock publishes exactly one."""
+    conn, _ = board
+    tid, run = stopped(conn)
+    assert kb.edit_task(conn, tid, max_retries=1, expected_terminal_run=run)
+
+    # Stale --expected-terminal-run: rejected, no UNBLOCK comment.
+    assert cli._cmd_unblock(parsed(
+        "unblock", tid, "--reason", "stale fence attempt", "--expected-terminal-run", str(run - 1),
+    )) != 0
+    assert kb.get_task(conn, tid).status == "blocked"
+    assert kb.list_comments(conn, tid) == []
+
+    # Missing --expected-terminal-run on max_retries=1 hold: rejected, no UNBLOCK comment.
+    assert cli._cmd_unblock(parsed("unblock", tid, "--reason", "unfenced attempt on held card")) != 0
+    assert kb.get_task(conn, tid).status == "blocked"
+    assert kb.list_comments(conn, tid) == []
+
+    # Accepted fenced unblock: transitions and writes exactly one UNBLOCK comment.
+    assert cli._cmd_unblock(parsed(
+        "unblock", tid, "--reason", "accepted continuation", "--expected-terminal-run", str(run),
+    )) == 0
+    assert kb.get_task(conn, tid).status == "ready"
+    assert [c.body for c in kb.list_comments(conn, tid)] == ["UNBLOCK: accepted continuation"]
+
+    # Repeat against already-unblocked card: rejected, no duplicate UNBLOCK comment.
+    assert cli._cmd_unblock(parsed(
+        "unblock", tid, "--reason", "duplicate continuation", "--expected-terminal-run", str(run),
+    )) != 0
+    assert [c.body for c in kb.list_comments(conn, tid)] == ["UNBLOCK: accepted continuation"]
+
+    # Non-terminal owner admission on a scheduled card: rejected, no UNBLOCK comment.
+    _, receipt = owner_store(tmp_path, "started", None)
+    task = kb.claim_task(conn, tid)
+    assert task is not None
+    kb._append_event(conn, tid, "owner_admitted", receipt, run_id=task.current_run_id)
+    conn.commit()
+    assert kb.schedule_task(conn, tid, reason="await a callback")
+    before_comments = [c.body for c in kb.list_comments(conn, tid)]
+    assert cli._cmd_unblock(parsed(
+        "unblock", tid, "--reason", "too early while started",
+        "--expected-terminal-run", str(task.current_run_id),
+    )) != 0
+    assert kb.get_task(conn, tid).status == "scheduled"
+    assert [c.body for c in kb.list_comments(conn, tid)] == before_comments
+
+
+def test_unfenced_unblock_reason_behavior_unchanged(board):
+    """Unfenced unblock on an ordinary blocked card still records UNBLOCK: <reason> on success
+    and writes no comment when --reason is omitted."""
+    conn, _ = board
+    tid_with_reason, _ = stopped(conn)
+    assert cli._cmd_unblock(parsed("unblock", tid_with_reason, "--reason", "manual resume")) == 0
+    assert kb.get_task(conn, tid_with_reason).status == "ready"
+    assert [c.body for c in kb.list_comments(conn, tid_with_reason)] == ["UNBLOCK: manual resume"]
+
+    tid_no_reason, _ = stopped(conn)
+    assert cli._cmd_unblock(parsed("unblock", tid_no_reason)) == 0
+    assert kb.get_task(conn, tid_no_reason).status == "ready"
+    assert kb.list_comments(conn, tid_no_reason) == []

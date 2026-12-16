@@ -479,7 +479,8 @@ EXPECTED_SITES = {  # module -> enclosing function -> owner expression per owned
     },
     "gateway/session_automation.py": {  # authority admission-ledger reads/writes
         "prepare_heartbeat": ["runner", "runner", "runner"], "withdraw_process_ticks": ["runner"],
-        "move_route_wakes": ["runner"], "_fold_queued_kanban_wake": ["authority.runner"],
+        "_snapshot_route": ["runner"], "_check_automation_target": ["runner"], "_owner": ["runner"],
+        "move_route_wakes": ["runner", "runner"], "_fold_queued_kanban_wake": ["authority.runner"],
         "_admit_folded_completion": ["authority.runner"],  # the completion fold's tail read
     },
     "gateway/wake.py": {  # API adapter SessionDB open, continuation resolve, delivery-row write

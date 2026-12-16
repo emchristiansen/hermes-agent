@@ -27,7 +27,7 @@ def _adopt_and_resolve(home, legacy_route, source='tui', billing=None):
     from gateway.run_turn_prepare import _resolve_policy_agent_runtime
     from gateway.session import SessionStore
     from gateway.session_authority import initialize_session_authority
-    from gateway.session_local_migration import bind_native_transport, resolve_local_target
+    from gateway.session_local_migration import bind_native_transport, resolve_local_target_async
     from gateway.session_policy import restore_policy
 
     store = SessionStore(home / 'sessions', GatewayConfig())
@@ -46,7 +46,7 @@ def _adopt_and_resolve(home, legacy_route, source='tui', billing=None):
                                                                 route=BillingRoute(model='legacy-model', **billing)))
         authority.persistence.usage.flush_usage()
     try:
-        asyncio.run(resolve_local_target(authority, actor, SID))
+        asyncio.run(resolve_local_target_async(authority, actor, SID))
         policy = restore_policy(authority.persistence.bindings.receipt(SID).policy)
         return policy, _resolve_policy_agent_runtime(runner, policy)
     finally:

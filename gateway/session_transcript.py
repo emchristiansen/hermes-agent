@@ -4,6 +4,8 @@ bound onto ``SessionStore`` via the MRO."""
 
 from __future__ import annotations
 
+from gateway.session_persistence import routing_lock
+
 import contextlib
 import json
 import logging
@@ -142,15 +144,13 @@ class SessionTranscriptMixin:
         must fail closed."""
         if not session_key or not expected_session_id or not target_session_id:
             return None
-        with self._candidate_gate, self._lock:
+        with self._candidate_gate, routing_lock(self):
             entry = self._entry_locked(session_key)
             if entry is None:
                 return None
-            if entry.session_id != target_session_id and not self._heal_compression_tip_locked(
-                entry, expected_session_id, target_session_id
-            ):
-                return None
-            # Another caller may have published this target but still be waiting to write it.
+            if entry.session_id != target_session_id and not self._heal_compression_tip_locked(entry, expected_session_id, target_session_id):
+                return None  # route moved (session_id != expected) or nothing to heal
+            # Bookkeeping, not user activity: leave ``updated_at`` alone.
             data, generation = self._snapshot_routing_locked()
         self._persist_routing_data(data, generation)
         return entry
@@ -266,14 +266,12 @@ class SessionTranscriptMixin:
 
     def _publish_transcript_reroute(self, session_id: str, child_id: str) -> None:
         """Repoint every route at the compression child and save (index authoritative again)."""
-        with self._candidate_gate, self._lock:
-            changed = False
+        with self._lock:
             for entry in self._entries.values():
                 if entry.session_id == session_id:
                     entry.session_id = child_id
-                    changed = True
-        if changed:
-            self._save()
+            data, generation = self._snapshot_routing_locked()
+        self._persist_routing_data(data, generation)
         (getattr(self, "_session_owner_hints", None) or {}).pop(child_id, None)
 
     def _append_to_transcript_serialized(self, session_id: str, message: dict[str, Any]) -> None:

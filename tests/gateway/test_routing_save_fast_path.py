@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import threading
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
@@ -45,6 +46,75 @@ def _make_store(tmp_path, monkeypatch, **config_kwargs) -> SessionStore:
 def _routing_row(store: SessionStore, session_key: str) -> dict:
     rows = store.persistence.routing.load_routing_entries(routing_scope=store._routing_scope())
     return json.loads(rows[session_key])
+
+
+def test_mirror_write_does_not_exclude_fast_upserts(tmp_path, monkeypatch):
+    store = _make_store(tmp_path, monkeypatch, write_sessions_json=True)
+    try:
+        entry = store.get_or_create_session(_source())
+        write = store._save_sessions_json
+
+        def mirror(data):
+            assert not store._save_lock.locked()
+            store.update_session(entry.session_key, last_prompt_tokens=37)
+            write(data)
+
+        monkeypatch.setattr(store, "_save_sessions_json", mirror)
+        store._save_entries()
+        assert _routing_row(store, entry.session_key)["last_prompt_tokens"] == 37
+    finally:
+        store.close_all_db_handles()
+
+
+def test_older_upsert_cannot_shadow_file_fallback_on_restart(tmp_path, monkeypatch):
+    store = _make_store(tmp_path, monkeypatch)
+    key = store.get_or_create_session(_source()).session_key
+    routing = store._routing_persistence.routing
+    # Model a new route with no existing database row.
+    routing.replace_routing_entries({}, routing_scope=store._routing_scope())
+    with store._lock:
+        older = store._next_routing_generation_locked()
+        snapshot, generation = store._snapshot_routing_locked()
+    stale = dict(snapshot[key], last_prompt_tokens=1)
+    snapshot[key]["last_prompt_tokens"] = 2
+    write = store._save_sessions_json
+    checked = threading.Event()
+    lock = store._save_lock
+
+    class ObservedLock:
+        def __enter__(self):
+            return lock.__enter__()
+
+        def __exit__(self, *exc):
+            lock.__exit__(*exc)
+            checked.set()
+
+    def unavailable(*args, **kwargs):
+        raise OSError("injected SQLite replacement failure")
+
+    def fallback(data):
+        checked.clear()
+        delayed.append(pool.submit(store._save_entry, key, entry_data=stale, revision=older))
+        # The older writer has either committed or released the lock to wait for this fallback.
+        assert checked.wait(timeout=60)
+        write(data)
+
+    delayed = []
+    try:
+        with ThreadPoolExecutor(max_workers=1) as pool, monkeypatch.context() as patch:
+            patch.setattr(store, "_save_lock", ObservedLock())
+            patch.setattr(routing, "replace_routing_entries", unavailable)
+            patch.setattr(store, "_save_sessions_json", fallback)
+            store._persist_routing_data(snapshot, generation)
+            delayed[0].result(timeout=60)
+    finally:
+        store.close_all_db_handles()
+    restarted = _make_store(tmp_path, monkeypatch)
+    try:
+        restarted._ensure_loaded()
+        assert restarted._entries[key].last_prompt_tokens == 2
+    finally:
+        restarted.close_all_db_handles()
 
 
 class TestChangedValuesAlwaysPersist:
@@ -589,8 +659,8 @@ def test_overlapping_compression_advance_is_durable_on_return(tmp_path, monkeypa
     store = _make_store(tmp_path, monkeypatch)
     entry = store.get_or_create_session(SessionSource(platform=Platform.TELEGRAM, chat_id="first"))
     key, parent = entry.session_key, entry.session_id
-    gate = _GatedSaveLock(store._save_lock)
-    store._save_lock = gate
+    gate = _GatedSaveLock(store._mirror_lock)
+    store._mirror_lock = gate
 
     def first():
         gate.gated_thread = threading.current_thread()
@@ -726,3 +796,59 @@ def test_loop_lookup_completes_while_turn_marker_waits_for_sqlite(tmp_path, monk
         assert token and _routing_row(store, key)["active_turn_token"] == token
     finally:
         store.close_all_db_handles()
+
+def test_shutdown_retries_failed_deferred_save_and_strips_retired_mirror(tmp_path, monkeypatch):
+    import asyncio
+    import pytest
+    from gateway.session_persistence import register_gateway_loop
+
+    store = _make_store(tmp_path, monkeypatch)
+    entry = store.get_or_create_session(_source())
+    key, sid = entry.session_key, entry.session_id
+    assert sid in store.persistence.sessions.delete(sid, media_root=str(tmp_path / "media"))
+    store.close_all_db_handles()
+
+    store = _make_store(tmp_path, monkeypatch)
+    store._write_sessions_json = False
+    mirror = store.sessions_dir / "sessions.json"
+    assert key in json.loads(mirror.read_text())
+
+    writing, release = threading.Event(), threading.Event()
+
+    def unavailable(*args, **kwargs):
+        writing.set()
+        assert release.wait(60)
+        raise OSError("injected routing write failure")
+
+    async def scenario():
+        register_gateway_loop(asyncio.get_running_loop())
+        try:
+            with monkeypatch.context() as patch:
+                patch.setattr(type(store.persistence.routing), "replace_routing_entries", unavailable)
+                patch.setattr(store, "_save_sessions_json", unavailable)
+                store._ensure_loaded()
+                try:
+                    assert await asyncio.to_thread(writing.wait, 60)
+                    with store._lock:
+                        newer = store._snapshot_routing_locked()
+                        store._pending_routing_save = newer
+                finally:
+                    release.set()
+                with pytest.raises(OSError, match="injected"):
+                    await store._routing_flush_future
+                assert store._pending_routing_save is newer
+                assert store._pending_strip_retired_mirror
+            await store.finish_routing_saves()
+            assert store._pending_routing_save is None
+            assert not store._pending_strip_retired_mirror
+        finally:
+            register_gateway_loop(None)
+            store.close_all_db_handles()
+
+    asyncio.run(scenario())
+    assert key not in json.loads(mirror.read_text())
+    restarted = _make_store(tmp_path, monkeypatch)
+    try:
+        assert restarted.lookup_by_session_key(key) is None
+    finally:
+        restarted.close_all_db_handles()

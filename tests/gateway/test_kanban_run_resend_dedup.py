@@ -396,6 +396,42 @@ def test_a_failed_first_ledger_write_leaves_a_receipt_the_ended_run_records_lost
 
     asyncio.run(scenario())
 
+@pytest.mark.parametrize("resumed", [False, True])
+def test_blocked_receipt_validation_leaves_owner_loop_responsive(kanban_owner, monkeypatch, resumed):
+    import threading
+    from gateway.session_kanban import run_task
+
+    owner = kanban_owner(_CONFIG)
+
+    async def scenario():
+        try:
+            if resumed:
+                await run_task(owner.connection, owner.params)
+            loop = asyncio.get_running_loop()
+            callback = asyncio.Event()
+            release = threading.Event()
+            bindings = owner.authority.persistence.bindings
+            original = type(bindings).validate_lineage
+
+            def validate(repo, binding):
+                loop.call_soon_threadsafe(callback.set)
+                assert release.wait(60), "the loop did not release the suspended database read"
+                return original(repo, binding)
+
+            with monkeypatch.context() as patch:
+                patch.setattr(type(bindings), "validate_lineage", validate)
+                request = asyncio.create_task(run_task(owner.connection, owner.params))
+                try:
+                    await asyncio.wait_for(callback.wait(), 60)
+                    assert not request.done()
+                finally:
+                    release.set()
+                assert (await request)["session_id"]
+        finally:
+            await owner.close()
+
+    asyncio.run(scenario())
+
 
 @pytest.mark.asyncio
 async def test_cold_resend_repairs_the_retired_routing_mirror_off_loop(kanban_owner, monkeypatch):
@@ -414,14 +450,14 @@ async def test_cold_resend_repairs_the_retired_routing_mirror_off_loop(kanban_ow
         mirror.write_text(json.dumps({retired: {"session_id": "gone"}}))
         store._loaded = False
         store._entries.clear()
-        save = store._save
+        save = store._persist_routing_data
         writer_threads = []
 
-        def observe_repair():
+        def observe_repair(*args):
             writer_threads.append(threading.get_ident())
-            return save()
+            return save(*args)
 
-        monkeypatch.setattr(store, "_save", observe_repair)
+        monkeypatch.setattr(store, "_persist_routing_data", observe_repair)
         resent = await run_task(owner.connection, owner.params)
         assert resent["receipt"]["admission_id"] == first["receipt"]["admission_id"]
         assert writer_threads and threading.get_ident() not in writer_threads

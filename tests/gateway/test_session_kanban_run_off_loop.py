@@ -47,7 +47,7 @@ def test_run_task_kanban_write_never_blocks_the_loop(tmp_path, monkeypatch):
 
     async def resume(ref, params):
         calls.append('resume')
-    store = SimpleNamespace(scope=profile_scope(home=tmp_path), sessions=SimpleNamespace(get=lambda sid: None))
+    store = SimpleNamespace(scope=profile_scope(home=tmp_path), bindings=SimpleNamespace(receipt=lambda sid: SimpleNamespace(current_target=sid)), sessions=SimpleNamespace(get=lambda sid: None))
     authority = SimpleNamespace(profile_id=str(tmp_path), persistence=store, submit=submit)
     actor = SessionActor('owner', str(tmp_path), frozenset({'session:create'}), 'transport')
     connection = SimpleNamespace(authority=authority, actor=actor, native_owner=True, resume=resume)

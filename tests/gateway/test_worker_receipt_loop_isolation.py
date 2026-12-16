@@ -1,5 +1,6 @@
 """Managed persistence and receipt polling must not take SQLite locks on the owner loop."""
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 import subprocess
 import sys
@@ -17,8 +18,8 @@ from tests.fixtures.storage_seed import seed_session
 from tests.gateway.test_worker_admission_reservation import hello
 
 
-@pytest.fixture
-def runtime(tmp_path):
+@contextmanager
+def open_runtime(tmp_path):
     with open_persistence(profile_scope(home=tmp_path)) as db:
         seed_session(db, 'owned', 'cli')
         epoch = db.runtime.begin_epoch(instance_id='test-owner')
@@ -29,6 +30,12 @@ def runtime(tmp_path):
                             request_id='input', payload={})
         row = admission_row(db.admissions.claim(epoch=epoch, session_id='owned'))
         yield authority, row
+
+
+@pytest.fixture
+def runtime(tmp_path):
+    with open_runtime(tmp_path) as value:
+        yield value
 
 
 def store_holder(authority):
@@ -116,7 +123,7 @@ async def test_terminal_result_read_off_loop_rechecks_retirement(runtime, monkey
 
 @pytest.mark.asyncio
 async def test_blocked_receipt_read_does_not_block_another_owner_connection(runtime, tmp_path, monkeypatch):
-    """The documented reader-pool fallback may wait on a real writer lock, never the loop."""
+    """A reader connection that fails to open may use the writer off the loop."""
     authority, row = runtime
     db = store_holder(authority)
     loop = asyncio.get_running_loop()
@@ -129,7 +136,7 @@ async def test_blocked_receipt_read_does_not_block_another_owner_connection(runt
             if not release.wait(5):
                 timed_out.set()
 
-    def unavailable_reader():
+    def unavailable_reader(**kwargs):
         loop.call_soon_threadsafe(reading.set)
 
     holder = threading.Thread(target=hold_writer)
@@ -209,3 +216,76 @@ async def test_retirement_during_worker_verification_prevents_operation(runtime,
         process.stdin.close()
         await asyncio.to_thread(process.wait, 5)
 
+
+
+@pytest.mark.asyncio
+@pytest.mark.requires_wal
+async def test_saturated_history_receipt_allows_peer_worker_mutation(runtime, tmp_path, monkeypatch):
+    from gateway import session_worker
+    from persistence.sqlite import _holder
+
+    loop = asyncio.get_running_loop()
+    process = await asyncio.to_thread(subprocess.Popen, [sys.executable, '-c', 'import sys; sys.stdin.read()'],
+                                      stdin=subprocess.PIPE)
+    previous = loop._default_executor
+    exhausted, verified = asyncio.Event(), asyncio.Event()
+    resume = threading.Event()
+
+    async def adopt(pair):
+        authority, row = pair
+        scope = reserve_admission_worker(authority, admission_id=row['admission_id'], process=process,
+                                         principal_id='human', hello=hello(process))
+        connection = AuthorityConnection(authority, object(), {'user_id': 'human', 'provider': 'local',
+            'profile_id': authority.profile_id, 'instance_id': authority.instance_id, 'capabilities': ['worker:adopt']})
+        reply = await connection.dispatch({'id': 1, 'method': 'worker.adopt',
+                                          'params': {k: v for k, v in scope.items() if k != 'epoch'}})
+        assert 'result' in reply, reply
+        return connection, scope
+
+    async def persist(connection, scope, operation, payload):
+        return await connection.dispatch({'id': 2, 'method': 'worker.persist', 'params': scope | {
+            'sequence': 1, 'operation': operation, 'payload': payload}})
+
+    holder = store_holder(runtime[0])
+    verify = session_worker._verify
+
+    def after_verification(connection, ref, params, claim):
+        verify(connection, ref, params, claim)
+        if params.get('operation') == 'compression.history':
+            loop.call_soon_threadsafe(verified.set)
+            assert resume.wait(60)
+
+    try:
+        with open_runtime(tmp_path / 'peer') as peer, ThreadPoolExecutor(1) as default:
+            first, first_scope = await adopt(runtime)
+            other, other_scope = await adopt(peer)
+            monkeypatch.setattr(session_worker, '_verify', after_verification)
+            monkeypatch.setattr(_holder, 'note_read_pool_exhausted', lambda path: loop.call_soon_threadsafe(exhausted.set))
+            loop.set_default_executor(default)
+            held = []
+            pending = asyncio.create_task(persist(first, first_scope, 'compression.history', {
+                'target': 'owned', 'include_ancestors': False, 'include_inactive': False, 'repair_alternation': False,
+                'include_row_ids': True, 'include_compacted': False}))
+            try:
+                await asyncio.wait_for(verified.wait(), 60)
+                for _ in range(holder._read_pool.maxsize):
+                    conn = holder._checkout_read_conn()
+                    assert conn is not None
+                    held.append(conn)
+                resume.set()
+                await asyncio.wait_for(exhausted.wait(), 60)
+                # Five seconds distinguishes peer progress from the first file's 60-second permit deadline.
+                reply = await asyncio.wait_for(persist(other, other_scope, 'session.sidecars',
+                    {'patch': {'_usage_anchor': {'value': 1}}}), 5)
+                assert 'result' in reply, reply
+                assert not pending.done()
+            finally:
+                resume.set()
+                for conn in held:
+                    holder._close_read_conn(conn)
+                loop.set_default_executor(previous)
+                history = await asyncio.wait_for(pending, 60)
+            assert 'result' in history, history
+    finally:
+        process.stdin.close()
+        await asyncio.to_thread(process.wait, 60)

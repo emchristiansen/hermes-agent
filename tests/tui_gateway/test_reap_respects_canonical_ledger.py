@@ -88,7 +88,7 @@ async def test_reap_of_a_segment_of_an_adopted_conversation_respects_the_owner_l
     from gateway.session_authority import initialize_session_authority
     from gateway.session_contract import SessionActor
     from gateway.session_local_recovery import reopen_local_session
-    from gateway.session_local_title import resolve_titled_session
+    from gateway.session_local_title import resolve_titled_session_async
     from persistence.conversation.lineage import CompressionChild
     from persistence.conversation.messages import NewMessage
     from tui_gateway import server
@@ -103,7 +103,7 @@ async def test_reap_of_a_segment_of_an_adopted_conversation_respects_the_owner_l
     authority = await initialize_session_authority(runner, profile_id=str(tmp_path), instance_id='review')
     actor = SessionActor('native', str(tmp_path), frozenset({'session:create', 'session:read'}), 'sock')
     authority._native_legacy_transports = {actor.transport_id: actor}
-    ref = await resolve_titled_session(authority, actor, 'old-tui')
+    ref = await resolve_titled_session_async(authority, actor, 'old-tui')
     reopen_local_session(authority, ref)
     assert db.coordination.try_acquire_compression_lock(session_id=ref.session_id, holder='review')
     try:

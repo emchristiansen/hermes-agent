@@ -144,34 +144,77 @@ def _route_authority(runner, store, route):
 
 
 def watch_routes(runner, store) -> None:
-    """Wire *store*'s route announcements to the owning authority's ``name_lane``. A store write off
-    the owner loop (a worker thread) hands the move to the loop, ahead of the writer's own resumption,
-    so nothing on the loop sees the new route before the conversation it replaced has left it."""
+    """Publish live lane changes on their owner loop after resolving durable lineage."""
     loop = asyncio.get_running_loop()
+
+    def on_owner_loop():
+        try:
+            return asyncio.get_running_loop() is loop
+        except RuntimeError:
+            return False
 
     def route_named(route, session_id, origin):
         authority = _route_authority(runner, store, route)
-        if authority is None or origin is None:
+        if authority is None or origin is None or loop.is_closed():
             return
 
-        def name():
-            # Writers announce outside the store lock, so announcements can land out of order: one
-            # the store has since moved past (a worker's /resume overtaken by a /new) would hand the
-            # chat back a conversation it left; the newer write announces itself. Compared by logical
-            # owner: a compression repoint since (unannounced) is still the same conversation.
+        def resolve():
             current = store.lookup_by_session_key(route)
-            owner = authority.logical_owner(session_id)
-            if current is None or authority.logical_owner(current.session_id) != owner:
+            if current is None:
+                return None
+            physical = current.session_id
+            from gateway.session_persistence import owner_snapshot
+            with owner_snapshot(authority.persistence):
+                owner = authority.logical_owner(session_id)
+                if physical == session_id or authority.logical_owner(physical) == owner:
+                    return physical, owner
+                return None
+
+        def publish(resolved):
+            if resolved is None:
                 return
-            authority.name_lane(route, owner, origin)
-        try:
-            on_loop = asyncio.get_running_loop() is loop
-        except RuntimeError:
-            on_loop = False
-        if on_loop:
-            name()
+            physical, owner = resolved
+            if store.cached_session_id(route) == physical:
+                authority.name_lane(route, owner, origin)
+            else:
+                # Compression may have advanced the physical target without announcing a new owner.
+                reconcile()
+
+        async def resolve_on_worker():
+            from gateway.session_route_retry import read_owner_version
+            publish(await read_owner_version(resolve))
+
+        def reconcile():
+            from gateway.session_runtime_workers import track_mutation
+            track_mutation(authority, resolve_on_worker())
+
+        if not on_owner_loop():
+            # Queue publication before the writer returns to its awaiting coroutine.
+            from gateway.session_route_retry import OwnerReadAdvanced
+            try:
+                resolved = resolve()
+            except OwnerReadAdvanced:
+                loop.call_soon_threadsafe(reconcile)
+            else:
+                loop.call_soon_threadsafe(publish, resolved)
+        elif session_id in authority.sessions and store.cached_session_id(route) == session_id:
+            authority.name_lane(route, session_id, origin)
+        else:
+            reconcile()
+
+    def remember_detached(entry):
+        # Synchronous turn lookups can finish on a worker after the source has reattached.
+        def publish():
+            authority = _route_authority(runner, store, entry.session_key)
+            found = detached_live(authority, entry.session_key) if authority is not None else None
+            if found is not None and found[1].source is entry.origin:
+                _remember_detached_entry(store, entry)
+        if on_owner_loop():
+            publish()
         elif not loop.is_closed():
-            loop.call_soon_threadsafe(name)
+            loop.call_soon_threadsafe(publish)
+
+    store.remember_detached = remember_detached
     store.route_named = route_named
 
 
@@ -229,16 +272,26 @@ async def follow_detached_pin(runner, evt):
         return evt
     store = runner.session_store
     authority = _route_authority(runner, store, key)
-    entry = store.lookup_by_session_key(key) if authority is not None else None
+    entry = await asyncio.to_thread(store.lookup_by_session_key, key) if authority is not None else None
     if authority is None or entry is None:
         return evt
+    physical = entry.session_id
     verdict, _owner, target = await runner._classify_completion_owner(pinned, key)
-    session_id = authority.logical_owner(target) if verdict == 'deliver' else None
-    if session_id is None or session_id == authority.logical_owner(entry.session_id):
+    if verdict != 'deliver':
         return evt
-    from gateway.session_persistence import authority_persistence
-    row = authority_persistence(authority).sessions.get(target)
-    if row is None or row.ended_at:
+    from gateway.session_persistence import owner_snapshot
+
+    def detached_owner():
+        with owner_snapshot(authority.persistence):
+            owner = authority.logical_owner(target)
+            if owner == authority.logical_owner(physical):
+                return None
+            row = authority.persistence.sessions.get(target)
+            return owner if row is not None and not row.ended_at else None
+
+    from gateway.session_route_retry import read_owner_version
+    session_id = await read_owner_version(detached_owner)
+    if session_id is None or store.cached_session_id(key) != physical:
         return evt
     live = _mounted(authority, session_id)
     if live is None or live.route != detached_key(key, session_id):
@@ -290,19 +343,53 @@ def route_entry(authority, route):
     return entry
 
 
+async def route_entry_async(authority, route):
+    """Read on a worker, then publish a detached tip only for the mount that requested it."""
+    from gateway.run_notifications_offload import owned_offload
+    runner = authority.runner
+    store = runner.session_store
+    if detached_session_id(route) is None:
+        return await owned_offload(runner, store.lookup_by_session_key, route)
+    found = detached_live(authority, route)
+    if found is None:
+        return None
+    ref, live = found
+    # Each detach installs a fresh source, including a second detach onto the same key.
+    source = live.source
+    entry = await owned_offload(runner, _read_detached_entry, store, source)
+    if authority.sessions.get(ref.session_id) is not live or live.source is not source or live.route != route:
+        return None
+    _remember_detached_entry(store, entry)
+    return entry
+
+
+def _remember_detached_entry(store, entry):
+    hints = store._lazy('_session_owner_hints', dict)
+    hints[detached_session_id(entry.session_key)] = hints[entry.session_id] = entry.session_key
+
+
 def detached_entry(store, source):
+    entry = _read_detached_entry(store, source)
+    if store.remember_detached is None:  # standalone store, without a gateway mount
+        _remember_detached_entry(store, entry)
+    else:
+        store.remember_detached(entry)
+    return entry
+
+
+def _read_detached_entry(store, source):
     """The routing entry a detached *source* resolves to: its own conversation, at the compression
     tip a turn writes to. Never stored: the chat's route stays the only one this conversation has."""
     from gateway.session import SessionEntry
     key = source.detached_route
     session_id = str(detached_session_id(key))
     persistence = store._persistence_for_key(key)
-    row = persistence.sessions.get(session_id) if persistence is not None else None
-    tip = (persistence.lineage.tip(session_id) if persistence is not None else None) or session_id
-    # No route names it, so its by-id reads and writes (history, transcript, compression) find their
-    # profile's store through the key; ``forget_detached`` drops these.
-    hints = store._lazy('_session_owner_hints', dict)
-    hints[session_id] = hints[tip] = key
+    row, tip = None, session_id
+    if persistence is not None:
+        from gateway.session_persistence import owner_snapshot
+        with owner_snapshot(persistence):
+            row = persistence.sessions.get(session_id)
+            tip = persistence.lineage.tip(session_id) or session_id
     now = datetime.now()
     # Never a new conversation (that would fire session:start and first-contact notes).
     started = datetime.fromtimestamp(row.started_at) if row and row.started_at else now - timedelta(seconds=1)

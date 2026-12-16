@@ -2,12 +2,13 @@
 from contextlib import contextmanager
 from dataclasses import dataclass
 import asyncio
+import weakref
 import logging
 import sqlite3
 import sys
 import threading
 import time
-import weakref
+from persistence.core.writer_activity import record_writer, waiting_for_writer
 
 logger = logging.getLogger("hermes_state")
 
@@ -16,7 +17,6 @@ logger = logging.getLogger("hermes_state")
 _OWNER_LOG_INTERVAL_S = 30.0
 _owner_log_lock = threading.Lock()
 _owner_logged_at: dict[str, float] = {}
-
 
 class WriterMutexTimeout(sqlite3.OperationalError):
     """The local writer is busy, not a damaged database or a provider failure.
@@ -59,6 +59,8 @@ def _describe_code(code) -> str:
 
 def describe_site(site) -> str:
     """``module:qualname`` of the recorded caller (and callback): code locations, never arguments."""
+    if isinstance(site, str):
+        return site or "?"
     if not isinstance(site, tuple):
         return "?"
     caller, callback = site
@@ -97,7 +99,24 @@ WRITE_PROGRESS_LOG_S = 30.0
 
 
 @contextmanager
-def writer_mutex_until(lock, deadline, *, db=None, site=None):
+def track_writer_mutex(lock, *, db=None, site=None):
+    """Acquire ``lock`` (unbounded) and register the holder in ``db._writer_owner`` and the
+    in-process active-writer registry so reads served on the writer connection, WAL checkpoints,
+    and maintenance are visible to both lock-contention logs and the liveness watchdog."""
+    if db is not None:
+        refuse_reentry(db, site)
+    if not lock.acquire(blocking=False):
+        with waiting_for_writer(lock):
+            lock.acquire()
+    try:
+        with _record_writer(lock, db, site):
+            yield
+    finally:
+        lock.release()
+
+
+@contextmanager
+def writer_mutex_until(lock, deadline, *, db=None, site=None, reading=False):
     """Take the writer mutex, waiting until ``deadline`` (``math.inf``: until it is free).
 
     A finite deadline is an observation's or a lease renewal's budget: it refuses with
@@ -107,7 +126,7 @@ def writer_mutex_until(lock, deadline, *, db=None, site=None):
     ``db._writer_owner`` while held, so a waiter can name it. Only code locations are
     recorded: no SQL, parameters or frame locals."""
     registered = getattr(_gateway_thread, "loop", None)
-    if registered is not None and (loop := registered()) is not None and loop.is_running():
+    if not reading and registered is not None and (loop := registered()) is not None and loop.is_running():
         try:
             running = asyncio.get_running_loop()
         except RuntimeError:
@@ -118,30 +137,45 @@ def writer_mutex_until(lock, deadline, *, db=None, site=None):
             raise GatewayLoopWrite(message)
     if db is not None:
         refuse_reentry(db, site)
-    started = time.monotonic()
-    while True:
-        # A spent deadline still tries once without waiting, as a free mutex must never be refused.
-        remaining = max(0.0, deadline - time.monotonic())
-        if lock.acquire(timeout=min(remaining, WRITE_PROGRESS_LOG_S)):
-            break
-        if deadline - time.monotonic() <= 0:
-            if db is not None:
-                _log_writer_owner(db, site)
-            raise WriterMutexTimeout(
-                "database is locked (in-process state.db writer mutex exceeded write patience)"
-            )
-        if db is not None:
-            _log_writer_wait(db, site, time.monotonic() - started)
-    if db is not None:
-        db._writer_owner = (threading.current_thread().name, site, time.monotonic())
-        db._writer_owner_ident = threading.get_ident()
+    if not lock.acquire(blocking=False):
+        with waiting_for_writer(lock):
+            started = time.monotonic()
+            while True:
+                # A spent deadline still tries once without waiting, as a free mutex must never be refused.
+                remaining = max(0.0, deadline - time.monotonic())
+                if lock.acquire(timeout=min(remaining, WRITE_PROGRESS_LOG_S)):
+                    break
+                if deadline - time.monotonic() <= 0:
+                    if db is not None:
+                        _log_writer_owner(db, site)
+                    raise WriterMutexTimeout(
+                        "database is locked (in-process state.db writer mutex exceeded write patience)"
+                    )
+                if db is not None:
+                    _log_writer_wait(db, site, time.monotonic() - started)
     try:
-        yield
+        with _record_writer(lock, db, site):
+            yield
+    finally:
+        lock.release()
+
+
+@contextmanager
+def _record_writer(lock, db, site):
+    acquired_at = time.monotonic()
+    thread = threading.current_thread()
+    path = getattr(db, "db_path", "state.db")
+    db_name = getattr(path, "name", str(path))
+    if db is not None:
+        db._writer_owner = (thread.name, site, acquired_at)
+        db._writer_owner_ident = thread.ident
+    try:
+        with record_writer(lock, thread.name, db_name, describe_site(site), acquired_at):
+            yield
     finally:
         if db is not None:
             db._writer_owner = None
             db._writer_owner_ident = None
-        lock.release()
 
 
 @dataclass(slots=True)
@@ -188,23 +222,6 @@ def refuse_reentry(db, site) -> None:
             f"writer mutex re-entered on its holder thread {threading.current_thread().name!r} "
             f"from {describe_site(site)}"
         )
-
-
-@contextmanager
-def writer_connection_read(lock, db):
-    """Hold the writer mutex for a read served on the writer connection (no pooled reader), with no
-    deadline, as before. Records this thread as holder, so a write or read nested inside it raises
-    ``WriterMutexReentered`` at once instead of waiting on itself."""
-    refuse_reentry(db, None)
-    with lock:
-        site = (writer_connection_read.__wrapped__.__code__, None)
-        db._writer_owner = (threading.current_thread().name, site, time.monotonic())
-        db._writer_owner_ident = threading.get_ident()
-        try:
-            yield
-        finally:
-            db._writer_owner = None
-            db._writer_owner_ident = None
 
 
 def _log_writer_wait(db, waiter_site, waited_s) -> None:

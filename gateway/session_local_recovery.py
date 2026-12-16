@@ -3,12 +3,12 @@ import asyncio
 import contextlib
 import json
 import logging
-import threading
 
 from gateway.config import Platform
 from gateway.session import SessionEntry, SessionSource
 from gateway.session_contract import SessionRef
-from gateway.session_persistence import authority_persistence
+from gateway.session_route_retry import RouteAdvanced, read_stable_route
+from gateway.session_persistence import routing_lock, authority_persistence, owner_snapshot, same_compression_owner
 from persistence.authority.bindings import local_session_id
 from persistence.core.errors import AuthorityRefusal
 
@@ -84,24 +84,6 @@ def _stored_receipt(authority, sid):
     return receipt
 
 
-def _with_untracked_compression(authority, sid, receipt):
-    """*receipt*, after recording compression steps an older build published past its tip (#140060).
-
-    The catch-up writes, so it never runs on the owner loop: a contended writer there would stall every
-    profile the loop serves. The async restore paths commit it in a worker first
-    (``session_local_adoption``); a sync restore on the loop that still finds it hands it to a tracked
-    worker, which publishes the session once it commits, and refuses this read.
-    """
-    from gateway.session_local_adoption import _adopt, _binding, on_owner_loop, schedule_adoption
-    if not authority_persistence(authority).bindings.compression_adoptable(_binding(receipt)):
-        return receipt
-    if on_owner_loop():
-        schedule_adoption(authority, sid, receipt)
-        raise _CatchUpPending('storage_unavailable')
-    _adopt(authority, sid, receipt)
-    return _stored_receipt(authority, sid)
-
-
 def _checked_entry(authority, receipt, source, route):
     """*receipt*'s entry, once its route, origin and stored identity are this authority's."""
     if receipt['route'] != route:
@@ -144,14 +126,14 @@ def restorable_receipt(authority, sid):
     still to adopt is judged as the restore would commit it (``bindings.restorable``)."""
     from gateway.session_local_adoption import _binding
     from gateway.session_policy import restore_policy
-    receipt, source, route, entry = owned_receipt(authority, sid)
-    restore_policy(receipt['policy'])
-    judged = authority_persistence(authority).bindings.restorable(_binding(receipt))
-    if judged.current_target == receipt['entry']['session_id']:
-        return receipt, entry
-    receipt = dict(receipt, entry=dict(judged.entry), lineage=list(judged.lineage))
-    # Outside the read: _checked_entry reads the stored row itself.
-    return receipt, _checked_entry(authority, receipt, source, route)
+    with owner_snapshot(authority_persistence(authority)):
+        receipt, source, route, entry = owned_receipt(authority, sid)
+        restore_policy(receipt['policy'])
+        judged = authority_persistence(authority).bindings.restorable(_binding(receipt))
+        if judged.current_target == receipt['entry']['session_id']:
+            return receipt, entry
+        receipt = dict(receipt, entry=dict(judged.entry), lineage=list(judged.lineage))
+        return receipt, _checked_entry(authority, receipt, source, route)
 
 
 def _stray_route_target(authority, receipt, session_id):
@@ -178,18 +160,24 @@ def prepare_local_session(authority, sid, *, catch_up=True):
     """
     from gateway.session_policy import restore_policy
     try:
-        # The catch-up writes, so the receipt as stored must already be this owner's (#140060).
-        receipt, source, route, entry = owned_receipt(authority, sid)
-        adopted = _with_untracked_compression(authority, sid, receipt) if catch_up else receipt
-        policy = restore_policy(adopted['policy'])
-        if adopted is not receipt:  # re-read after a catch-up: check the copy that will be served
-            receipt, entry = adopted, _checked_entry(authority, adopted, source, route)
-        from gateway.session_local_adoption import _binding
-        bindings, binding = authority_persistence(authority).bindings, _binding(receipt)
-        if not catch_up and bindings.compression_adoptable(binding):
+        from gateway.session_local_adoption import _adopt, _binding, on_owner_loop, schedule_adoption
+        store = authority_persistence(authority)
+        with owner_snapshot(store):
+            receipt, source, route, entry = owned_receipt(authority, sid)
+            policy = restore_policy(receipt['policy'])
+            binding = _binding(receipt)
+            if not store.bindings.compression_adoptable(binding):
+                store.bindings.validate_lineage(binding)
+                return receipt, source, route, entry, policy
+        # Adoption is a conditional write; validate the committed binding in a fresh read.
+        if not catch_up:
             raise _CatchUpPending('storage_unavailable')
-        bindings.validate_lineage(binding)
-    except _CatchUpPending:
+        if on_owner_loop():
+            schedule_adoption(authority, sid, receipt)
+            raise _CatchUpPending('storage_unavailable')
+        _adopt(authority, sid, receipt)
+        return prepare_local_session(authority, sid, catch_up=False)
+    except (RouteAdvanced, _CatchUpPending):
         raise
     except (KeyError, TypeError, ValueError, AttributeError) as exc:
         # The client only sees the bounded code: gateway.log names the check that refused (#140099).
@@ -197,7 +185,6 @@ def prepare_local_session(authority, sid, *, catch_up=True):
         if isinstance(exc, AuthorityRefusal):
             raise _ReceiptRefused(exc.reason, field=exc.field, detail=exc.detail) from exc
         raise _ReceiptRefused('storage_unavailable') from exc
-    return receipt, source, route, entry, policy
 
 
 def restore_local_session(authority, sid):
@@ -220,52 +207,65 @@ def restore_loaded_local_session(authority, sid):
     return publish_local_session(authority, sid, prepared)
 
 
+async def restore_local_session_async(authority, sid):
+    return await read_stable_route(restore_local_session_once, authority, sid, authority.sessions.get(sid))
+
+
 @contextlib.contextmanager
 def _route_write(store):
-    with store._candidate_gate, store._lock:
+    with store._candidate_gate, routing_lock(store):
         yield
 
 
-async def restore_local_session_async(authority, sid):
-    """Load routing in a worker, then publish against the current receipt and locked index."""
-    from gateway.session_authorities import require_serving
-
+def prepare_local_route(authority, sid):
+    """Prepare a binding and the route sample that publication must still match."""
+    from gateway.session_local_startup import _route_snapshot
     store = authority.runner.session_store
+    # A local DM's route is keyed by its chat ID, including for legacy-adopted receipts.
+    route = store._generate_session_key(local_source(authority, sid, None))
+    with store._candidate_gate, routing_lock(store):
+        store._ensure_loaded_locked()
+        snapshot = _route_snapshot(store, route)
+    with owner_snapshot(authority_persistence(authority)):
+        item = prepare_local_session(authority, sid, catch_up=False)
+        receipt, _, validated_route, entry, _ = item
+        if validated_route != route:
+            raise RouteAdvanced()
+        if (snapshot and snapshot[0] != entry.session_id and snapshot[0] not in receipt.get('lineage', [sid])
+                and same_compression_owner(authority_persistence(authority), snapshot[0], entry.session_id)):
+            raise RouteAdvanced()
+        stray = bool(snapshot and snapshot[0] != entry.session_id
+                     and _stray_route_target(authority, receipt, snapshot[0]))
+    return item, (snapshot, stray)
 
+
+async def restore_local_session_once(authority, sid, prior):
+    """One binding/route read within the caller's retry budget."""
     from gateway.session_local_adoption import adopt_before_restore
     from gateway.session_local_startup import _route_snapshot
 
-    def prepare():
-        with store._candidate_gate:
-            store._ensure_loaded()
-            prepared = prepare_local_session(authority, sid, catch_up=False)
-            receipt, _, route, _, _ = prepared
-            with store._lock:
-                snapshot = _route_snapshot(store, route)
-            stray = snapshot is not None and _stray_route_target(authority, receipt, snapshot[0])
-            return prepared, (snapshot, stray)
+    store = authority.runner.session_store
 
-    while True:
-        try:
-            prepared, proof = await asyncio.to_thread(prepare)
-        except _CatchUpPending:
-            require_serving(authority)
-            if await adopt_before_restore(authority, sid):
-                continue
+    try:
+        item, proof = await asyncio.to_thread(prepare_local_route, authority, sid)
+    except _CatchUpPending:
+        if not await adopt_before_restore(authority, sid):
             raise
-        require_serving(authority)
-        if not store._candidate_gate.acquire(blocking=False):
-            continue
-        try:
-            if not store._lock.acquire(blocking=False):
-                continue
+        raise RouteAdvanced()
+    if authority.retiring or authority.retired or (prior is not None and authority.sessions.get(sid) is not prior):
+        raise AuthorityRefusal('runtime_draining')
+    if not store._candidate_gate.acquire(blocking=False):
+        raise RouteAdvanced()
+    try:
+        if store._lock.acquire(blocking=False):
             try:
-                if _route_snapshot(store, prepared[2]) == proof[0]:
-                    return publish_local_session(authority, sid, prepared, route_proof=proof)
+                if _route_snapshot(store, item[2]) == proof[0]:
+                    return publish_local_session(authority, sid, item, route_proof=proof)
             finally:
                 store._lock.release()
-        finally:
-            store._candidate_gate.release()
+    finally:
+        store._candidate_gate.release()
+    raise RouteAdvanced()
 
 
 def publish_local_session(authority, sid, prepared, *, route_proof=None):
@@ -285,14 +285,16 @@ def publish_local_session(authority, sid, prepared, *, route_proof=None):
             if route_proof is None:
                 store._refresh_loaded_routing_locked()
             current = store._entries.get(route)
-            if current is not None and current.session_id != target:
+            if current is not None and current.session_id != target and current.session_id not in receipt.get('lineage', [sid]):
                 if not (_stray_route_target(authority, receipt, current.session_id)
                         if route_proof is None else route_proof[1]):
                     raise AuthorityRefusal('admission_conflict')
                 current = None
             # The receipt captures creation, while the routed entry also contains later committed fields.
-            if current is not None:
+            if current is not None and current.session_id == target:
                 entry = current
+            elif current is not None:
+                entry.yolo = current.yolo
             entry.origin = source
             store._entries[route] = entry
         adapter.policies[chat_id] = policy
@@ -312,9 +314,7 @@ def publish_local_session(authority, sid, prepared, *, route_proof=None):
         pass  # every claim of a live session lands here: no write, so no wait on the store lock
     else:
         with _route_write(store) if route_proof is None else contextlib.nullcontext():
-            if route_proof is None:
-                store._refresh_loaded_routing_locked()
-            current = store._entries.get(route)
+            current = store._entry_locked(route) if route_proof is None else store._entries.get(route)
             if current is None:
                 # A route the loaded store cannot see (an older release's scope, a pruned row) is the
                 # receipt's to rebuild, as on a cold restore: refusing wedges every claim until a restart.
@@ -426,7 +426,7 @@ def _fit_archive(live_rows, display):
 
 async def prepare_history(authority, ref):
     """``local_history``'s lineage read, off the owner loop; the locked part re-reads only the live tip."""
-    target = await transcript_target_async(authority, ref)
+    target = transcript_target(authority, ref)
     return target, await asyncio.to_thread(display_rows, authority_persistence(authority), target)
 
 
@@ -484,7 +484,7 @@ def local_history(authority, ref, prepared=None):
     (``display_rows``), the first row carries ``archived_truncated: true``.
     """
     store = authority_persistence(authority)
-    target = current_transcript_target(authority, ref) if prepared is not None else transcript_target(authority, ref)
+    target = transcript_target(authority, ref)
     read_live, display, truncated = (prepared[1] if prepared is not None and prepared[0] == target
                                      else display_rows(store, target))
     live = _live_rows(store, target)
@@ -525,13 +525,17 @@ def reopen_local_session(authority, ref):
         store.sessions.reopen(target)
 
 
+def _new_reset_entry(old_entry, session_id, now, display_name):
+    return SessionEntry(old_entry.session_key, session_id, now, now,
+        origin=old_entry.origin, platform=old_entry.platform, chat_type=old_entry.chat_type,
+        display_name=display_name if display_name is not None else old_entry.display_name,
+        is_fresh_reset=True)
+
+
 def reset_local_session(store, old_entry, session_id, now, display_name):
     # The caller holds the candidate gate through commit and publication.
     with store._lock:
-        entry = SessionEntry(old_entry.session_key, session_id, now, now,
-            origin=old_entry.origin, platform=old_entry.platform, chat_type=old_entry.chat_type,
-            display_name=display_name if display_name is not None else old_entry.display_name,
-            is_fresh_reset=True)
+        entry = _new_reset_entry(old_entry, session_id, now, display_name)
         generation = store._next_routing_generation_locked()
     handle = store._persistence_for_key(old_entry.session_key)
     epochs = getattr(store, '_local_authority_epochs', None) or {}
@@ -539,13 +543,32 @@ def reset_local_session(store, old_entry, session_id, now, display_name):
              else store._local_authority_epoch)
     data = entry.to_dict()
     encoded = json.dumps(data)
-    with store._lazy("_save_lock", threading.Lock):
+    with store._upsert_lock(generation):
         handle.bindings.reset_target(epoch=epoch, parent_session_id=old_entry.session_id, entry=data)
         # An older snapshot arriving after this receipt transaction must keep its new routing target.
         store._lazy("_fast_persisted_entries", dict)[entry.session_key] = (generation, encoded)
     with store._lock:
         store._entries[old_entry.session_key] = entry
     return entry
+
+
+def reset_exhausted_local_session(authority, store, route, exhausted, owner):
+    """Publish the replacement route only after its reset and queue transfer commit together."""
+    from gateway.session_lifecycle import _new_session_id, _now
+    handle = authority_persistence(authority)
+    with store._candidate_gate, routing_lock(store):
+        old = store._entry_locked(route)
+        if old is None:
+            return None, []
+        lineage = tuple(handle.lineage.lineage(exhausted))
+        if old.session_id not in lineage or old.origin is None or old.origin.chat_id != owner.session_id:
+            raise AuthorityRefusal('admission_conflict')
+        now = _now()
+        entry = _new_reset_entry(old, _new_session_id(now), now, None)
+        changed = handle.bindings.reset_exhausted_target(epoch=authority.epoch, parent_session_id=old.session_id,
+                                                        entry=entry.to_dict(), transfer_from=lineage)
+        store._entries[route] = entry
+        return entry, changed
 
 
 def _missing_completion_route(runner, session_key):

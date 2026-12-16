@@ -1,9 +1,11 @@
 """Local startup recovery: blocking preparation in workers, publication on the owner loop."""
 import asyncio
 import logging
+import time
 
 from gateway.config import Platform
 from gateway.session_contract import SessionRef
+from gateway.session_route_retry import RouteAdvanced
 from gateway.session_persistence import authority_persistence
 from persistence.core.errors import AuthorityRefusal
 
@@ -20,21 +22,23 @@ def _route_snapshot(store, route):
 
 def _prepare(authority, schedule):
     from gateway.session_local_recovery import (
-        _CatchUpPending, _ReceiptRefused, _stray_route_target, local_receipt_ids, prepare_local_session,
+        _CatchUpPending, _ReceiptRefused, local_receipt_ids, prepare_local_route,
     )
     from gateway.session_viewer_close import persisted_closes, startup_orphan_delays
-    store, prepared, pending, retry = authority.runner.session_store, {}, {}, []
+    prepared, pending, retry = {}, {}, []
     for sid in local_receipt_ids(authority):
         try:
-            with store._candidate_gate:
-                store._ensure_loaded()
-                item = prepare_local_session(authority, sid, catch_up=False)
-                receipt, _, route, _, _ = item
-                with store._lock:
-                    snapshot = _route_snapshot(store, route)
-                stray = snapshot is not None and _stray_route_target(authority, receipt, snapshot[0])
-            prepared[sid] = item, (snapshot, stray)
-            pending[sid] = authority_persistence(authority).admissions.list(session_id=sid)
+            for delay in (0.01, 0.02, None):
+                try:
+                    prepared[sid] = prepare_local_route(authority, sid)
+                    break
+                except RouteAdvanced:
+                    if delay is None:
+                        raise
+                    time.sleep(delay)
+            # Only the scheduling pass consumes pending rows, after the initial publication.
+            if schedule:
+                pending[sid] = authority_persistence(authority).admissions.list(session_id=sid)
         except _CatchUpPending:
             retry.append(sid)
         except _ReceiptRefused:

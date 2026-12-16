@@ -198,6 +198,7 @@ def test_claim_reclaimed_before_admission_marker_is_refused(tmp_path, monkeypatc
     async def resume(ref, params):
         calls.append(('resume', ref))
     authority = SimpleNamespace(profile_id=str(tmp_path), persistence=storage_handle(tmp_path), submit=submit)
+    monkeypatch.setattr(authority.persistence.bindings, "receipt", lambda sid: SimpleNamespace(current_target=sid))
     actor = SessionActor('owner', str(tmp_path), frozenset({'session:create'}), 'transport')
     connection = SimpleNamespace(authority=authority, actor=actor, native_owner=True, resume=resume)
     params = dict(board='owned', task_id=task_id, run_id=old.current_run_id, claim_lock=old.claim_lock)

@@ -76,7 +76,7 @@ async def test_a_handed_off_bot_chat_opens_on_its_lane_after_a_restart(tmp_path,
     from gateway.session_contract import SessionActor, SessionRef
     from gateway.session_local import create_local_session
     from gateway.session_local_recovery import transcript_target
-    from gateway.session_local_title import resolve_titled_session
+    from gateway.session_local_title import resolve_titled_session_async
     from persistence.conversation.sessions import TitleSource
 
     runner = _Runner(tmp_path)
@@ -117,7 +117,7 @@ async def test_a_handed_off_bot_chat_opens_on_its_lane_after_a_restart(tmp_path,
     cold = await initialize_session_authority(_Runner(tmp_path), profile_id='fixture', instance_id='cold')
     # A browser Webapp viewer: never a native legacy transport, so legacy adoption is not its way in.
     webapp = SessionActor('webapp', 'fixture', frozenset({'session:read', 'session:control'}), 'browser')
-    assert await resolve_titled_session(cold, webapp, 'Bot Chat') == head
+    assert await resolve_titled_session_async(cold, webapp, 'Bot Chat') == head
     cold.authorize(webapp, head, 'session:control')  # pin, rename, archive
 
     live = cold.sessions[head.session_id]
@@ -181,13 +181,13 @@ async def test_a_handed_off_bot_chat_stays_the_bots_chat_while_its_lane_holds_it
     the handed-off Bot Chat on its lane; it is never renamed aside for a freshly minted one."""
     from gateway.session_authority import initialize_session_authority
     from gateway.session_bot import _target, displaceable_bot_chat
-    from gateway.session_local_title import resolve_titled_session
+    from gateway.session_local_title import resolve_titled_session_async
     _runner, _warm, owner, ref, _telegram, route = await _handed_off_bot_chat(tmp_path)
     cold = await initialize_session_authority(_Runner(tmp_path), profile_id='fixture', instance_id='cold')
     assert displaceable_bot_chat(cold, cold.persistence.sessions.get_by_title('Bot Chat')) is None
-    target, live, entry = await _target(cold, owner)
+    target, live, entry, _ = await _target(cold, owner)
     assert target == ref and live.route == route == entry.session_key
-    assert await resolve_titled_session(cold, owner, 'Bot Chat') == ref
+    assert await resolve_titled_session_async(cold, owner, 'Bot Chat') == ref
     assert session_row(cold.persistence, ref.session_id)['title'] == 'Bot Chat'
 
 
@@ -334,7 +334,9 @@ async def test_a_delivery_racing_the_lanes_new_mints_the_fresh_bot_chat(tmp_path
             release(authority_persistence(warm), runner.session_store, route, ref.session_id)
         return found
     monkeypatch.setattr(session_bot, 'displaceable_bot_chat', racing)
-    fresh = (await session_bot._target(warm, owner))[0].session_id
+    resolved, _, _, title = await session_bot._target(warm, owner)
+    fresh = resolved.session_id
+    assert title.displaced is None
     assert fresh != ref.session_id
     assert warm.persistence.sessions.get_by_title('Bot Chat').session_id == fresh
     assert session_row(warm.persistence, ref.session_id)['title'] == f'Bot Chat (telegram {ref.session_id})'
@@ -368,7 +370,7 @@ async def test_a_platform_resume_of_a_local_conversation_continues_its_current_h
     from gateway.session_authority import initialize_session_authority
     from gateway.session_contract import SessionActor, SessionRef
     from gateway.session_local import create_local_session
-    from gateway.session_local_title import resolve_titled_session
+    from gateway.session_local_title import resolve_titled_session_async
     runner = _Runner(tmp_path)
     warm = await initialize_session_authority(runner, profile_id='fixture', instance_id='warm')
     owner = SessionActor('owner', 'fixture', frozenset({'session:create', 'session:read', 'session:control'}), 'socket')
@@ -385,7 +387,7 @@ async def test_a_platform_resume_of_a_local_conversation_continues_its_current_h
 
     cold = await initialize_session_authority(_Runner(tmp_path), profile_id='fixture', instance_id='cold')
     cold.authorize(owner, head, 'session:control')
-    assert await resolve_titled_session(cold, owner, 'Bot Chat') == head
+    assert await resolve_titled_session_async(cold, owner, 'Bot Chat') == head
     assert cold.sessions[head.session_id].route == route
 
 
@@ -631,7 +633,7 @@ async def test_a_named_profiles_handed_off_bot_chat_opens_on_its_lane_after_a_re
     from gateway.session_contract import SessionActor
     from gateway.session_local import create_local_session
     from gateway.session_local_recovery import transcript_target
-    from gateway.session_local_title import resolve_titled_session
+    from gateway.session_local_title import resolve_titled_session_async
     from persistence.sqlite.conversation._store.local_migration import LEGACY_PREFIX
     from tests.fixtures.storage_holder import policy_key, raw_holder
 
@@ -667,7 +669,7 @@ async def test_a_named_profiles_handed_off_bot_chat_opens_on_its_lane_after_a_re
         async with _async_profile_runtime_scope(bot):
             cold = active_authority(runner)
             webapp = SessionActor('webapp', cold.profile_id, frozenset({'session:read', 'session:control'}), 'browser')
-            assert await resolve_titled_session(cold, webapp, 'Bot Chat') == ref
+            assert await resolve_titled_session_async(cold, webapp, 'Bot Chat') == ref
             cold.authorize(webapp, ref, 'session:control')  # pin, rename, archive
             live = cold.sessions[ref.session_id]
             assert live.source.platform == Platform.TELEGRAM and live.route.startswith('agent:bot:telegram:')

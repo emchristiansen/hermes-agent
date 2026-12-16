@@ -27,6 +27,7 @@ from tools.file_operations import (
 from tools.file_operations_common import (
     DEFAULT_READ_LIMIT, cell_read_fields, count_conflict_blocks, directory_listing, settle_tail, tail_offset,
     tail_request, tail_start)
+from tools.patch_parser import MOVE_TO_HEADER, OperationType, parse_v4a_patch
 from tools import file_state
 from hermes_platform.host import facts
 from agent.redact import _is_secret_file_arg, redact_sensitive_text
@@ -137,6 +138,11 @@ def _file_ops_uses_host_paths(file_ops) -> bool:
 # must be checked).
 _V4A_SINGLE_HEADER_RE = re.compile(r'^(\*\*\*\s*(Update|Add|Delete)\s+File:\s*)(.+)$', re.MULTILINE)
 _V4A_MOVE_HEADER_RE = re.compile(r'^(\*\*\*\s*Move\s+File:\s*)(.+?)\s*->\s*(.+)$', re.MULTILINE)
+_V4A_UPDATE_MOVE_HEADERS = re.compile(
+    r'^(?P<update_header>\*\*\*[^\S\r\n]*Update[^\S\r\n]+File:[^\S\r\n]*)'
+    r'(?P<source>[^\r\n]+)(?P<newline>\r?\n)' + MOVE_TO_HEADER.pattern + r'(?=\r?$)',
+    re.MULTILINE,
+)
 
 
 def _rewrite_v4a_patch_paths_for_host(patch: str, path_to_resolved: dict, path_to_entry: dict,
@@ -165,8 +171,14 @@ def _rewrite_v4a_patch_paths_for_host(patch: str, path_to_resolved: dict, path_t
     def _as_written(m: re.Match) -> bool:
         return hosted and not any(g.strip().startswith("~") for g in m.groups()[1:])
 
+    move_updates = {m.start() for m in _V4A_UPDATE_MOVE_HEADERS.finditer(patch)}
     patch = _V4A_SINGLE_HEADER_RE.sub(
-        lambda m: m.group(0) if _as_written(m) else f"{m.group(1)}{_res(m.group(3), entry=m.group(2) == 'Delete')}",
+        lambda m: m.group(0) if m.start() in move_updates or _as_written(m)
+        else f"{m.group(1)}{_res(m.group(3), entry=m.group(2) == 'Delete')}",
+        patch)
+    patch = _V4A_UPDATE_MOVE_HEADERS.sub(
+        lambda m: (m["update_header"] + _res(m["source"], entry=True) + m["newline"]
+                   + m["move_header"] + _res(m["destination"], entry=True)),
         patch)
     return _V4A_MOVE_HEADER_RE.sub(
         lambda m: m.group(0) if _as_written(m)
@@ -993,8 +1005,15 @@ def _collect_v4a_header_paths(patch: str) -> tuple[list[str], list[str], list[st
     """
     from tools.path_security import has_traversal_component
 
-    headers = [(m.group(3), m.group(2) in ("Update", "Add")) for m in _V4A_SINGLE_HEADER_RE.finditer(patch)]
-    headers += [(g, False) for m in _V4A_MOVE_HEADER_RE.finditer(patch) for g in (m.group(2), m.group(3))]
+    operations, error = parse_v4a_patch(patch)
+    if error:
+        return tool_error(f"Failed to parse patch: {error}")
+    headers = []
+    for operation in operations:
+        writes_text = operation.operation in (OperationType.UPDATE, OperationType.ADD)
+        headers.append((operation.file_path, writes_text))
+        if operation.new_path is not None:
+            headers.append((operation.new_path, False))
     paths: list[str] = []
     content_paths: list[str] = []
     entry_paths: list[str] = []
@@ -1008,7 +1027,7 @@ def _collect_v4a_header_paths(patch: str) -> tuple[list[str], list[str], list[st
                 "'*** Delete File:' / '*** Move File:' headers.")
         paths.append(v4a_path)
         (content_paths if writes_text else entry_paths).append(v4a_path)
-    return paths, content_paths, entry_paths
+    return list(dict.fromkeys(paths)), content_paths, entry_paths
 
 
 def patch_tool(mode: str = "replace", path: str | None = None, old_string: str | None = None,

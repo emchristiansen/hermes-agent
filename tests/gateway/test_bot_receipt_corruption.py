@@ -1,12 +1,13 @@
 """Bulk Bot receipt recovery isolates bad files without weakening exact-id failures."""
 
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from types import SimpleNamespace
 
 import pytest
 
+from gateway.config import Platform
 from gateway.session_authority import admission_row
-from gateway.session_bot import _migrate, recover_bot_deliveries
+from gateway.session_bot import _BotTitle, _migrate, recover_bot_deliveries
 from gateway.session_results import retain_result
 from persistence_assembly import open_persistence, profile_scope
 from tests.fixtures.storage_seed import seed_session
@@ -68,7 +69,7 @@ async def test_recovery_skips_structurally_corrupt_canonical_neighbor(tmp_path):
                 },
             )
 
-        await recover_bot_deliveries(SimpleNamespace(db=db, persistence=db, waiters={}))
+        await recover_bot_deliveries(SimpleNamespace(db=db, persistence=db, sessions={}, waiters={}))
 
         with _locked(tmp_path) as root:
             recovered = _read(root / f"{healthy_key}.json")
@@ -104,7 +105,7 @@ async def test_recovery_does_not_hide_real_admission_lookup_failure(tmp_path, ca
                 },
             )
 
-        await recover_bot_deliveries(SimpleNamespace(db=db, persistence=db, waiters={}))
+        await recover_bot_deliveries(SimpleNamespace(db=db, persistence=db, sessions={}, waiters={}))
         assert f"Bot delivery {key} not recovered: storage_unavailable" in caplog.text
         with _locked(tmp_path) as root:
             assert _read(root / f"{key}.json")["status"] == "canonical"
@@ -138,13 +139,19 @@ async def test_legacy_migration_skips_structurally_corrupt_neighbor(monkeypatch,
         _write(root / f"{damaged_key}.json", {"owner": {}})
 
         authority = SimpleNamespace(
-            persistence=SimpleNamespace(lineage=SimpleNamespace(tip=lambda session_id: "tip")),
+            persistence=SimpleNamespace(
+                sessions=SimpleNamespace(get_by_title=lambda title: SimpleNamespace(session_id="tip")),
+                messages=SimpleNamespace(read_snapshot=lambda **kwargs: nullcontext(lambda: True)),
+                lineage=SimpleNamespace(lineage=lambda session_id: ("legacy-session", "tip")),
+                bindings=SimpleNamespace(
+                    binding_marks=lambda fifo, *, lineage_of: SimpleNamespace(policy=True, lineage_owner="tip"),
+                    lineage_owner=lambda sid: sid)),
         )
         ref = SimpleNamespace(session_id="tip")
-        live = object()
+        live = SimpleNamespace(source=SimpleNamespace(platform=Platform.LOCAL))
         entry = SimpleNamespace(session_id="tip")
         async def target(authority, actor):
-            return ref, live, entry
+            return ref, live, entry, _BotTitle("tip")
         monkeypatch.setattr("gateway.session_bot._target", target)
 
         @contextmanager

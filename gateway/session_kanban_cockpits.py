@@ -247,10 +247,20 @@ async def before_bootstrap(assignment, frame):
     policy['kanban_json'] = json.dumps(context)
 
 
-async def recover(home):
-    if Path(home).is_absolute():
-        for assignment in await asyncio.to_thread(_pending, Path(home) / 'kanban-cockpits'):
-            _watch(assignment)
+async def recover(home, *, deferred=None):
+    if not Path(home).is_absolute():
+        return
+    # Snapshot before any new assignments can be issued. Their own bootstrap starts a watcher.
+    assignments = await asyncio.to_thread(_pending, Path(home) / 'kanban-cockpits')
+    if deferred is None:
+        watch_pending(assignments)
+    else:
+        deferred.extend(assignments)
+
+
+def watch_pending(assignments):
+    for assignment in assignments:
+        _watch(assignment)
 
 
 if __name__ == '__main__':

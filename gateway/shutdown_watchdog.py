@@ -25,6 +25,7 @@ from typing import Any, Awaitable, Callable, Dict, Iterator, Optional, Sequence
 
 # Top-level, not lazy: at fire time the host may be thrashing, and a first import reads disk.
 from gateway.lifecycle_ledger import sample_memory, sample_oom_kills, sample_pressure_stall
+from persistence.core.writer_activity import active_writer_snapshot, writer_wait_progress
 from gateway.loop_stall import MissAssessment, MissVerdict, StallMeter, assess_miss
 from gateway.memory_status import PRESSURE_CRITICAL, _mb, classify_pressure
 from gateway.restart import GATEWAY_SERVICE_RESTART_EXIT_CODE
@@ -46,6 +47,7 @@ DEFAULT_LOOP_WATCHDOG_TIMEOUT_S = 10.0
 # the loop it monitors) is fixed at the root by the off-loop heartbeat write + two-witness probe (#90502),
 # so the default stays tight for genuine wedges.
 DEFAULT_LOOP_WATCHDOG_MAX_STRIKES = 3
+DEFAULT_LOOP_WATCHDOG_WRITER_BUSY_MAX_MISSES = 10
 # A missed probe is a strike only when the gateway had at least this share of the probe timeout
 # free of host stalls, or its loop thread ran that long on a CPU (``gateway.loop_stall``). A healthy
 # loop answers a probe in milliseconds of unstalled time, so half the timeout (5 s at the defaults)
@@ -166,6 +168,7 @@ def start_loop_liveness_watchdog(
     loop: asyncio.AbstractEventLoop, *, probe_interval: float = DEFAULT_LOOP_WATCHDOG_INTERVAL_S,
     probe_timeout: float = DEFAULT_LOOP_WATCHDOG_TIMEOUT_S,
     max_strikes: int = DEFAULT_LOOP_WATCHDOG_MAX_STRIKES,
+    max_writer_busy_misses: int = DEFAULT_LOOP_WATCHDOG_WRITER_BUSY_MAX_MISSES,
     exit_code: int = GATEWAY_SERVICE_RESTART_EXIT_CODE,
 ) -> Optional[_LoopLivenessWatchdogHandle]:
     """Start an out-of-loop watchdog that hard-exits after missed probes. The caller
@@ -179,15 +182,19 @@ def start_loop_liveness_watchdog(
     if not isinstance(loop_thread_id, int):
         loop_thread_id = threading.get_ident()
 
+    exit_process = _hard_exit
     required_opportunity_s = probe_timeout * LOOP_WATCHDOG_REQUIRED_OPPORTUNITY_SHARE
 
     def _watchdog() -> None:
         answers = _ProbeAnswers()  # this watchdog generation's own probes only
+        writer_busy_misses = 0
         meter = StallMeter(loop_thread_id)
         strikes: list[MissAssessment] = []  # the misses since the last answer that count
         while not stop_event.wait(timeout=probe_interval):
             if answers.observe_new():  # answered between probes: the next miss starts a fresh sequence
                 strikes = []
+                writer_busy_misses = 0
+            writer_before = writer_wait_progress(loop_thread_id)
             counters_before = meter.sample()
             probe_event = answers.issue()
             try:
@@ -207,6 +214,7 @@ def start_loop_liveness_watchdog(
                 return
             if answers.observe_new():  # this probe, or an earlier one answering late, during this wait
                 strikes = []
+                writer_busy_misses = 0
                 continue
             if stop_event.is_set():  # re-checked before each irreversible step: a late stop() wins
                 return
@@ -217,6 +225,11 @@ def start_loop_liveness_watchdog(
                 # Not a strike, and no answer either: the strikes so far stand.
                 _log_host_stall_miss(miss, strikes=len(strikes), max_strikes=max_strikes)
                 continue
+            writer_after = writer_wait_progress(loop_thread_id)
+            if (writer_busy_misses < max_writer_busy_misses and writer_before and writer_after
+                    and writer_after[0] is writer_before[0] and writer_after[1] > writer_before[1]):
+                writer_busy_misses += 1
+                continue
             strikes.append(miss)
             if len(strikes) < max_strikes:
                 continue
@@ -225,8 +238,9 @@ def start_loop_liveness_watchdog(
             if _run_liveness_forensics(stop_event, strikes=len(strikes), exit_code=exit_code,
                                        probe_interval=probe_interval, probe_timeout=probe_timeout,
                                        loop_thread_id=loop_thread_id, answers=answers,
-                                       strike_assessments=strikes):
-                _hard_exit(exit_code)
+                                       strike_assessments=strikes, writer_busy_misses=writer_busy_misses):
+                exit_process(exit_code)
+                return
             # Stood down: a stop() won (the wait above then ends the loop), or the loop answered a probe while
             # the forensics ran, which withdraws the restart; the next miss starts a fresh strike sequence.
             strikes = []
@@ -247,7 +261,7 @@ def _run_liveness_forensics(stop_event: threading.Event, *, strikes: int, exit_c
                             probe_interval: float, probe_timeout: float,
                             loop_thread_id: Optional[int] = None,
                             answers: Optional[_ProbeAnswers] = None,
-                            strike_assessments: Sequence[MissAssessment] = ()) -> bool:
+                            writer_busy_misses: int = 0, strike_assessments: Sequence[MissAssessment] = ()) -> bool:
     """Log, sample, dump, stamp and drain in one daemon worker the kill waits on for at most
     ``_FIRE_FORENSICS_BUDGET_S``, so a Python-level stall (wedged log handler, stalled disk) costs
     the forensics, not the exit (#148527).  Returns False when a ``stop()`` won the race against
@@ -279,6 +293,7 @@ def _run_liveness_forensics(stop_event: threading.Event, *, strikes: int, exit_c
         _write_watchdog_dump(
             get_shutdown_watchdog_dump_path(), delay_s=probe_timeout * strikes,
             snapshot={"strikes": strikes, "probe_interval_s": probe_interval,
+                      "writer_busy_misses": writer_busy_misses, "active_writers": active_writer_snapshot(),
                       "strike_assessments": [miss.as_record() for miss in strike_assessments],
                       **memory},
             event="loop_liveness_watchdog_fired", loop_thread_id=loop_thread_id)
@@ -570,6 +585,7 @@ def arm_shutdown_watchdog(
     ``done_event`` is set within ``delay_s``, else dumps diagnostics and ``os._exit(exit_code)``,
     recording ``reason``. Never raises; returns ``done_event`` for disarming."""
     done = done_event if done_event is not None else threading.Event()
+    exit_process = _hard_exit
     delay = _coerce_float(delay_s, DEFAULT_SHUTDOWN_WATCHDOG_GRACE_S)
     if delay <= 0:
         return done
@@ -604,7 +620,7 @@ def arm_shutdown_watchdog(
             release_gateway_runtime_lock()
         _drain_log_queue_quietly()
         _mark_exited_quietly(exit_code, reason, runtime_status=runtime_status)
-        _hard_exit(exit_code)
+        exit_process(exit_code)
     try:
         threading.Thread(target=_watchdog, daemon=True, name=name).start()
     except Exception:

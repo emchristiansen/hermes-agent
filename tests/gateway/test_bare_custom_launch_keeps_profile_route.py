@@ -175,7 +175,7 @@ async def test_adopting_a_legacy_custom_row_recovers_the_entry_serving_its_model
     """Real ``adopt_legacy_session``: the row recorded bare ``custom``, no endpoint, and a model only another entry lists."""
     import json
     from gateway import run
-    from gateway.session_local_migration import resolve_local_target
+    from gateway.session_local_migration import resolve_local_target_async
     from hermes_constants import get_hermes_home
     from tests.gateway.test_session_follow_profile_config import _owner, _route
     home = get_hermes_home()
@@ -191,7 +191,7 @@ async def test_adopting_a_legacy_custom_row_recovers_the_entry_serving_its_model
                      model_config={'provider': 'custom'})
         authority.persistence.sessions.end('old-tui', 'tui_close')
         authority._native_legacy_transports = {owner.actor.transport_id: owner.actor}
-        live = authority.sessions[(await resolve_local_target(authority, owner.actor, 'old-tui')).session_id]
+        live = authority.sessions[(await resolve_local_target_async(authority, owner.actor, 'old-tui')).session_id]
         assert _route(runner, live) == ('saved-model', RELAY, 'relay-key')
     finally:
         await owner.close()

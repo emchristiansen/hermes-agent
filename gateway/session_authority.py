@@ -21,7 +21,7 @@ from gateway.session_contract import (
 )
 from gateway.session_events import SessionEvents
 from gateway.session_pending_controls import PendingControls
-from gateway.session_persistence import authority_persistence
+from gateway.session_persistence import authority_persistence, compression_owner
 from gateway.session_producer_lifecycle import drop_producer_turn, mark_producer_admission
 from hermes_cli.observability.shared_metrics_busy import busy_row_settled
 from persistence.authority.admissions import GateRefusal
@@ -311,8 +311,7 @@ class SessionAuthority:
         store does not hold (another served profile's, under multiplex) keeps its own id."""
         if not session_id:
             return session_id
-        lineage = authority_persistence(self).lineage.lineage(session_id)
-        return lineage[0] if lineage else session_id
+        return compression_owner(authority_persistence(self), session_id) or session_id
 
     def physical_target(self, ref):
         return authority_persistence(self).lineage.tip(ref.session_id) or ref.session_id
@@ -373,7 +372,12 @@ class SessionAuthority:
         """Pending admissions as the event stream presents them: a settlement committed but not yet
         published (``LiveSession.settling``) still reads as its started claim. Callers that pair the
         result with stream state hold ``event_stream.lock``, under which ``settling`` changes."""
-        rows = [admission_row(row) for row in authority_persistence(self).admissions.list(session_id=ref.session_id)]
+        return self._mask_settling(ref, self._stored_pending(ref))
+
+    def _stored_pending(self, ref):
+        return [admission_row(row) for row in authority_persistence(self).admissions.list(session_id=ref.session_id)]
+
+    def _mask_settling(self, ref, rows):
         live = self.sessions.get(ref.session_id)
         masked = dict(live.settling) if live is not None else {}
         if not masked:
@@ -382,11 +386,17 @@ class SessionAuthority:
         rows.update(masked)
         return sorted(rows.values(), key=lambda row: row['seq'])
 
-    def _handle(self, ref):
+    def _stored_handle(self, ref):
         row = authority_persistence(self).sessions.get(ref.session_id)
         if row is None:  # deleted after ``authorize``: the commit lands before the retirement runs
             raise AuthorityRefusal('not_found')
-        pending = self._pending_rows(ref)
+        return row, self._stored_pending(ref)
+
+    def _handle(self, ref):
+        return self._live_handle(ref, *self._stored_handle(ref))
+
+    def _live_handle(self, ref, row, rows):
+        pending = self._mask_settling(ref, rows)
         # A later accepted turn can run while an older BUSINESS outcome stays unknown.
         # The handle names the current generation; pending rows retain the older uncertainty.
         state = 'running' if any(r['status'] == 'started' for r in pending) else (
@@ -1615,7 +1625,9 @@ def backfill_compression_created_sources(store):
     return stamped
 
 
-async def initialize_session_authority(runner, *, profile_id, instance_id, persistence=None, register=True):
+async def initialize_session_authority(
+    runner, *, profile_id, instance_id, persistence=None, register=True, deferred_cockpits=None,
+):
     """Call after exclusive profile ownership, before connecting adapters/API.
 
     ``register=False`` builds a served secondary's authority without making it the runner's
@@ -1640,7 +1652,7 @@ async def initialize_session_authority(runner, *, profile_id, instance_id, persi
     from gateway.session_unattended_unknown import settle_recovered_unattended
     await asyncio.to_thread(settle_recovered_unattended, persistence, epoch)
     from gateway.session_kanban_cockpits import recover as recover_kanban_cockpits
-    await recover_kanban_cockpits(profile_id)
+    await recover_kanban_cockpits(profile_id, deferred=deferred_cockpits)
     # A person's message whose lost turn reached no tool runs again (at least once).
     await asyncio.to_thread(redeliver_recovered_messages, persistence, epoch)
     await asyncio.to_thread(backfill_legacy_session_owners, persistence)
