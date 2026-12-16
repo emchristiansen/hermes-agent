@@ -9,7 +9,8 @@ import re
 import uuid
 
 from gateway.config import Platform
-from gateway.session_api import bind_api_steps, restore_api_session, run_steps, run_steps_off_loop
+from gateway.session_api import (bind_api_steps, restore_api_session, restore_api_steps,
+                                 run_steps, run_steps_off_loop)
 from gateway.session_authority import admission_row
 from gateway.session_persistence import authority_persistence
 from gateway.session_results import admission_result
@@ -46,16 +47,18 @@ def api_settings(authority, ref):
     return json.loads(saved) if saved else {}
 
 
-async def check_api_turn_async(authority, ref, payload):
-    from gateway.session_persistence import candidate_turn
-    async with candidate_turn(authority.runner.session_store):
-        return check_api_turn(authority, ref, payload)
-
-
 def check_api_turn(authority, ref, payload):
+    return run_steps(_check_api_turn_steps(authority, ref, payload))
+
+
+async def check_api_turn_async(authority, ref, payload):
+    return await run_steps_off_loop(authority, _check_api_turn_steps(authority, ref, payload))
+
+
+def _check_api_turn_steps(authority, ref, payload, *, bound=False):
     live = authority.sessions[ref.session_id]
-    if live.source.platform == Platform.API_SERVER:
-        restore_api_session(authority, ref.session_id)
+    if not bound and live.source.platform == Platform.API_SERVER:
+        yield from restore_api_steps(authority, ref.session_id)
     adapter = authority.runner._adapter_for_source(live.source)
     if adapter is None or getattr(adapter, 'gateway_runner', None) is not authority.runner:
         raise AuthorityRefusal('runtime_draining')
@@ -73,7 +76,7 @@ def check_api_turn(authority, ref, payload):
             raise AuthorityRefusal('invalid_params')
         if set(data['settings']) - set(_SETTING_KEYS):
             raise AuthorityRefusal('invalid_params')
-    settings = payload.get('api_turn_v1', {}).get('settings') or api_settings(authority, ref)
+    settings = payload.get('api_turn_v1', {}).get('settings') or (yield partial(api_settings, authority, ref))
     check_api_settings(adapter, settings)
     return adapter
 
@@ -135,7 +138,7 @@ def admit_api_turn(adapter, **kwargs):
 
 async def admit_api_turn_async(adapter, steps=None, **kwargs):
     """``admit_api_turn`` (or *steps*, a generator ending in ``admit_api_steps``) with every SQLite
-    write off the owner loop, in admission order."""
+    operation off the owner loop, in admission order."""
     from gateway.session_authorities import require_active_authority
     authority = require_active_authority(adapter.gateway_runner)
     return await run_steps_off_loop(authority, steps or admit_api_steps(adapter, **kwargs), orphaned=schedule_orphan)
@@ -157,10 +160,10 @@ def admit_api_steps(adapter, **kwargs):
     declared_key = kwargs.get('gateway_session_key') if kwargs.get('bind_declared_conversation') else None
     if declared_key:
         from gateway.session_api import declared_api_session
-        sid = declared_api_session(store, declared_key) or sid
+        sid = (yield partial(declared_api_session, store, declared_key)) or sid
     # Every API door (chat header, runs session_id, /api/sessions/{id}/chat, Responses chain) may
     # name a compression continuation; the binding, FIFO and retry identity live on its root.
-    sid = authority.logical_owner(sid)
+    sid = yield partial(authority.logical_owner, sid)
     authority._require_admission_open()
     settings = {key: kwargs.get(key) for key in _SETTING_KEYS}
     # Route credentials remain in the server's configuration, never admission JSON.
@@ -182,7 +185,7 @@ def admit_api_steps(adapter, **kwargs):
         payload['api_turn_v1']['run_owner_scope'] = run_owner_scope
     # Refuse a foreign-surface target before committing any media for it (a refused
     # admission otherwise retains its image bytes under native-inputs/ forever).
-    existing = store.sessions.get(sid)
+    existing = yield partial(store.sessions.get, sid)
     if existing is not None and existing.source not in ('api_server', 'bot_room'):
         raise AuthorityRefusal('permission_denied')
     if kwargs.get('turn_author') is not None:
@@ -225,7 +228,7 @@ def admit_api_steps(adapter, **kwargs):
 def _admit_api_payload(authority, adapter, sid, request_id, payload, settings, declared_key, kwargs):
     from persistence.authority.admissions import ApiTargetClaim
     store = authority_persistence(authority)
-    row = store.admissions.retired_replay(epoch=authority.epoch, principal_id='api',
+    row = yield partial(store.admissions.retired_replay, epoch=authority.epoch, principal_id='api',
         session_id=sid, request_id=request_id, payload=payload)
     if row is not None:
         check_api_settings(adapter, settings)
@@ -233,7 +236,7 @@ def _admit_api_payload(authority, adapter, sid, request_id, payload, settings, d
         return authority, SessionRef(authority.profile_id, sid), admission_row(row)
     ref = yield from bind_api_steps(authority, sid, hosted_dispatch=kwargs.get("room_dispatch"), declared_key=declared_key,
                                     caller_key=kwargs.get('gateway_session_key'), walked_from=kwargs.get('walked_from'))
-    check_api_turn(authority, ref, payload)
+    yield from _check_api_turn_steps(authority, ref, payload, bound=True)
     # In the admission's own off-loop transaction: one target per request id (an Idempotency-Key; a
     # deleted session's tombstone still spends a client key), and the session's settings for its later
     # payload-less (internal) turns, committed with the admitted turn rather than by the drain (N50).

@@ -270,10 +270,11 @@ class SessionAuthority:
 
     async def authorize_async(self, actor, ref, capability):
         from gateway.session_history_mount import is_history_mount, require_history_access
-        from gateway.session_route_retry import read_stable_route
+        from gateway.session_api import ApiIndexBusy
+        from gateway.session_route_retry import RouteAdvanced, read_stable_route
         self._check_actor(actor, ref, capability)
         if ref.session_id not in self.sessions:
-            await read_stable_route(self._restore_cold, actor, ref, capability)
+            await read_stable_route(self._restore_cold, actor, ref, capability, advanced=(RouteAdvanced, ApiIndexBusy))
         live = self.sessions[ref.session_id]
         if is_history_mount(live):
             await asyncio.to_thread(require_history_access, self, actor, ref.session_id, capability)
