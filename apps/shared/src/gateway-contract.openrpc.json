@@ -11926,6 +11926,45 @@
         "title": "CanonicalSnapshotInfo",
         "type": "object"
       },
+      "CanonicalSteerParams": {
+        "additionalProperties": false,
+        "properties": {
+          "profile": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Profile"
+          },
+          "session_id": {
+            "title": "Session Id",
+            "type": "string"
+          },
+          "execution_generation": {
+            "title": "Execution Generation",
+            "type": "integer"
+          },
+          "text": {
+            "title": "Text",
+            "type": "string"
+          },
+          "steer_sender": {
+            "$ref": "#/components/schemas/CanonicalSteerSender"
+          }
+        },
+        "required": [
+          "session_id",
+          "execution_generation",
+          "text"
+        ],
+        "title": "CanonicalSteerParams",
+        "type": "object"
+      },
       "CanonicalSteerQueuedParams": {
         "additionalProperties": false,
         "properties": {
@@ -11955,6 +11994,25 @@
           "admission_id"
         ],
         "title": "CanonicalSteerQueuedParams",
+        "type": "object"
+      },
+      "CanonicalSteerSender": {
+        "additionalProperties": false,
+        "properties": {
+          "profile": {
+            "title": "Profile",
+            "type": "string"
+          },
+          "session": {
+            "title": "Session",
+            "type": "string"
+          }
+        },
+        "required": [
+          "profile",
+          "session"
+        ],
+        "title": "CanonicalSteerSender",
         "type": "object"
       },
       "CanonicalSubmitParams": {
@@ -51810,7 +51868,7 @@
         {
           "name": "params",
           "schema": {
-            "$ref": "#/components/schemas/CanonicalCorrectionParams"
+            "$ref": "#/components/schemas/CanonicalSteerParams"
           }
         }
       ],

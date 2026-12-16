@@ -43,14 +43,16 @@ from persistence.sqlite._state.guard import (
     _STATE_DB_GUARD_BYPASS_ENV, _in_test_context, _is_production_state_db, _real_platform_state_root,
     _register_test_instance,
 )
+from persistence.sqlite._aio import on_async_reader
 from persistence.sqlite._state.readpool import (
     _READ_POOL_MAX, _proc_fd_targets, _read_budget_for, note_read_pool_exhausted,
+    _FD_USAGE_CACHE_SECONDS, LowDescriptorHeadroom, ReadPoolFull, read_generation, reader_available, wait_for_reader,
 )
 from persistence.sqlite._state import holders as _state_holders
 from persistence.sqlite._state import lockguard as _lockguard
 from persistence.sqlite._state.lockowners import log_write_lock_holders
 from persistence.sqlite._state.write import (
-    WRITE_PROGRESS_LOG_S, WriterMutexTimeout, write_site, writer_connection_read, writer_mutex_until,
+    WRITE_PROGRESS_LOG_S, WriterMutexTimeout, write_site, track_writer_mutex, writer_mutex_until,
 )
 from persistence.sqlite._state.dbfile import (
     _chmod_pinned_inode, _connect_tracked_db, _fd_is_truly_unlinked, _is_operator_store_link, _prepare_connection_retirement,
@@ -80,6 +82,7 @@ T = TypeVar("T")
 # Back off from read-only opens after one fails: not per query, but short enough that
 # transient fd pressure doesn't strand the read pool.
 _READ_OPEN_RETRY_SECONDS = 60.0
+_READ_PERMIT_PATIENCE_S = 60.0
 # Transient SQLITE_IOERR retry budget for READ-ONLY opens (#100436): a WAL writer's checkpoint/
 # reset/frame flush surfaces "disk I/O error" to a concurrent mode=ro reader for a millisecond-
 # wide window — the ro connection cannot perform WAL recovery because recovery writes the -shm
@@ -669,13 +672,13 @@ class StoreHolder:
 
     # ── Read-path split ──
 
-    def _get_read_conn(self) -> Optional[sqlite3.Connection]:
+    def _get_read_conn(self, *, wait=False, independent=False) -> Optional[sqlite3.Connection]:
         """Open a fresh read-only connection, or None when unavailable (callers
         return it to self._read_pool). WAL only: WAL readers never block on the
         writer, so reads skip self._lock; under DELETE journal mode (NFS fallback)
         readers hit SQLITE_BUSY storms, so the legacy locked path stays. Autocommit
         reads see everything committed so far (read-your-writes for flush-then-search)."""
-        if not self._wal_active or self.read_only:
+        if (not self._wal_active and not independent) or self.read_only:
             return None
         with self._read_conns_lock:
             failed_at = self._read_open_failed_at
@@ -683,8 +686,16 @@ class StoreHolder:
             if self._read_conns_closed or backing_off:
                 return None
         # Permit BEFORE the open: openers race for permits, not descriptors.
-        if not self._read_budget.acquire(self):
+        try:
+            acquired = self._read_budget.acquire(self)
+        except LowDescriptorHeadroom:
+            if wait:
+                raise
+            return None
+        if not acquired:
             note_read_pool_exhausted(self.db_path)
+            if wait:
+                raise ReadPoolFull
             return None
         conn = None  # bound before the try so the handlers can close a half-open one
         try:
@@ -722,36 +733,54 @@ class StoreHolder:
         finally:
             self._read_budget.release()
 
-    def _checkout_read_conn(self) -> Optional[sqlite3.Connection]:
-        """Borrow a read connection, opening on a miss; None when the read path is unavailable.
-        A pool hit costs no permit (the connection already holds one)."""
-        if not self._wal_active or self.read_only:
+    def _checkout_read_conn(self, *, wait=False, independent=False) -> Optional[sqlite3.Connection]:
+        """Borrow an idle reader or open one within both descriptor budgets."""
+        if (not self._wal_active and not independent) or self.read_only:
             return None
-        try:
-            return self._read_pool.get_nowait()
-        except queue.Empty:
-            return self._get_read_conn()
+        deadline = time.monotonic() + _READ_PERMIT_PATIENCE_S
+        while True:
+            generation = read_generation()
+            try:
+                return self._read_pool.get_nowait()
+            except queue.Empty:
+                pass
+            try:
+                return self._get_read_conn(wait=wait, independent=independent)
+            except (ReadPoolFull, LowDescriptorHeadroom) as pressure:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise sqlite3.OperationalError("database is locked (reader permit wait expired)") from None
+                # Non-SQLite descriptor closes have no pool notification.
+                # Recheck at the existing FD sample interval while the overall wait retains its 60-second budget.
+                interval = min(remaining, _FD_USAGE_CACHE_SECONDS) if isinstance(pressure, LowDescriptorHeadroom) else remaining
+                wait_for_reader(generation, interval)
 
     @contextmanager
-    def _read_ctx(self, *, reopen: bool = True, pooled_only: bool = False) -> Iterator[sqlite3.Connection]:
+    def _read_ctx(self, *, reopen: bool = True, pooled_only: bool = False, independent: bool = False,
+                  wait_for_permit: bool = True) -> Iterator[sqlite3.Connection]:
         """Yield a connection for read-only statements: a pooled read-only
         connection with NO lock under WAL; otherwise (non-WAL, open failure,
-        ceiling reached) the writer connection under self._lock — deliberate
-        degradation: slower beats EMFILE, which the supervisor cannot see.
+        or closed holder) the writer connection under self._lock.
+        A reader at the descriptor ceiling waits for a pooled connection.
+        Short worker checks may use the locked connection immediately when no permit is free.
         ``reopen=False``: a read after ``close()`` raises instead of reopening the
         writer (an optional reader must not hold a home that is being deleted). Inside this thread's
         ``transcript_read_snapshot``: its connection, so every read there sees one generation.
         ``pooled_only``: None instead of the writer connection when no pooled reader is available."""
-        pinned = self._pinned_read_conn()
+        # Nested readers already own a permit; a second checkout could wait on itself.
+        pinned = None if independent else (self._pinned_read_conn() or getattr(self._snapshot_pins, "borrowed", None))
         if pinned is not None:
             yield pinned
             return
         self._log_reopen_notice("read")
-        conn = self._checkout_read_conn()
+        conn = self._checkout_read_conn(wait=wait_for_permit, independent=independent)
         if conn is not None:
+            previous = getattr(self._snapshot_pins, "borrowed", None)
+            self._snapshot_pins.borrowed = conn
             try:
                 yield conn
             finally:
+                self._snapshot_pins.borrowed = previous
                 returned = False
                 with self._read_conns_lock:
                     if not self._read_conns_closed:
@@ -760,7 +789,9 @@ class StoreHolder:
                             returned = True
                         except queue.Full:
                             pass
-                if not returned:
+                if returned:
+                    reader_available()
+                else:
                     # close() drained the pool (or queue.Full: unreachable while
                     # permits == maxsize, load-bearing if they drift): surplus.
                     self._close_read_conn(conn)
@@ -768,7 +799,9 @@ class StoreHolder:
         if pooled_only:
             yield None
             return
-        with writer_connection_read(self._lock, self):
+        # Match ordinary writer patience when the read pool falls back to the writer.
+        with writer_mutex_until(self._lock, time.monotonic() + self._WRITE_PATIENCE_S,
+                                db=self, site="StoreHolder._read_ctx"):
             if self._conn is None:  # close() raced a still-unwinding reader
                 if not reopen:
                     raise sqlite3.ProgrammingError(f"SessionDB for {self.db_path} is closed")
@@ -811,7 +844,7 @@ class StoreHolder:
         """What any committed or pending write moves: the writer connection (a reopen is a new one), its
         ``total_changes`` (this process's writes, all on it) and its ``PRAGMA data_version`` (every
         other connection's commits). A closed store has none: an object equal to nothing."""
-        with self._lock:
+        with track_writer_mutex(self._lock, db=self, site="StoreHolder._write_generation"):
             conn = self._conn
             if conn is None:
                 return object()
@@ -822,8 +855,7 @@ class StoreHolder:
         """Every read this thread makes through this holder inside the block sees ONE generation: one
         read transaction on one pooled connection, which ``_read_ctx`` hands to each nested read. Yields
         ``consistent()``: false when the transaction ended early (a transient I/O error rolled it back),
-        so the caller reads again. Without a pooled reader (not WAL, a read-only store, or the pool's
-        ceiling: reads use the writer connection under the write lock) nothing is pinned, since a write
+        so the caller reads again. Without a pooled reader (non-WAL, a read-only store, or an open failure) nothing is pinned, since a write
         from inside would wait on its own lock, and no lock is held across the block; each read is its
         own, and ``consistent()`` is false when any write landed between the block's start and the call
         (``_write_generation``), so the reads saw one generation exactly when it is true. ``.pinned``
@@ -833,20 +865,21 @@ class StoreHolder:
             yield ReadCheck(lambda: pinned.in_transaction, pinned=True)
             return
         with self._read_ctx(pooled_only=True) as conn:
-            if conn is None:
-                start = self._write_generation()
-                yield ReadCheck(lambda: self._write_generation() == start, pinned=False)
+            if conn is not None:
+                began = not conn.in_transaction
+                if began:
+                    conn.execute("BEGIN")
+                self._snapshot_pins.conn = conn
+                try:
+                    yield ReadCheck(lambda: conn.in_transaction, pinned=True)
+                finally:
+                    self._snapshot_pins.conn = None
+                    if began and conn.in_transaction:
+                        conn.execute("ROLLBACK")
                 return
-            began = not conn.in_transaction
-            if began:
-                conn.execute("BEGIN")
-            self._snapshot_pins.conn = conn
-            try:
-                yield ReadCheck(lambda: conn.in_transaction, pinned=True)
-            finally:
-                self._snapshot_pins.conn = None
-                if began and conn.in_transaction:
-                    conn.execute("ROLLBACK")
+        # Each fallback read must acquire and release the writer connection independently.
+        start = self._write_generation()
+        yield ReadCheck(lambda: self._write_generation() == start, pinned=False)
 
     def _log_reopen_notice(self, context: str) -> None:
         """Log once, for the first read or write through a holder that replaces a swept one, the warning a reopen after
@@ -1009,7 +1042,7 @@ class StoreHolder:
                         "not a database" in err_msg or is_malformed_db_error(exc)
                         or _is_fts_write_corruption_error(exc)
                     ):
-                        with self._lock:
+                        with track_writer_mutex(self._lock, db=self, site="StoreHolder._execute_write"):
                             self._raise_if_db_replaced()
                     # Corrupt FTS shadow tables fail every write via the sync triggers while canonical
                     # rows are intact: detach the derived indexes atomically and retry (never rebuild here).
@@ -1081,7 +1114,7 @@ class StoreHolder:
             return
         token = uuid.uuid4().hex
         try:
-            with self._lock:
+            with track_writer_mutex(self._lock, db=self, site="StoreHolder._ensure_db_file_generation"):
                 # Read first: the stamp is minted once per file, and a no-op INSERT OR IGNORE
                 # still takes the write lock — under a sibling's transaction it blocked for the
                 # busy timeout and the except below then dropped the token entirely. First
@@ -1455,11 +1488,12 @@ class StoreHolder:
         # Closed flag first: an in-flight reader then closes its own connection.
         with self._read_conns_lock:
             self._read_conns_closed = True
+        reader_available()
         while self._evict_one_idle_read_conn():
             pass
         with self._checkpoint_guard:
             conn = None
-            with self._lock:
+            with track_writer_mutex(self._lock, db=self, site="StoreHolder.close"):
                 if self._checkpoint_worker is not None:
                     self._checkpoint_worker.stop()
                     self._checkpoint_worker = None
@@ -1522,7 +1556,7 @@ class StoreHolder:
     def get_meta(self, key: str) -> Optional[str]:
         """Read state_meta[key] on self._lock (not _read_ctx): fts_rebuild_step reads progress before its
         write transaction and a WAL reader would not see it."""
-        with self._lock:
+        with track_writer_mutex(self._lock, db=self, site="StoreHolder.get_meta"):
             row = self._conn.execute("SELECT value FROM state_meta WHERE key = ?", (key,)).fetchone()
         return None if row is None else row[0]
 
@@ -1625,6 +1659,8 @@ class StoreHolder:
         behind another connection's write lock, and a gateway handler reading a session there would freeze
         every socket for up to the 5 s flush budget. That read sees totals stale by the queued deltas,
         which the next read picks up; write barriers keep calling ``flush_token_counts`` and still wait."""
+        if on_async_reader():
+            return self.flush_token_counts(timeout=0.0)
         try:
             asyncio.get_running_loop()
         except RuntimeError:

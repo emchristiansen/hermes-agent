@@ -171,6 +171,8 @@ async def start_gateway_runtime_api(runner, *, address_wait: float = WEBAPP_ADDR
                 if own := bind_origin(host, port):  # a specific address: the one a browser opens
                     runner.webapp_status["address"] = own
     runner.session_runtime_descriptor['api_origin'] = runner.session_api.api_origin
+    started = time.monotonic()
     for authority in run_runtime._authorities(runner):
         with startup_phase("bot_mailbox_recovery", detail=run_runtime._startup_profile_detail(runner, authority)):
             await run_runtime._recover_profile_bot_mailbox(runner, authority)
+    logger.info("Recovered Bot mailboxes in %.3fs", time.monotonic() - started)

@@ -235,7 +235,9 @@ def test_awaitable_form_returns_the_verbs_exception(backend, scope_a):
         reader.close()
 
 
-def test_awaitable_calls_share_one_bounded_pool(backend, scope_a, monkeypatch):
+def test_awaitable_reads_for_one_file_share_its_bounded_reader_pool(backend, scope_a, monkeypatch):
+    from persistence.sqlite._state.readpool import _READ_POOL_PROCESS_MAX
+
     store = backend.open(scope_a)
     store.state_meta.set("k", "v")
     holder, names = store.holder(), set()
@@ -252,4 +254,39 @@ def test_awaitable_calls_share_one_bounded_pool(backend, scope_a, monkeypatch):
 
     assert asyncio.run(burst()) == ["v"] * 64
     assert names and all(name.startswith("hermes-sqlite-store") for name in names)
-    assert len(names) <= min(32, (os.cpu_count() or 1) + 4)
+    assert len(names) <= _READ_POOL_PROCESS_MAX
+
+
+@pytest.mark.requires_wal
+def test_session_listing_finishes_while_the_writer_is_held(backend, scope_a, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from persistence.conversation.sessions import NewSession, SessionQuery
+
+    store = backend.open(scope_a)
+    store.sessions.create(NewSession("busy", "test"))
+    holder = store.holder()
+    entered = threading.Event()
+    release = threading.Event()
+
+    def hold_transaction(conn):
+        entered.set()
+        release.wait(60)
+
+    async def exercise():
+        loop = asyncio.get_running_loop()
+        with ThreadPoolExecutor(max_workers=1) as writer:
+            monkeypatch.setattr(store, "executor", writer)
+            blocked = loop.run_in_executor(writer, holder._execute_write, hold_transaction)
+            try:
+                assert await asyncio.to_thread(entered.wait, 60)
+                # The five-second assertion distinguishes read time from the one-minute writer hold.
+                rows = await asyncio.wait_for(store.aio.sessions.list_sessions(SessionQuery()), 5)
+                assert [row.session.session_id for row in rows] == ["busy"]
+                assert not blocked.done()
+            except BaseException:
+                release.set()
+                raise
+            finally:
+                await blocked
+
+    asyncio.run(exercise())

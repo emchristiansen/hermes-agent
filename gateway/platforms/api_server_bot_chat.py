@@ -57,7 +57,7 @@ async def create_peer_bot_chat(adapter, body):
                       frozenset({'session:create', 'session:read', 'session:submit'}), 'api-peer-dm')
     try:
         authority._require_admission_open()
-        ref = await asyncio.shield(track_mutation(authority, _create_bot_chat(authority, actor)))
+        ref, _ = await asyncio.shield(track_mutation(authority, _create_bot_chat(authority, actor)))
     except AuthorityRefusal as exc:
         return _error_response(f'Bot Chat creation refused: {exc.reason}', 503, code=exc.reason)
     if ref is None:
@@ -98,7 +98,10 @@ async def reset_local_title_owner(store, title, include_hidden, source=None):
     It applies the listing's own filters: hidden only with ``include_hidden``, never an archived
     row (a deliberate archive stays put; the reaper-archive resurrection is the caller's), and
     ``source`` when one is given."""
-    return await asyncio.to_thread(_reset_local_title_owner, store, title, include_hidden, source) if title else []
+    if not title:
+        return []
+    # Routing saves can occupy every default worker even when SQLite readers are free.
+    return await store.aio.run_read(_reset_local_title_owner, store, title, include_hidden, source)
 
 
 def _reset_local_title_owner(store, title, include_hidden, source=None):

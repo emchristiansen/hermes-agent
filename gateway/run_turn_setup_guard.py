@@ -143,7 +143,7 @@ async def run_preagent_setup(runner, event, source, quick_key: str, run_generati
             }
             await runner.hooks.emit("agent:start", hook_ctx)
             from gateway.run_heartbeat_acceptance import heartbeat_owner_is_current
-            if not heartbeat_owner_is_current(runner, event, session_key):
+            if not await heartbeat_owner_is_current(runner, event, session_key):
                 return (source, session_entry, session_key, prepared, env_tokens, None, None), None
             channel = runner._pinned_channel_inputs(  # internal/synthetic reuse pins
                 session_key, event.channel_prompt, source,

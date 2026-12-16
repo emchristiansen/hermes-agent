@@ -21,6 +21,7 @@ from gateway.platforms.base import _prefix_within_utf16_limit, utf16_len
 from gateway.platforms.event import MessageEvent
 from gateway.session import SessionSource
 from gateway.session_identity import replace_source
+from gateway.session_persistence import submit_routing
 from persistence import TopicAlreadyLinked
 from utils import is_truthy_value
 
@@ -226,11 +227,11 @@ class GatewayTopicThreadsMixin:
             return True
         released = []
         try:
-            holds = await asyncio.to_thread(self._bind_telegram_topic_if_route_holds, source, session_entry,
-                                            reason=reason, move=move, released=released)
+            holds = await submit_routing(self._bind_telegram_topic_if_route_holds, source, session_entry,
+                                         reason=reason, move=move, released=released)
         except ValueError:
-            await asyncio.to_thread(self.session_store.restore_route, departed,
-                                    expected_session_id=session_entry.session_id)
+            await submit_routing(self.session_store.restore_route, departed,
+                                 expected_session_id=session_entry.session_id)
             raise TopicLinkedElsewhere(t("gateway.topic.already_linked")) from None
         for key in released:  # the left topic's next message is a new conversation: none of its overrides
             self._clear_conversation_scope(key, reason="handoff_moved")

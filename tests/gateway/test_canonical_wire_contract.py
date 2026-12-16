@@ -40,8 +40,12 @@ async def test_declared_params_gate_canonical_verbs_before_their_handlers(owner)
     revision = db.sessions.get('s').runtime_revision
     mutate = {'session_id': 's', 'request_id': 'r1', 'expected_revision': revision,
               'operation': 'rename', 'payload': {'title': 'Declared'}}
+    correction = {'session_id': 's', 'text': 'note', 'execution_generation': 1}
+    sender = {'profile': 'quality', 'session': 's42'}
     try:
         for method, params, field in (
+                ('session.redirect', {**correction, 'steer_sender': sender}, 'steer_sender'),
+                ('session.steer', {**correction, 'steer_sender': {**sender, 'extra': 1}}, 'steer_sender.extra'),
                 ('prompt.receipt', {'session_id': 's', 'admission_id': 'a', 'bogus': 1}, 'bogus'),
                 ('prompt.cancel', {'session_id': 's'}, 'admission_id'),
                 ('session.mutate', {**mutate, 'expected_revison': revision}, 'expected_revison')):
