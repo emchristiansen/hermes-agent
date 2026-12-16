@@ -211,8 +211,7 @@ class TestApplyDatabasePragmas:
 class TestPerformancePragmasEndToEnd:
     """E2E guard for PR #71755: config-gated cache_size / mmap_size /
     temp_store must reach EVERY connection type (writer, read-only
-    cross-profile attach, WAL per-thread reader) — and default installs
-    (no ``database:`` keys) must see byte-identical SQLite defaults.
+    cross-profile attach, WAL per-thread reader) — and only WAL writers get the larger default cache.
 
     NOTE: SQLite's compiled-in default for ``cache_size`` is already
     ``-2000``, so the configured value here is ``-16000`` — a value the
@@ -293,7 +292,7 @@ class TestPerformancePragmasEndToEnd:
             ro.close()
 
     def test_defaults_unchanged_without_config(self, tmp_path, monkeypatch):
-        """No database: keys in config.yaml → SQLite defaults untouched."""
+        """Only the WAL writer gets the measured default cache size."""
         from persistence.sqlite._holder import StoreHolder
 
         defaults = self._sqlite_defaults(tmp_path)
@@ -301,7 +300,11 @@ class TestPerformancePragmasEndToEnd:
         db_path = home / "state.db"
         db = StoreHolder(db_path=db_path)
         try:
-            assert self._read(db._conn) == defaults
+            from persistence.sqlite._state.checkpoint import WRITER_CACHE_KIB
+            expected = dict(defaults)
+            if db._wal_active:
+                expected["cache_size"] = -WRITER_CACHE_KIB
+            assert self._read(db._conn) == expected
             rconn = db._get_read_conn()
             if rconn is not None:
                 assert self._read(rconn) == defaults
