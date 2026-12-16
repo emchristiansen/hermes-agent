@@ -1,6 +1,8 @@
 """V4A patch parser/applier (codex, cline). ``*** Begin Patch``/``*** End Patch`` wrap ops:
 ``*** Update File: p`` + hunks (``@@ hint @@``, `` ctx``, ``-old``, ``+new``); ``*** Add File: n``
-+ ``+`` lines; ``*** Delete File: o``; ``*** Move File: a -> b``. Entry points:
++ ``+`` lines; ``*** Delete File: o``; ``*** Move File: a -> b``.
+An Update can place ``*** Move to: b`` immediately after its header.
+Entry points:
 ``parse_v4a_patch(text) -> (ops, error)`` and ``apply_v4a_operations(ops, file_ops)``."""
 
 import contextlib
@@ -16,7 +18,7 @@ from typing import TYPE_CHECKING, Any, Callable, Dict, List, NamedTuple, Optiona
 if TYPE_CHECKING:  # annotations only; the real import is per-call in apply_v4a_operations
     from tools.file_operations_common import PatchResult
 
-from tools.file_operations_common import PatchResult
+from tools.file_operations_common import PatchMoveFailure, PatchResult
 
 
 class OperationType(Enum):
@@ -56,6 +58,9 @@ _OP_MARKERS: list[tuple[OperationType, re.Pattern]] = [
     (OperationType.DELETE, re.compile(r'\*\*\*\s*Delete\s+File:\s*(.+)')),
     (OperationType.MOVE, re.compile(r'\*\*\*\s*Move\s+File:\s*(.+?)\s*->\s*(.+)'))]
 _HINT_RE = re.compile(r'@@\s*(.+?)\s*@@')
+MOVE_TO_HEADER = re.compile(
+    r'(?P<move_header>\*\*\*[^\S\r\n]*Move[^\S\r\n]+to:[^\S\r\n]*)(?P<destination>[^\r\n]*)'
+)
 
 
 def parse_v4a_patch(patch_content: str) -> tuple[list[PatchOperation], Optional[str]]:
@@ -73,6 +78,7 @@ def parse_v4a_patch(patch_content: str) -> tuple[list[PatchOperation], Optional[
     operations: list[PatchOperation] = []
     current_op: Optional[PatchOperation] = None
     current_hunk: Optional[Hunk] = None
+    update_header_index: Optional[int] = None
 
     def _flush_hunk() -> None:
         if current_op and current_hunk and current_hunk.lines:
@@ -81,9 +87,17 @@ def parse_v4a_patch(patch_content: str) -> tuple[list[PatchOperation], Optional[
     def _flush() -> None:
         if current_op:
             _flush_hunk()
-            operations.append(current_op)
+            if current_op.new_path is None:
+                operations.append(current_op)
+                return
+            # Keep move-only sections on the byte-preserving rename path.
+            operations.append(PatchOperation(OperationType.MOVE, current_op.file_path, current_op.new_path))
+            changed = [hunk for hunk in current_op.hunks if _hunk_changes_content(hunk)]
+            if changed:
+                operations.append(PatchOperation(OperationType.UPDATE, current_op.new_path, hunks=changed))
 
-    for line in lines[start_idx + 1:end_idx]:
+    for i in range(start_idx + 1, end_idx):
+        line = lines[i]
         op_match = next(((kind, m) for kind, rx in _OP_MARKERS if (m := rx.match(line))), None)
         if op_match:
             kind, m = op_match
@@ -92,12 +106,20 @@ def parse_v4a_patch(patch_content: str) -> tuple[list[PatchOperation], Optional[
                 operation=kind,
                 file_path=m.group(1).strip(),
                 new_path=m.group(2).strip() if kind is OperationType.MOVE else None)
+            update_header_index = i if kind is OperationType.UPDATE else None
             # UPDATE hunks start lazily ('@@' or first hunk line); ADD collects all '+' lines
             # into one hunk; DELETE/MOVE are complete.
             current_hunk = Hunk() if kind is OperationType.ADD else None
             if kind in (OperationType.DELETE, OperationType.MOVE):
                 operations.append(current_op)
                 current_op = None
+        elif move := MOVE_TO_HEADER.fullmatch(line):
+            if current_op is None or update_header_index != i - 1:
+                return [], "Parse error: '*** Move to:' must follow an Update File header"
+            destination = move.group("destination").strip()
+            if not destination:
+                return [], f"Parse error: MOVE {current_op.file_path!r}: missing destination path"
+            current_op.new_path = destination
         elif line.startswith('@@'):
             if current_op:
                 _flush_hunk()
@@ -132,6 +154,11 @@ def _split_hunk(hunk: Hunk) -> tuple[list[str], list[str]]:
     """``(search_lines, replace_lines)``: context+removed vs context+added."""
     return ([l.content for l in hunk.lines if l.prefix != '+'],
             [l.content for l in hunk.lines if l.prefix != '-'])
+
+
+def _hunk_changes_content(hunk: Hunk) -> bool:
+    search, replacement = _split_hunk(hunk)
+    return search != replacement
 
 
 def _no_match_hint(error: Optional[str], search_pattern: str, content: str) -> str:
@@ -185,11 +212,11 @@ def _backend_is_windows(env: Any, cwd: str) -> bool:
         re.match(r"^[A-Za-z]:[\\/]", cwd))
 
 
-def _validate_operations(operations: list[PatchOperation], file_ops: Any) -> list[str]:
-    """Dry-run every operation -> error strings (empty = safe). UPDATE hunks are simulated in
+def _validate_operations(operations: list[PatchOperation], file_ops: Any) -> list[str | PatchMoveFailure]:
+    """Dry-run every operation and return any failures. UPDATE hunks are simulated in
     order so later hunks see post-earlier-hunk content, exactly as apply will."""
     from tools.fuzzy_match import fuzzy_find_and_replace, is_already_applied
-    errors: list[str] = []
+    errors: list[str | PatchMoveFailure] = []
     real_change_count = 0
     # Overlay so inter-op state validates (a MOVE creating the path a later UPDATE targets),
     # keyed by _overlay_key so path aliases share one entry.
@@ -283,16 +310,16 @@ def _validate_operations(operations: list[PatchOperation], file_ops: Any) -> lis
                 _remove(op.file_path)
         elif op.operation == OperationType.MOVE:
             if not op.new_path:
-                errors.append(f"{op.file_path}: MOVE operation missing destination path")
+                errors.append(PatchMoveFailure(op.file_path, op.new_path, "MOVE operation missing destination path"))
                 continue
             src_content, src_err = _read(op.file_path)
             if src_err:
-                errors.append(f"{op.file_path}: source file not found for move")
+                errors.append(PatchMoveFailure(op.file_path, op.new_path, f"could not read the source — {src_err}"))
             dst_taken = _occupied(op.new_path)
             if dst_taken == "exists":
-                errors.append(f"{op.new_path}: destination already exists — move would overwrite")
+                errors.append(PatchMoveFailure(op.file_path, op.new_path, "destination already exists — move would overwrite"))
             elif dst_taken:
-                errors.append(f"{op.new_path}: {dst_taken}")
+                errors.append(PatchMoveFailure(op.file_path, op.new_path, dst_taken))
             elif not src_err:  # only a cleanly-validated move updates the overlay
                 pending_content[_overlay_key(op.new_path, file_ops)] = src_content if src_content is not None else ""
                 _remove(op.file_path)
@@ -355,13 +382,14 @@ def apply_v4a_operations(operations: list[PatchOperation], file_ops: Any) -> Pat
     failure (validate/apply race) carries a ``git diff`` note since state may be inconsistent.
     ``file_ops`` needs read_file_raw/write_file/delete_file/move_file."""
 
-    def _bullets(errs: list[str]) -> str:
+    def _bullets(errs: list[str | PatchMoveFailure]) -> str:
         return "\n".join(f"  • {e}" for e in errs)
 
     if errors := _validate_operations(operations, file_ops):
         return PatchResult(
             success=False,
-            error="Patch validation failed (no files were modified):\n" + _bullets(errors))
+            error="Patch validation failed (no files were modified):\n" + _bullets(errors),
+            move_failures=[failure for failure in errors if isinstance(failure, PatchMoveFailure)])
     files: dict[str, list[str]] = {"created": [], "deleted": [], "modified": []}
     all_diffs: list[str] = []
     notes: list[str] = []
@@ -377,6 +405,10 @@ def apply_v4a_operations(operations: list[PatchOperation], file_ops: Any) -> Pat
             ok, payload = None, str(e)
         if not ok:
             prefix = f"Failed to {verb}" if ok is False else "Error processing"
+            if op.operation is OperationType.MOVE:
+                errors.append(PatchMoveFailure(op.file_path, op.new_path, payload))
+                # Later operations may depend on this rename having succeeded.
+                break
             errors.append(f"{prefix} {op.file_path}: {payload}")
             continue
         is_move = op.operation is OperationType.MOVE
@@ -394,6 +426,7 @@ def apply_v4a_operations(operations: list[PatchOperation], file_ops: Any) -> Pat
         success=not errors,
         error=("Apply phase failed (state may be inconsistent — run `git diff` to assess):\n"
                + _bullets(errors)) if errors else None,
+        move_failures=[failure for failure in errors if isinstance(failure, PatchMoveFailure)],
         diff='\n'.join(all_diffs),
         files_modified=files["modified"], files_created=files["created"], files_deleted=files["deleted"],
         lint=lint_results or None, lsp_diagnostics="\n\n".join(lsp_blocks) or None, _writes=writes,

@@ -113,6 +113,8 @@ _FTS_OLD_INDEXED_CONTENT_SQL = _fts_indexed_content_sql("old")
 _FTS_TRIGGERS = ("messages_fts_insert", "messages_fts_delete", "messages_fts_update",
                  "messages_fts_trigram_insert", "messages_fts_trigram_delete", "messages_fts_trigram_update")
 
+_WORKER_ASSIGNMENT_PARENT = _sql_json_extract("result_json", "$.worker_assignment.parent")
+
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS schema_version (
     version INTEGER NOT NULL
@@ -302,6 +304,11 @@ CREATE TABLE IF NOT EXISTS worker_receipts (
     result_json TEXT NOT NULL,
     PRIMARY KEY (execution_id, sequence)
 );
+
+-- Authentication needs only the first assignment, even after many large history receipts.
+CREATE INDEX IF NOT EXISTS idx_worker_receipt_assignments
+    ON worker_receipts(execution_id, sequence)
+    WHERE """ + _WORKER_ASSIGNMENT_PARENT + """ IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS state_meta (
     key TEXT PRIMARY KEY,

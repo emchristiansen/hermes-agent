@@ -2040,6 +2040,10 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayTeardownMixin, Gateway
             await settle_gateway_runtime(self, _effective_watchdog_leash(self) - ctx.elapsed(), GatewayRunner._shutdown_interrupt_reason(self))
             await GatewayRunner._stop_finalize_agents_and_adapters(self, ctx)
             await GatewayRunner._stop_release_runtime_state(self, ctx)
+            from gateway.session_persistence import SessionPersistenceMixin
+            store = getattr(self, 'session_store', None)
+            if isinstance(store, SessionPersistenceMixin):
+                await store.finish_routing_saves()
             GatewayRunner._stop_quiesce_and_close_session_dbs(self, timeout, ctx)
             await GatewayRunner._stop_persist_exit_state(self, ctx)
 

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 from contextlib import contextmanager
-from typing import Any, ContextManager, Iterator, Mapping, Optional, Sequence
+from typing import Any, Callable, ContextManager, Iterator, Mapping, Optional, Sequence
 
 from persistence import RowVisibility
 from persistence.conversation.messages import (
@@ -39,18 +39,26 @@ def _paged(message: dict[str, Any], position: int, durable: int) -> PagedMessage
 class StoredReadsMixin(MessageBase):
     """The reads ``session.transcript`` and the picker make without attaching; none changes a stored row."""
 
-    def read_snapshot(self) -> ContextManager[ReadCheck]:
-        return self._snapshot()
+    def read_snapshot(self, *, on_change: Callable[[], Exception] | None = None) -> ContextManager[ReadCheck]:
+        return self._snapshot(on_change)
 
     @contextmanager
-    def _snapshot(self) -> Iterator[ReadCheck]:
+    def _snapshot(self, on_change: Callable[[], Exception] | None) -> Iterator[ReadCheck]:
         # No read transaction to pin: every read is its own, checked against the writes counted since the block began.
         backend, lock = self._backend.backend, self._backend._lock
         with lock:
             backend.snapshots_open += 1
             start = backend.watched_writes
+        check = ReadCheck(lambda: backend.watched_writes == start, pinned=False)
         try:
-            yield ReadCheck(lambda: backend.watched_writes == start, pinned=False)
+            yield check
+        except Exception as exc:
+            if on_change is not None and not check():
+                raise on_change() from exc
+            raise
+        else:
+            if on_change is not None and not check():
+                raise on_change()
         finally:
             with lock:
                 backend.snapshots_open -= 1

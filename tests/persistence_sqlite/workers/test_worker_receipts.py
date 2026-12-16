@@ -135,3 +135,149 @@ def _dummy(name: str, param: inspect.Parameter) -> Any:
         "child": WorkerDelegationChild(delegation_id="d", entry={}), "claim": WorkerDelegationClaim(delegation_id="d", claim_id="c"),
     }
     return values[name]
+
+
+def test_history_projection_leaves_the_writer_available(backend, scope_a, monkeypatch):
+    from threading import Event
+    from concurrent.futures import ThreadPoolExecutor
+    from persistence.sqlite.conversation._store import messages
+    from tests.fixtures.storage_seed import seed_messages
+
+    store = backend.open(scope_a)
+    epoch = seed_store(store)
+    entered, resume = Event(), Event()
+    project = messages._rows_to_conversation
+
+    def pause_projection(*args, **kwargs):
+        entered.set()
+        assert resume.wait(60)
+        return project(*args, **kwargs)
+
+    monkeypatch.setattr(messages, "_rows_to_conversation", pause_projection)
+    with ThreadPoolExecutor() as pool:
+        history = pool.submit(store.worker_executions.compression_history, **ident(epoch),
+                              target_session_id=SESSION, include_ancestors=False, include_inactive=False,
+                              repair_alternation=False, include_row_ids=True, include_compacted=False)
+        try:
+            assert entered.wait(60)
+            # The 5-second assertion is shorter than the simulated stall so the base fails deterministically.
+            pool.submit(seed_messages, store, SESSION, {"role": "user", "content": "during projection"}).result(timeout=5)
+        finally:
+            resume.set()
+        assert [row["content"] for row in history.result(timeout=60)] == ["during projection"]
+
+
+def test_committed_history_replay_needs_no_reader(backend, scope_a, monkeypatch):
+    store = backend.open(scope_a)
+    epoch = seed_store(store)
+    kwargs = dict(ident(epoch), target_session_id=SESSION, include_ancestors=False, include_inactive=False,
+                  repair_alternation=False, include_row_ids=True, include_compacted=False)
+    result = store.worker_executions.compression_history(**kwargs)
+    def no_reader(**kwargs):
+        pytest.fail("exact replay attempted to borrow a reader")
+    monkeypatch.setattr(store.holder(), "_read_ctx", no_reader)
+    assert store.worker_executions.compression_history(**kwargs) == result
+
+
+def test_claim_origin_skips_history_and_keeps_first_parent(backend, scope_a):
+    from dataclasses import replace
+
+    store = backend.open(scope_a)
+    epoch = seed_store(store)
+    workers = store.worker_executions
+    for sequence in (1, 2):
+        workers.compression_history(**ident(epoch, sequence), target_session_id=SESSION,
+                                    include_ancestors=False, include_inactive=False, repair_alternation=False,
+                                    include_row_ids=True, include_compacted=False)
+    assert workers.claim_origin(execution_id=EXECUTION, session_id=SESSION) == SESSION
+    parent = SESSION
+    for sequence, child in enumerate((CHILD, "grandchild"), start=3):
+        assert store.coordination.try_acquire_compression_lock(session_id=parent, holder=LOCK, ttl_seconds=600)
+        workers.publish_compression_child(**ident(epoch, sequence, session_id=parent),
+                                          publication=replace(PUBLICATION, child_session_id=SessionId(child)))
+        assert workers.claim_origin(execution_id=EXECUTION, session_id=child) == SESSION
+        parent = child
+
+
+@pytest.mark.asyncio
+async def test_committed_history_replay_leaves_peer_mutations_available(backend, scope_a, scope_b, monkeypatch):
+    import asyncio
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    store, peer = backend.open(scope_a), backend.open(scope_b)
+    epoch, peer_epoch = seed_store(store), seed_store(peer)
+    kwargs = dict(ident(epoch), target_session_id=SESSION, include_ancestors=False, include_inactive=False,
+                  repair_alternation=False, include_row_ids=True, include_compacted=False)
+    history = store.worker_executions.compression_history
+    expected = history(**kwargs)
+    entered, release = Event(), Event()
+
+    def slow_replay(**params):
+        result = history(**params)
+        entered.set()
+        assert release.wait(60)
+        return result
+
+    monkeypatch.setattr(store.worker_executions, "compression_history", slow_replay)
+    with ThreadPoolExecutor(1) as mutations:
+        monkeypatch.setattr(store, "executor", mutations)
+        monkeypatch.setattr(peer, "executor", mutations)
+        retry = asyncio.create_task(store.aio.worker_executions.compression_history(**kwargs))
+        try:
+            assert await asyncio.to_thread(entered.wait, 60)
+            # Five-second exception distinguishes peer progress from the simulated 60-second stall.
+            await asyncio.wait_for(peer.aio.worker_executions.finish(**ident(peer_epoch)), 5)
+        finally:
+            release.set()
+            assert await retry == expected
+
+
+@pytest.mark.parametrize("change_on_last_read", [False, True])
+def test_history_progresses_despite_concurrent_commits(backend, scope_a, monkeypatch, change_on_last_read):
+    from persistence.sqlite.conversation._store import messages
+    from tests.fixtures.storage_seed import seed_messages
+
+    store = backend.open(scope_a)
+    epoch = seed_store(store)
+    history = store.worker_executions.compression_history
+    params = dict(ident(epoch), target_session_id=SESSION, include_ancestors=False, include_inactive=False,
+                  repair_alternation=False, include_row_ids=True, include_compacted=False)
+    project = messages._rows_to_conversation
+    calls = []
+
+    def concurrent_commit(*args, **kwargs):
+        calls.append(True)
+        assert len(calls) <= 4, "unrelated writes kept restarting the history read"
+        if len(calls) == 1:
+            seed_messages(store, SESSION, {"role": "user", "content": "new"})
+        elif len(calls) == 3 and change_on_last_read:
+            seed_messages(store, SESSION, {"role": "user", "content": "last"})
+        elif not change_on_last_read or len(calls) <= 3:
+            store.holder()._execute_write(lambda c: c.execute(
+                "UPDATE worker_executions SET status=status WHERE execution_id=?", (EXECUTION,)))
+        return project(*args, **kwargs)
+
+    monkeypatch.setattr(messages, "_rows_to_conversation", concurrent_commit)
+    answer = history(**params)
+    expected = ["new", "last"] if change_on_last_read else ["new"]
+    assert [row["content"] for row in answer] == expected
+    count = len(calls)
+    assert history(**params) == answer
+    assert len(calls) == count
+
+
+def test_context_releases_reader_before_decoding_session(backend, scope_a, monkeypatch):
+    from persistence.sqlite.conversation._store import core
+
+    store = backend.open(scope_a)
+    epoch = seed_store(store)
+    decode = core._session_row_dict
+
+    def decode_after_release(row):
+        assert getattr(store.holder()._snapshot_pins, "borrowed", None) is None
+        return decode(row)
+
+    monkeypatch.setattr(core, "_session_row_dict", decode_after_release)
+    context = store.worker_executions.compression_session_context(**ident(epoch), target_session_id=SESSION)
+    assert context["id"] == SESSION

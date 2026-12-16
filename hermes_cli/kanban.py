@@ -1194,9 +1194,16 @@ def _cmd_unblock(args: argparse.Namespace) -> int:
     reason = _stripped_or_none(getattr(args, "reason", None))
     author = _audit_author() if reason else None
     suffix = f": {reason}" if reason else ""
+    comment_body = f"UNBLOCK: {reason}" if reason else None
     with kbc.connect_closing() as conn:
-        op = _commented(conn, reason, author, "UNBLOCK", lambda tid: kb.unblock_task(
-            conn, tid, **({"expected_terminal_run": expected_run} if expected_run is not None else {})))
+        def op(tid: str) -> bool:
+            kwargs = {}
+            if expected_run is not None:
+                kwargs["expected_terminal_run"] = expected_run
+            if comment_body:
+                kwargs["comment_body"] = comment_body
+                kwargs["comment_author"] = author
+            return kb.unblock_task(conn, tid, **kwargs)
         return _bulk_apply(ids, op, lambda tid: f"Unblocked {tid}{suffix}",
                            lambda tid: f"cannot unblock {tid}: {unblock_refusal(conn, tid, expected_run)}")
 

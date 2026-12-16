@@ -381,13 +381,16 @@ class WorkerControls:
         native turn steer, or no live request. ``rejected``: no agent saw the text (intake closed
         or the turn was stopped). ``unknown``: the agent raised while taking it. None of these is
         consumption: the owner keeps the text until ``consumed`` confirms it."""
-        if (set(frame) != {'type', 'id', 'verb', 'text'} or frame['verb'] not in {'steer', 'redirect'}
+        if (set(frame) - {'author'} != {'type', 'id', 'verb', 'text'} or frame['verb'] not in {'steer', 'redirect'}
+                or ('author' in frame and (frame['verb'] != 'steer' or not isinstance(frame['author'], dict)))
                 or not isinstance(frame['id'], str) or not frame['id']
                 or not isinstance(frame['text'], str) or not frame['text'].strip()):
             raise ValueError('invalid_managed_control')
         try:
             with self.lock:
-                status = self._apply_correction(frame['verb'], frame['text'])
+                from agent.interrupt_control import DeliveredText
+                text = DeliveredText.from_sender(frame['text'], frame['author']) if 'author' in frame else frame['text']
+                status = self._apply_correction(frame['verb'], text)
                 if status in ('queued', 'redirected'):
                     self.accepted.append(frame['id'])
         except Exception:

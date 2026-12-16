@@ -135,8 +135,8 @@ async def test_a_drain_that_begins_after_the_precheck_leaves_the_exchange(served
     source, sid, authority = await _admitting_exchange(runner, root)
     original = type(runner)._retry_readmission_reply
 
-    def precheck_then_drain(self, *args, **kwargs):
-        reply = original(self, *args, **kwargs)
+    async def precheck_then_drain(self, *args, **kwargs):
+        reply = await original(self, *args, **kwargs)
         self._draining = True  # the drain begins once the pre-check has passed
         return reply
     monkeypatch.setattr(type(runner), '_retry_readmission_reply', precheck_then_drain)
@@ -156,9 +156,9 @@ async def test_a_turn_committed_after_the_read_refuses_the_retry_unchanged(serve
     source, sid, authority = await _admitting_exchange(runner, root)
     original = type(runner)._retry_readmission_reply
 
-    def precheck_then_append(self, *args, **kwargs):
+    async def precheck_then_append(self, *args, **kwargs):
         self.session_store.append_to_transcript(sid, {'role': 'user', 'content': 'newer ask'})
-        return original(self, *args, **kwargs)
+        return await original(self, *args, **kwargs)
     monkeypatch.setattr(type(runner), '_retry_readmission_reply', precheck_then_append)
 
     reply = await _retry(runner, root, source)
@@ -200,8 +200,8 @@ async def test_a_refused_carrier_retry_keeps_the_carrier(served, monkeypatch):
         runner, root, rows=(_carrier(), {'role': 'assistant', 'content': 'failed answer'}))
     original = type(runner)._retry_readmission_reply
 
-    def precheck_then_drain(self, *args, **kwargs):
-        reply = original(self, *args, **kwargs)
+    async def precheck_then_drain(self, *args, **kwargs):
+        reply = await original(self, *args, **kwargs)
         self._draining = True
         return reply
     monkeypatch.setattr(type(runner), '_retry_readmission_reply', precheck_then_drain)

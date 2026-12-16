@@ -2,14 +2,20 @@
 
 import asyncio
 import json
+import sys
 import threading
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 
-from gateway.config import PlatformConfig
+from gateway import run_api
+from gateway.config import GatewayConfig, Platform, PlatformConfig
+from gateway.session import AsyncSessionStore, SessionSource, SessionStore
 from gateway.platforms import api_server_store
 from gateway.platforms.api_server import APIServerAdapter
 from hermes_constants import get_hermes_home
@@ -19,6 +25,9 @@ from persistence_assembly import open_persistence, profile_scope
 from tests.fixtures.storage_holder import raw_holder
 from tests.fixtures.storage_read import session_row
 from tests.fixtures.storage_seed import seed_messages, seed_session
+
+# Eric's 60-second minimum for detecting a stuck worker, not a latency assertion.
+_WORKER_TIMEOUT = 60
 
 
 @pytest.fixture
@@ -177,6 +186,60 @@ async def test_forked_session_stays_listable_and_parent_survives_failed_fork(ada
 
 
 @pytest.mark.asyncio
+async def test_socket_and_listing_progress_while_routing_save_is_locked(adapter, session_db, tmp_path, monkeypatch):
+    session_id = seed_session(session_db, "listed", "api_server")
+    adapter._session_db = session_db
+    store = await asyncio.to_thread(SessionStore, tmp_path / "sessions", GatewayConfig())
+    routes = AsyncSessionStore(store)
+    loop = asyncio.get_running_loop()
+    waiting = asyncio.Event()
+    lock = store._save_lock
+
+    @contextmanager
+    def observed_lock():
+        loop.call_soon_threadsafe(waiting.set)
+        with lock:
+            yield
+
+    try:
+        entry = await routes.get_or_create_session(SessionSource(platform=Platform.LOCAL, chat_id="cli"))
+        store._save_lock = observed_lock()
+        async with TestClient(TestServer(_create_session_app(adapter))) as cli:
+            # A shared routing worker would occupy the last default slot.
+            loop.set_default_executor(ThreadPoolExecutor(max_workers=1))
+            release = threading.Event()
+            lock.acquire()
+            save = asyncio.create_task(routes.mark_turn_active(entry.session_key))
+            try:
+                async with asyncio.timeout(_WORKER_TIMEOUT):
+                    await waiting.wait()
+                    started = asyncio.Event()
+
+                    def occupy_default():
+                        loop.call_soon_threadsafe(started.set)
+                        release.wait()
+
+                    blocker = loop.run_in_executor(None, occupy_default)
+                    await started.wait()
+                    handler = object()
+                    monkeypatch.setitem(sys.modules, "tui_gateway.ws", SimpleNamespace(handle_ws=handler))
+                    assert await run_api.session_socket_handler() is handler
+                    response = await cli.get("/api/sessions")
+                    assert response.status == 200
+                    assert session_id in {row["id"] for row in (await response.json())["data"]}
+                    assert not save.done()
+            finally:
+                release.set()
+                lock.release()
+                await save
+            await blocker
+            assert save.result()
+    finally:
+        store._save_lock = lock
+        await asyncio.to_thread(store.close_all_db_handles)
+
+
+@pytest.mark.asyncio
 async def test_list_sessions_resurrects_bot_chat_off_the_event_loop(adapter, session_db, monkeypatch):
     """Canonical Bot Chat recovery must not run SQLite work in the HTTP loop."""
     session_id = seed_session(session_db, "archived-bot-chat", "gateway_botmode")
@@ -203,10 +266,30 @@ async def test_list_sessions_resurrects_bot_chat_off_the_event_loop(adapter, ses
     monkeypatch.setattr(sessions, "get_by_title", record_get_by_title)
     monkeypatch.setattr(sessions, "unarchive_recoverable", record_unarchive)
 
+    # Model a routing save occupying the last default worker.
+    # Release it on the first queued job so a regression fails without hanging the suite.
+    adapter._session_db = session_db  # The gateway already has an open store.
+    pool = ThreadPoolExecutor(max_workers=1)
+    asyncio.get_running_loop().set_default_executor(pool)
+    release = threading.Event()
+    submit = pool.submit
+
+    def release_on_submission(*args, **kwargs):
+        future = submit(*args, **kwargs)
+        release.set()
+        return future
+
     app = _create_session_app(adapter)
     async with TestClient(TestServer(app)) as cli:
-        response = await cli.get("/api/sessions?title=Bot%20Chat")
-        payload = await response.json()
+        blocker = asyncio.get_running_loop().run_in_executor(None, release.wait)
+        try:
+            with patch.object(pool, "submit", release_on_submission):
+                response = await cli.get("/api/sessions?title=Bot%20Chat")
+                payload = await response.json()
+                assert not release.is_set(), "listing queued behind routing saves"
+        finally:
+            release.set()
+            await blocker
 
     assert response.status == 200
     assert [session["id"] for session in payload["data"]] == [session_id]
