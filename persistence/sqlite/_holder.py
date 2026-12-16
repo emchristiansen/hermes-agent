@@ -82,6 +82,10 @@ T = TypeVar("T")
 # transient fd pressure doesn't strand the read pool.
 _READ_OPEN_RETRY_SECONDS = 60.0
 _READ_PERMIT_PATIENCE_S = 60.0
+# Exception to the 60-second floor for synchronous event-loop reads.
+# Preserve the upgrade branch's 20-second fallback wait for brief writer contention.
+# A writer may need this same loop to finish, so never inherit unlimited write patience.
+_LOOP_READ_PATIENCE_S = 20.0
 # Transient SQLITE_IOERR retry budget for READ-ONLY opens (#100436): a WAL writer's checkpoint/
 # reset/frame flush surfaces "disk I/O error" to a concurrent mode=ro reader for a millisecond-
 # wide window — the ro connection cannot perform WAL recovery because recovery writes the -shm
@@ -773,15 +777,13 @@ class StoreHolder:
         if pooled_only:
             yield None
             return
-        # A fallback reader shares the reader budget, even when writes wait indefinitely.
-        # Exception for synchronous loop callbacks (including locked event snapshots).
-        # They cannot yield to a writer that needs this loop, so only try the mutex once.
-        # Async callers must dispatch the read to a worker for the full finite budget.
-        deadline = time.monotonic()
         try:
             asyncio.get_running_loop()
         except RuntimeError:
-            deadline += _READ_PERMIT_PATIENCE_S
+            patience = _READ_PERMIT_PATIENCE_S
+        else:
+            patience = _LOOP_READ_PATIENCE_S
+        deadline = time.monotonic() + patience
         with writer_mutex_until(self._lock, deadline,
                                 db=self, site="StoreHolder._read_ctx"):
             if self._conn is None:  # close() raced a still-unwinding reader
