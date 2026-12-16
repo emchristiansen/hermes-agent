@@ -18,6 +18,9 @@ CLAIM_TTL_INACTIVITY_HEADROOM = 3
 # Every manual-run surface (cronjob tool, `hermes cron run`, gateway /cron run, console) refuses a
 # paused/disabled job with this text; resuming stays an explicit operator action.
 NOT_RUNNABLE_ERROR = "Job is paused/disabled; resume it before running."
+# Waits between redials when a canonical cron fire's gateway dial fails before ``submit``
+# (nothing admitted): about a minute in all, the ticker's own cadence, then the failure stands.
+CANONICAL_CONNECT_RETRY_DELAYS_S = (2, 4, 8, 16, 30)
 
 
 def is_recurring(job: dict) -> bool:

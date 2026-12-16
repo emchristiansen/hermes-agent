@@ -4,6 +4,8 @@ import hashlib
 import json
 import uuid
 
+from cron.constants import CANONICAL_CONNECT_RETRY_DELAYS_S
+
 
 class CronExecutionUnknown(RuntimeError):
     """The owner may have accepted this fire; never book it as failed or re-fire."""
@@ -131,8 +133,22 @@ def run_canonical_job(job, *, extra_prompt=None, cancel_event=None, execution_id
             delay = min(delay * 2, 2.0)
 
     async def remote():
-        async with connect_gateway() as client:
-            return await observe(lambda op, data: client.rpc('cron.' + op, **data))
+        # A dial that never reached ``submit`` admitted nothing, so redialling cannot double a
+        # fire. Just after an owner restart its loop can be too busy (startup recovery, the
+        # catch-up burst) to finish the WebSocket handshake inside ``open_timeout``: wait it out
+        # instead of booking the slot as a FAILED run. Anything after ``submit`` is never retried.
+        from hermes_cli.gateway_client import GatewayClientError
+        from hermes_cli.gateway_owner_restart import _transport_lost
+        delays = iter(CANONICAL_CONNECT_RETRY_DELAYS_S)
+        while True:
+            try:
+                async with connect_gateway() as client:
+                    return await observe(lambda op, data: client.rpc('cron.' + op, **data))
+            except GatewayClientError as exc:
+                delay = next(delays, None)
+                if attempted or delay is None or not _transport_lost(exc):
+                    raise
+                await asyncio.sleep(delay)
 
     try:
         if owner is not None:
