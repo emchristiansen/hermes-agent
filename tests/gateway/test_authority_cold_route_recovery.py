@@ -506,3 +506,29 @@ async def test_cold_resolve_waits_for_writer_while_loop_releases_it(tmp_path, mo
     finally:
         release.set()
         await writer
+
+
+@pytest.mark.asyncio
+async def test_route_replaced_during_source_resolution_cannot_mount_attached(tmp_path, monkeypatch):
+    from dataclasses import replace
+
+    route = _seed(tmp_path, 'old', _source())
+    cold = await _cold(tmp_path)
+    runner = cold.authority.runner
+    restore = runner._restored_source
+    replaced = []
+
+    def reset_before_publication(entry):
+        source = restore(entry)
+        if not replaced and cold.store._lock.acquire(blocking=False):
+            try:
+                cold.store._entries[route] = replace(entry, session_id='new')
+                replaced.append(route)
+            finally:
+                cold.store._lock.release()
+        return source
+
+    monkeypatch.setattr(runner, '_restored_source', reset_before_publication)
+    await cold.authority.authorize_async(cold.actor, _ref('old'), 'session:read')
+    live = cold.authority.sessions['old']
+    assert live.detached if replaced else live.route == route

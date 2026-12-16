@@ -266,10 +266,11 @@ class SessionAuthority:
 
     async def authorize_async(self, actor, ref, capability):
         from gateway.session_history_mount import is_history_mount, require_history_access
-        from gateway.session_route_retry import read_stable_route
+        from gateway.session_api import ApiIndexBusy
+        from gateway.session_route_retry import RouteAdvanced, read_stable_route
         self._check_actor(actor, ref, capability)
         if ref.session_id not in self.sessions:
-            await read_stable_route(self._restore_cold, actor, ref, capability)
+            await read_stable_route(self._restore_cold, actor, ref, capability, advanced=(RouteAdvanced, ApiIndexBusy))
         live = self.sessions[ref.session_id]
         if is_history_mount(live):
             await asyncio.to_thread(require_history_access, self, actor, ref.session_id, capability)
@@ -1295,9 +1296,9 @@ class SessionAuthority:
                     return False, first
             if first is not None and live.source.platform == Platform.API_SERVER:
                 from gateway.session_api import reopen_api_session
-                from gateway.session_api_turn import check_api_turn
+                from gateway.session_api_turn import check_api_turn_async
                 from gateway.session_runtime_workers import tracked_write
-                check_api_turn(self, ref, first['payload'])
+                await check_api_turn_async(self, ref, first['payload'])
                 await tracked_write(self, partial(reopen_api_session, self, ref))
             elif first is not None and live.detached:
                 # The chat's /new ended its row; the app's turn makes it live again, as an API row's
