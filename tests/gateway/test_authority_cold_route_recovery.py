@@ -9,6 +9,7 @@ source; a row the route no longer names (``/new``, a pruned entry) is rebuilt fr
 ``origin_json``, else its columns. Each fence has its own test: no key, a local/API/unknown source,
 a foreign profile, an origin that contradicts the row, a draining gateway.
 """
+import asyncio
 import json
 from datetime import datetime
 from types import SimpleNamespace
@@ -123,7 +124,7 @@ async def test_a_routed_messaging_session_mounts_on_a_cold_authority(tmp_path):
     from gateway.config import Platform
     from gateway.session_authority import initialize_session_authority
     warm = await initialize_session_authority(_Runner(tmp_path), profile_id='fixture', instance_id='warm')
-    ref = warm.register(_source())
+    ref = await warm.register_async(_source())
     cold = await _cold(tmp_path)
     assert ref.session_id not in cold.authority.sessions
     assert session_row(cold.authority.persistence, ref.session_id)['source'] == 'telegram'
@@ -151,7 +152,7 @@ async def test_a_row_its_route_moved_past_mounts_from_its_own_origin(tmp_path):
     from gateway.config import Platform
     _seed(tmp_path, 'old', _source(chat_name='from-row'))
     cold = await _cold(tmp_path)
-    successor = cold.store.get_or_create_session(_source(), force_new=True)
+    successor = await asyncio.to_thread(cold.store.get_or_create_session, _source(), force_new=True)
     assert successor.session_id != 'old'
 
     cold.authority.authorize(cold.actor, _ref('old'), 'session:read')
@@ -281,7 +282,7 @@ async def _superseded(tmp_path):
     """``old`` was the lane's conversation; ``/new`` moved the lane on to a successor."""
     _seed(tmp_path, 'old', _source(chat_name='from-row'))
     cold = await _cold(tmp_path)
-    successor = cold.store.get_or_create_session(_source(), force_new=True)
+    successor = await asyncio.to_thread(cold.store.get_or_create_session, _source(), force_new=True)
     assert successor.session_id != 'old'
     return cold, successor
 
@@ -409,14 +410,14 @@ async def test_resume_by_a_messaging_segment_shares_the_lanes_next_inbound_mount
     warm_runner = _Runner(tmp_path)
     warm = await initialize_session_authority(warm_runner, profile_id='fixture', instance_id='warm')
     source = _source()
-    root = warm.register(source).session_id
+    root = (await warm.register_async(source)).session_id
     route = warm_runner.session_store._generate_session_key(source)
     db = warm.persistence
     seed_messages(db, root, {'role': 'user', 'content': 'first'}, {'role': 'assistant', 'content': 'ok'})
     db.lineage.publish_compression_child(root, CompressionChild(session_id='seg-1', source='telegram'),
                                          [NewMessage.from_live({'role': 'user', 'content': 'summary'})],
                                          require_compression_lease=False)
-    assert warm_runner.session_store.advance_compression_session(route, root, 'seg-1') is not None
+    assert await asyncio.to_thread(warm_runner.session_store.advance_compression_session, route, root, 'seg-1') is not None
     db.routing.record_session_peer('seg-1', source='telegram', user_id=source.user_id, session_key=route,
                                    chat_id=source.chat_id, chat_type=source.chat_type,
                                    origin_json=_json.dumps(source.to_dict()))
@@ -426,7 +427,7 @@ async def test_resume_by_a_messaging_segment_shares_the_lanes_next_inbound_mount
         'capabilities': ['session:read']})
     resumed = await connection.dispatch({'id': 1, 'method': 'session.resume',
                                          'params': {'session_id': 'seg-1'}})
-    inbound = cold.authority.register(_source()).session_id
+    inbound = (await cold.authority.register_async(_source())).session_id
     mounted = sorted(sid for sid, live in cold.authority.sessions.items() if live.route == route)
     assert resumed.get('result', {}).get('session_id') == inbound == root, (resumed, inbound, mounted)
     assert mounted == [root]
@@ -442,7 +443,7 @@ async def test_a_live_mount_detaches_when_its_lane_publishes_another_conversatio
     cold = await _cold(tmp_path)
     writer = SessionActor('viewer', 'fixture', frozenset({'session:read', 'session:submit'}), 'socket')
     cold.authority.authorize(writer, _ref('unrouted'), 'session:submit')
-    fresh = cold.store.get_or_create_session(_source(), force_new=True)
+    fresh = await asyncio.to_thread(cold.store.get_or_create_session, _source(), force_new=True)
     cold.authority._publish_route(_source(), fresh.session_id, fresh.session_key)
     # Teknium's ruling: it stays writable, detached onto its own key.
     cold.authority.authorize(writer, _ref('unrouted'), 'session:submit')

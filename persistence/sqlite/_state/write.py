@@ -115,7 +115,7 @@ def track_writer_mutex(lock, *, db=None, site=None):
 
 
 @contextmanager
-def writer_mutex_until(lock, deadline, *, db=None, site=None):
+def writer_mutex_until(lock, deadline, *, db=None, site=None, reading=False):
     """Take the writer mutex, waiting until ``deadline`` (``math.inf``: until it is free).
 
     A finite deadline is an observation's or a lease renewal's budget: it refuses with
@@ -125,7 +125,7 @@ def writer_mutex_until(lock, deadline, *, db=None, site=None):
     ``db._writer_owner`` while held, so a waiter can name it. Only code locations are
     recorded: no SQL, parameters or frame locals."""
     registered = getattr(_gateway_thread, "loop", None)
-    if registered is not None and (loop := registered()) is not None and loop.is_running():
+    if not reading and registered is not None and (loop := registered()) is not None and loop.is_running():
         try:
             running = asyncio.get_running_loop()
         except RuntimeError:

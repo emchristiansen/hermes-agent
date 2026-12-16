@@ -70,7 +70,7 @@ async def test_startup_releases_crash_marker_while_loop_serves_callbacks(tmp_pat
     scope = store._routing_scope()
     db.routing.upsert_routing_entry(entry.session_key, json.dumps(entry.to_dict()), routing_scope=scope)
 
-    async def recovered(runner, name, home, *, register):
+    async def recovered(runner, name, home, *, register, deferred_cockpits=None):
         await initialize_routing(store)
         runner.session_authorities.add(home, authority, name=name)
 

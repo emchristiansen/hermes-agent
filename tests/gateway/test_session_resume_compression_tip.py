@@ -38,7 +38,7 @@ async def test_session_resume_still_remaps_legacy_cli_source(monkeypatch):
     resolved = []
 
     monkeypatch.setattr(
-        'gateway.session_local_migration.resolve_local_target',
+        'gateway.session_local_migration.resolve_local_target_async',
         AsyncMock(side_effect=lambda authority, actor, sid: resolved.append(sid) or owner_ref))
 
     authority = SimpleNamespace(

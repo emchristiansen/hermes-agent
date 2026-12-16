@@ -315,6 +315,11 @@ class SessionAuthority:
     def register(self, source):
         return self._publish_route(source, *self._reserve_route(source))
 
+    async def register_async(self, source):
+        """Reserve the route on a worker and publish its live session on the owner loop."""
+        from gateway.session_runtime_workers import tracked_write
+        return self._publish_route(source, *await tracked_write(self, partial(self._reserve_route, source)))
+
     def _reserve_route(self, source):
         """The durable half of ``register`` (routing entry + reserved row): thread-safe, so async
         callers run it off the owner loop and publish the live entry on the loop."""

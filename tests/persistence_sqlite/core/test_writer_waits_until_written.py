@@ -117,7 +117,7 @@ def test_writer_connection_read_inside_a_write_fails_at_once(db, monkeypatch):
     with db._read_ctx() as read:
         name, site, acquired = db._writer_owner
         assert name == threading.current_thread().name
-        assert site[0].co_name == "writer_connection_read"
+        assert site == "StoreHolder._read_ctx"
         assert started <= acquired <= time.monotonic()
         assert read.execute("SELECT 1").fetchone()[0] == 1
     assert getattr(db, "_writer_owner_ident", None) is None

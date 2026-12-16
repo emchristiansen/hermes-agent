@@ -775,7 +775,7 @@ class StoreHolder:
             return
         # Match ordinary writer patience when the read pool falls back to the writer.
         with writer_mutex_until(self._lock, time.monotonic() + self._WRITE_PATIENCE_S,
-                                db=self, site="StoreHolder._read_ctx"):
+                                db=self, site="StoreHolder._read_ctx", reading=True):
             if self._conn is None:  # close() raced a still-unwinding reader
                 if not reopen:
                     raise sqlite3.ProgrammingError(f"SessionDB for {self.db_path} is closed")
