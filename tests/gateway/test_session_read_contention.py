@@ -77,18 +77,53 @@ async def test_api_claim_retries_publication_without_pausing(api, owner, monkeyp
     publish = session_api.publish_api_session
     attempts = []
 
-    def race_once(authority, sid, plan):
+    # Lock contention can outlast two publication rounds without invalidating the head.
+    failures = 6 if race == 'held' else 1
+
+    def race_during_publication(authority, sid, plan):
         attempts.append(sid)
-        if len(attempts) == 1:
+        if len(attempts) <= failures:
             if race == 'advanced':
                 raise RouteAdvanced()
             assert store._lock.acquire(blocking=False)
             asyncio.get_running_loop().call_soon(store._lock.release)
         return publish(authority, sid, plan)
 
-    monkeypatch.setattr(session_api, 'publish_api_session', race_once)
+    monkeypatch.setattr(session_api, 'publish_api_session', race_during_publication)
     claim = await owner._claim_with_retry(ref, owner.sessions[ref.session_id])
     assert claim is not None
-    assert attempts == [ref.session_id, ref.session_id]
+    assert attempts == [ref.session_id] * (failures + 1)
     assert claim[0]['admission_id'] == admitted['admission_id']
     assert claim[0]['status'] == 'started'
+
+
+@pytest.mark.asyncio
+async def test_repeated_route_changes_refuse_only_the_checked_head(api, owner, monkeypatch):
+    from gateway import session_api, session_authority
+    from gateway.session_route_retry import RouteAdvanced
+
+    monkeypatch.setattr(owner, '_schedule', lambda ref: None)
+    monkeypatch.setattr(session_authority, '_CLAIM_RETRY_MIN_S', 0.0)
+    _, ref, first = await _admit(api)
+    _, _, second = await admit_api_turn_async(api, session_id='lane', request_id='next',
+                                               user_message='next', conversation_history=[])
+    waiter = owner.waiters[first['admission_id']] = asyncio.get_running_loop().create_future()
+    publish = session_api.publish_api_session
+    attempts = 0
+
+    def unstable(authority, sid, plan):
+        nonlocal attempts
+        attempts += 1
+        if attempts <= 3 or 6 < attempts <= 9:
+            raise RouteAdvanced()
+        if attempts <= 6:
+            raise session_api.ApiIndexBusy('busy')
+        return publish(authority, sid, plan)
+
+    monkeypatch.setattr(session_api, 'publish_api_session', unstable)
+    claim = await owner._claim_with_retry(ref, owner.sessions[ref.session_id])
+    assert claim[0]['admission_id'] == second['admission_id']
+    assert claim[0]['status'] == 'started'
+    assert waiter.exception().reason == 'admission_conflict'
+    refused = owner.persistence.admissions.get(admission_id=first['admission_id'])
+    assert (refused.status, refused.outcome) == ('terminal', 'cancelled')

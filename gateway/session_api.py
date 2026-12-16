@@ -277,10 +277,10 @@ def restore_api_steps(authority, session_id):
         plan = yield partial(prepare_api_session, authority, session_id)
         try:
             return publish_api_session(authority, session_id, plan)
-        except (ApiIndexBusy, RouteAdvanced) as exc:
+        except (ApiIndexBusy, RouteAdvanced):
             if attempt == 2:
-                # A committed FIFO head must keep its waiter and use the drain's storage backoff.
-                raise StoreContention('API route did not stabilize') from exc
+                # Only lock contention belongs to the drain's storage backoff.
+                raise
 
 
 def prepare_api_session(authority, session_id):
