@@ -83,7 +83,7 @@ async def test_notice_pinned_to_a_reset_session_is_dropped_once(monkeypatch, cap
     runner, authority, entry = await _gateway(monkeypatch)
     try:
         retired = entry.session_id
-        live = runner.session_store.reset_session(entry.session_key).session_id
+        live = (await asyncio.to_thread(runner.session_store.reset_session, entry.session_key)).session_id
         assert live != retired
         pending = queue.Queue()
         pending.put(_notice(entry, retired, kind))
@@ -113,7 +113,7 @@ async def test_notice_pinned_to_a_compression_ancestor_still_admits(monkeypatch,
                                      system_prompt='offline'),
             [NewMessage.from_live({'role': 'user', 'content': 'retained'})], require_compression_lease=False,
         )
-        assert runner.session_store.advance_compression_session(entry.session_key, parent, child)
+        assert await asyncio.to_thread(runner.session_store.advance_compression_session, entry.session_key, parent, child)
         pending = queue.Queue()
         pending.put(_notice(entry, parent))
 
@@ -134,7 +134,7 @@ async def _foreign_pin(runner):
     from gateway.config import Platform
     adapter = runner.adapters[Platform.DISCORD]
     other = adapter.build_source(chat_id='43', chat_type='dm', user_id='42')
-    return runner.session_store.get_or_create_session(other).session_id
+    return (await asyncio.to_thread(runner.session_store.get_or_create_session, other)).session_id
 
 
 def _route_gone(runner, entry):
@@ -154,9 +154,12 @@ async def test_refused_notice_backs_off_and_only_a_permanent_refusal_drops(monke
     from gateway.run_notifications import _MAX_COMPLETION_INJECTION_ATTEMPTS
     runner, authority, entry = await _gateway(monkeypatch)
     try:
-        pinned = {'permanent': lambda: _route_gone(runner, entry), 'transient': lambda: entry.session_id}.get(
-            refusal)
-        pinned = pinned() if pinned else await _foreign_pin(runner)
+        if refusal == 'permanent':
+            pinned = await asyncio.to_thread(_route_gone, runner, entry)
+        elif refusal == 'foreign':
+            pinned = await _foreign_pin(runner)
+        else:
+            pinned = entry.session_id
         if refusal == 'transient':
             _restart_wait(runner)
         pending = queue.Queue()
@@ -228,7 +231,8 @@ async def test_permanently_refused_completion_converges_to_dropped_across_restar
     from tools.process_registry import process_registry
     runner, authority, entry = await _gateway(monkeypatch)
     try:
-        _persist_delegation(entry, _route_gone(runner, entry), 'refused-1')
+        pinned = await asyncio.to_thread(_route_gone, runner, entry)
+        _persist_delegation(entry, pinned, 'refused-1')
         clock = install_module_clock(monkeypatch, run_notifications)
         for _process in range(3):
             # Each process starts from the durable ledger alone: a fresh queue, replayed rows.

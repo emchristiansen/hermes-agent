@@ -116,7 +116,10 @@ def _publish(authority, bundle, before, adapter, previous_closes, viewers, sched
         return True
     prepared, pending, closes, delays, _ = bundle
     store = authority.runner.session_store
+    if not store._candidate_gate.acquire(blocking=False):
+        return False
     if not store._lock.acquire(blocking=False):
+        store._candidate_gate.release()
         return False
     try:
         if any(_route_snapshot(store, item[2]) != proof[0] for item, proof in prepared.values()):
@@ -124,6 +127,7 @@ def _publish(authority, bundle, before, adapter, previous_closes, viewers, sched
         published = _publish_sessions(authority, prepared, before)
     finally:
         store._lock.release()
+        store._candidate_gate.release()
     if schedule:
         _publish_closes(authority, published, pending, closes, delays, previous_closes, viewers)
     return True

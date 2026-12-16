@@ -177,7 +177,7 @@ async def probe(mode, peer):
 
     # A committed text row from before media support must keep its retry identity.
     old_event = MessageEvent(text='legacy native input', source=source, message_id='legacy-text')
-    ref = authority.register(source)
+    ref = await authority.register_async(source)
     encoded_source = source.to_dict()
     encoded_source['is_bot'] = source.is_bot
     legacy = {'text': old_event.text, 'native_text_v1': {

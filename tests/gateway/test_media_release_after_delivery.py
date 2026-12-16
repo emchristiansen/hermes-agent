@@ -221,11 +221,11 @@ async def test_resolution_of_a_retired_conversation_restores_it(tmp_path, monkey
             authority.pending_results.pop(receipt.admission_id, None)  # discarded: no captured answer
         live = authority.sessions.pop(REF.session_id)  # idle retirement let the conversation go
 
-        def restore(owner, session_id):
+        async def restore(owner, session_id):
             restored.append(session_id)
             owner.sessions.setdefault(session_id, live)
 
-        monkeypatch.setattr('gateway.session_retirement.restore_retired', restore)
+        monkeypatch.setattr('gateway.session_retirement.restore_retired_async', restore)
         receipt_after = await authority.resolve_unknown_as_owner(REF, receipt.admission_id, row['generation'])
         assert receipt_after is not None
         assert restored and REF.session_id in authority.sessions

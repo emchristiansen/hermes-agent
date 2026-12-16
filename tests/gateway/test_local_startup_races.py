@@ -1,11 +1,14 @@
 """Re-entry, cancellation and viewer races across local startup preparation."""
 import asyncio
+from contextlib import asynccontextmanager
+import json
+import sqlite3
 import threading
 
 import pytest
 
 from tests.gateway.test_local_session_orphan_end import _attach, _create, _owner
-from tests.waiting import async_wait_until
+from tests.waiting import DEFAULT_TIMEOUT, async_wait_until
 from tests.fixtures.storage_seed import seed_session, seed_messages
 
 
@@ -254,3 +257,156 @@ async def test_refused_publication_reprepares_with_paced_backoff_and_one_warning
     assert slept == [0.5, 2, 5, 5, 5]
     warnings = [r for r in caplog.records if 're-prepared' in r.getMessage()]
     assert len(warnings) == 1, warnings
+
+
+
+@asynccontextmanager
+async def _pending_marker(store, route, database, monkeypatch):
+    """Hold the temporary database writer until the loop has attempted its competing operation."""
+    loop = asyncio.get_running_loop()
+    locked, saving, attempted = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    release = threading.Event()
+    gate = store._candidate_gate
+    routing = store._routing_persistence.routing
+    upsert = routing.upsert_routing_entry
+    entry = store._entries[route]
+
+    def writer():
+        with sqlite3.connect(database.as_uri() + '?mode=rw', uri=True) as conn:
+            conn.execute('BEGIN IMMEDIATE')
+            loop.call_soon_threadsafe(locked.set)
+            # The suite's hang deadline releases the database even when a regression stalls the loop.
+            progressed = release.wait(DEFAULT_TIMEOUT)
+            conn.rollback()
+            return progressed
+
+    def saving_marker(*args, **kwargs):
+        loop.call_soon_threadsafe(saving.set)
+        return upsert(*args, **kwargs)
+
+    class ObservedGate:
+        def acquire(self, *args, **kwargs):
+            loop.call_soon_threadsafe(attempted.set)
+            return gate.acquire(*args, **kwargs)
+
+        def release(self):
+            gate.release()
+
+        def __enter__(self):
+            self.acquire()
+            return self
+
+        def __exit__(self, *exc):
+            self.release()
+
+    monkeypatch.setattr(routing, 'upsert_routing_entry', saving_marker)
+    blocker = asyncio.create_task(asyncio.to_thread(writer))
+    marker = None
+    try:
+        await asyncio.wait_for(locked.wait(), DEFAULT_TIMEOUT)
+        marker = asyncio.create_task(asyncio.to_thread(store.mark_turn_active, route))
+        await asyncio.wait_for(saving.wait(), DEFAULT_TIMEOUT)
+        # The writer has already acquired its gate and is inside the single-row upsert.
+        monkeypatch.setattr(store, '_candidate_write_lock', ObservedGate())
+        yield attempted
+    finally:
+        release.set()
+        progressed = await blocker
+        token = await marker if marker is not None else None
+    assert progressed, 'owner loop stalled until the database watchdog fired'
+    assert token and store._entries[route] is entry and entry.active_turn_token == token
+    rows = routing.load_routing_entries(routing_scope=store._routing_scope())
+    assert json.loads(rows[route])['active_turn_token'] == token
+
+
+@pytest.mark.asyncio
+async def test_startup_preserves_in_flight_turn_marker(tmp_path, monkeypatch):
+    from gateway import session_local_startup as startup
+    authority, _ = await _owner(tmp_path, monkeypatch)
+    ref = _create(authority)
+    store = authority.runner.session_store
+    route = authority.sessions.pop(ref.session_id).route
+    entry = store._entries[route]
+    bundle = await asyncio.to_thread(startup._prepare, authority, False)
+    async with _pending_marker(store, route, tmp_path / 'state.db', monkeypatch):
+        assert not startup._publish(authority, bundle, {}, startup._adapter(authority), {}, {}, False)
+    await startup.recover_local_sessions_async(authority)
+    assert ref.session_id in authority.sessions
+    assert store._entries[route] is entry and entry.active_turn_token
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('operation', ['retire', 'api', 'transcript'])
+async def test_candidate_wait_leaves_owner_loop_responsive(tmp_path, monkeypatch, operation):
+    from gateway import session_local_recovery as recovery
+    from gateway.session_api import bind_api_session
+    from gateway.session_mutations import retire_live_sessions
+    from tests.gateway.test_local_session_orphan_end import _viewer
+
+    authority, _ = await _owner(tmp_path, monkeypatch)
+    store = authority.runner.session_store
+    marker = _create(authority)
+    route = authority.sessions[marker.session_id].route
+    reader_threads = {}
+
+    def observe(read):
+        def checked(*args, **kwargs):
+            reader_threads[read.__name__] = threading.get_ident()
+            return read(*args, **kwargs)
+        return checked
+
+    if operation == 'api':
+        ref = bind_api_session(authority, 'api-candidate-test')
+        del authority.sessions[ref.session_id]
+        work = authority.authorize_async(_viewer(authority).actor, ref, 'session:read')
+    else:
+        ref = _create(authority, 'unrelated session')
+        if operation == 'retire':
+            work = retire_live_sessions(authority, [ref.session_id])
+        else:
+            store._entries[authority.sessions[ref.session_id].route].session_id = 'empty-replacement'
+            for read in (recovery.prepare_local_session, recovery._stray_route_target):
+                monkeypatch.setattr(recovery, read.__name__, observe(read))
+            work = recovery.transcript_target_async(authority, ref)
+
+    async with _pending_marker(store, route, tmp_path / 'state.db', monkeypatch) as attempted:
+        task = asyncio.create_task(work)
+        await asyncio.wait_for(attempted.wait(), DEFAULT_TIMEOUT)
+        assert not task.done()
+    result = await task
+    if operation == 'retire':
+        assert ref.session_id not in authority.sessions
+    elif operation == 'api':
+        assert ref.session_id in authority.sessions
+    else:
+        assert result == ref.session_id
+        assert set(reader_threads) == {'prepare_local_session', '_stray_route_target'}
+        assert threading.get_ident() not in reader_threads.values()
+
+
+@pytest.mark.asyncio
+async def test_attach_rechecks_route_after_history_read(tmp_path, monkeypatch):
+    from gateway import session_local_recovery as recovery
+    from persistence.core.errors import AuthorityRefusal
+    from tests.gateway.test_local_session_orphan_end import _viewer
+
+    authority, _ = await _owner(tmp_path, monkeypatch)
+    ref = _create(authority)
+    store = authority.runner.session_store
+    live = authority.sessions[ref.session_id]
+    foreign = 'foreign-with-history'
+    seed_session(authority.persistence, foreign, source='cli')
+    seed_messages(authority.persistence, foreign, {'role': 'user', 'content': 'foreign'})
+    read = recovery.display_rows
+
+    def read_then_switch(*args):
+        rows = read(*args)
+        with store._candidate_gate, store._lock:
+            store._entries[live.route].session_id = foreign
+        return rows
+
+    monkeypatch.setattr(recovery, 'display_rows', read_then_switch)
+    with pytest.raises(AuthorityRefusal, match='admission_conflict'):
+        await authority.attach(_viewer(authority).actor, ref)
+    assert not live.subscribers
+    assert store._entries[live.route].session_id == foreign

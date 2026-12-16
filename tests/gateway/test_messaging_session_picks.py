@@ -6,6 +6,7 @@ never got a level. The pick is the chat's own ``/model`` / ``/reasoning`` overri
 turn runs it and every viewer reads it back, also when the chat was compressed and the viewer named
 the compression segment. Real GatewayRunner, SessionAuthority and SQLite store.
 """
+import asyncio
 import pytest
 
 from gateway.run import GatewayRunner
@@ -30,14 +31,14 @@ async def _compressed_chat(tmp_path):
     runner = GatewayRunner(GatewayConfig())
     authority = await initialize_session_authority(runner, profile_id='default', instance_id='owner')
     source = SessionSource(platform=Platform.TELEGRAM, chat_id='4242', user_id='u-4242', chat_type='dm')
-    root = authority.register(source).session_id
+    root = (await authority.register_async(source)).session_id
     route = runner.session_store._generate_session_key(source)
     db = authority.persistence
     seed_messages(db, root, {'role': 'user', 'content': 'first'})
     db.lineage.publish_compression_child(root, CompressionChild(session_id='seg-1', source='telegram'),
                                          [NewMessage.from_live({'role': 'user', 'content': 'summary'})],
                                          require_compression_lease=False)
-    assert runner.session_store.advance_compression_session(route, root, 'seg-1') is not None
+    assert await asyncio.to_thread(runner.session_store.advance_compression_session, route, root, 'seg-1') is not None
     db.routing.record_session_peer('seg-1', source='telegram', user_id=source.user_id, session_key=route,
                                    chat_id=source.chat_id, chat_type='dm', origin_json=json.dumps(source.to_dict()))
     # The segment's own fences moved on (its turns ran there); the viewer holds the mount's.
@@ -140,7 +141,7 @@ async def test_a_cold_model_pick_resolves_against_the_chats_saved_provider(tmp_p
     monkeypatch.setattr(model_selection_guards, 'selection_warnings', lambda *a, **k: [])
     runner, _source, route, viewer, root, fences = await _compressed_chat(tmp_path)
     saved = {'model': 'saved-model', 'provider': 'custom', 'base_url': 'http://127.0.0.1:9/v1'}
-    runner.session_store.set_model_override(route, saved)
+    await asyncio.to_thread(runner.session_store.set_model_override, route, saved)
     assert runner._session_model_override(route) is None  # on disk only, as after a restart
     try:
         picked = await viewer.dispatch(_mutate(root, fences, 'model', {'model': 'picked'}, 'cold-pick'))

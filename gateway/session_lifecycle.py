@@ -162,35 +162,45 @@ class SessionLifecycleMixin:
         return "suspended" if entry.suspended else None
 
     def _update_entry(self, session_key: str, mutate) -> bool:
-        """Apply ``mutate(entry)`` under ``_lock`` and full-save after releasing ``_lock``; False
-        when the entry is missing or *mutate* returned False (nothing to persist)."""
-        with routing_lock(self):
+        """Persist metadata separately from structural changes to the session ID."""
+        with self._candidate_gate, routing_lock(self):
             entry = self._entry_locked(session_key)
-            if entry is None or mutate(entry) is False:
+            if entry is None:
                 return False
-            data, generation = self._snapshot_routing_locked()
-        self._persist_routing_data(data, generation)
+            previous = entry.session_id
+            if mutate(entry) is False:
+                return False
+            structural = entry.session_id != previous
+            if structural:
+                data, revision = self._snapshot_routing_locked()
+            else:
+                data = entry.to_dict()
+                revision = self._next_routing_generation_locked()
+        if structural:
+            self._persist_routing_data(data, revision)
+        else:
+            self._save_entry(session_key, entry_data=data, revision=revision)
         return True
 
     def _update_all_entries_locked(self, mutate) -> int:
-        """Apply ``mutate(entry) -> bool`` to every entry under ``_lock``; save once after
-        releasing ``_lock`` if any returned True. Returns the count that did."""
-        pending_save = None
-        with routing_lock(self):
+        """Persist changed markers together, including rows for unavailable platforms."""
+        with self._candidate_gate, routing_lock(self):
             self._ensure_loaded_locked()
-            changed = sum(1 for entry in self._entries.values() if mutate(entry))
+            changed = {key: entry.to_dict() for key, entry in self._entries.items() if mutate(entry)}
             held = getattr(self, "_unparsed_routes", None) or {}
-            for key, data in list(held.items()):  # a held row gets the verdict now, on disk too
+            for key, data in list(held.items()):
                 updated = _apply_to_held_row(data, mutate)
                 if updated is not None:
-                    held[key], changed = updated, changed + 1
-            if changed:
-                pending_save = self._snapshot_routing_locked()
-        if pending_save is not None:
-            self._persist_routing_data(*pending_save)
+                    held[key] = changed[key] = updated
+            if not changed:
+                return 0
+            revision = self._next_routing_generation_locked()
+        if len(changed) == 1:
+            key, row = next(iter(changed.items()))
+            self._save_entry(key, entry_data=row, revision=revision)
         else:
-            self._flush_pending_save()
-        return changed
+            self._save_routing_rows(changed, revision)
+        return len(changed)
 
     def suspend_session(self, session_key: str) -> bool:
         """Mark a session suspended so it auto-resets on next access (/stop). True if it existed.
@@ -296,7 +306,7 @@ class SessionLifecycleMixin:
                     and not self._has_active_processes_safe(key, context="prune"))
 
         pending_save = None
-        with routing_lock(self):
+        with self._candidate_gate, routing_lock(self):
             self._ensure_loaded_locked()
             held = getattr(self, "_unparsed_routes", None) or {}
             removed_keys = [key for key, entry in list(self._entries.items()) if _idle(entry.session_key, entry)]

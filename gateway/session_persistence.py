@@ -230,6 +230,23 @@ def _apply_to_held_row(data: dict, mutate) -> Optional[dict]:
     return _with_platform({**data, **entry.to_dict()}, data["origin"]["platform"])
 
 
+@contextlib.asynccontextmanager
+async def candidate_turn(store):
+    """Wait in a worker, then claim the gate for one synchronous owner-loop publication."""
+    gate = store._candidate_gate
+
+    def wait():
+        with gate:
+            pass
+
+    while not gate.acquire(blocking=False):
+        await asyncio.to_thread(wait)
+    try:
+        yield
+    finally:
+        gate.release()
+
+
 class SessionPersistenceMixin:
     """SessionStore storage plumbing: storage interface handle resolution and routing-index load/save."""
 
@@ -1003,76 +1020,83 @@ class SessionPersistenceMixin:
 
     def _save_entries(self) -> None:
         """Snapshot latest state under ``_lock`` and persist after releasing it."""
-        with self._lock:
+        with self._candidate_gate, self._lock:
             data, generation = self._snapshot_routing_locked()
         self._persist_routing_data(data, generation)
 
-    def _commit_entry_fields(self, session_key, changes_for, *, expected_session_id=None, full_snapshot=False):
+    @property
+    def _candidate_gate(self):
+        # Route replacement, candidate publication, and delegate adoption take this gate before _lock.
+        # Snapshot writers must see a failure-atomic field update either before it starts
+        # or after it has been durably written and published in memory.
+        return self._lazy("_candidate_write_lock", threading.RLock)
+
+    def _commit_entry_fields(self, session_key, changes_for, *, expected_session_id=None):
         """Persist a candidate before exposing its fields to readers.
         Retry against the current entry when a concurrent routing snapshot overtakes the write.
         """
-        while True:
-            with routing_lock(self):
-                entry = self._entry_locked(session_key)
-                if entry is None or (expected_session_id is not None and entry.session_id != expected_session_id):
-                    return False
-                expected_session_id = entry.session_id
-                changes = changes_for(entry)
-                if changes is None:
-                    return False
-                if not changes:
-                    return True
-                candidate = replace(entry, **changes).to_dict()
-                revision = self._next_routing_generation_locked()
-                if full_snapshot:
-                    data = self._routing_data_locked()
-                    data[session_key] = candidate
-            if full_snapshot:
-                self._persist_routing_data(data, revision)
-            else:
+        with self._candidate_gate:
+            while True:
+                with routing_lock(self):
+                    entry = self._entry_locked(session_key)
+                    if entry is None or (expected_session_id is not None and entry.session_id != expected_session_id):
+                        return False
+                    expected_session_id = entry.session_id
+                    changes = changes_for(entry)
+                    if changes is None:
+                        return False
+                    if not changes:
+                        return True
+                    candidate = replace(entry, **changes).to_dict()
+                    revision = self._next_routing_generation_locked()
                 self._save_entry(session_key, entry_data=candidate, revision=revision)
-            with self._lock:
-                if (self._entries.get(session_key) is entry and entry.session_id == expected_session_id
-                        and self._routing_generation == revision):
-                    for name, value in changes.items():
-                        setattr(entry, name, value)
-                    return True
+                with self._lock:
+                    if (self._entries.get(session_key) is entry and entry.session_id == expected_session_id
+                            and self._routing_generation == revision):
+                        for name, value in changes.items():
+                            setattr(entry, name, value)
+                        return True
 
     def _save_entry(self, session_key: str, *, entry_data=None, revision=None) -> None:
         """Upsert one routing entry at the revision reserved when its contents were captured."""
         require_routing_worker(getattr(self, "_routing_owner_loop", None))
         if revision is None:
-            with self._lock:
+            with self._candidate_gate, self._lock:
                 entry = self._entries.get(session_key)
                 if entry is None:
                     return
-                entry_json = json.dumps(entry.to_dict())
+                entry_data = entry.to_dict()
                 revision = self._next_routing_generation_locked()
-        else:
-            entry_json = json.dumps(entry_data)
+        self._save_routing_rows({session_key: entry_data}, revision)
+
+    def _save_routing_rows(self, rows, revision):
+        """Order changed rows against full snapshots and later upserts."""
+        from persistence.core.errors import STORE_FAILURES
+        require_routing_worker(getattr(self, "_routing_owner_loop", None))
         store = self._routing_persistence
         if store is not None:
-            try:
-                scope = self._routing_scope()
-                with self._upsert_lock(revision):
-                    if getattr(self, "_persisted_routing_generation", 0) >= revision:
-                        return
-                    fast_persisted = self._lazy("_fast_persisted_entries", dict)
-                    persisted = fast_persisted.get(session_key)
-                    if persisted is not None and persisted[0] >= revision:
-                        return
-                    store.routing.upsert_routing_entry(session_key, entry_json, routing_scope=scope)
-                    fast_persisted[session_key] = (revision, entry_json)
-                return
-            except Exception as exc:
-                logger.warning(
-                    "gateway.session: single-entry routing save failed for %r (%s); falling back "
-                    "to full index rewrite", session_key, exc)
-        if entry_data is not None:
-            # Full-snapshot fallback carrying the candidate transition.
-            with self._lock:
-                fallback_data = self._routing_data_locked()
-            fallback_data[session_key] = dict(entry_data)
-            self._persist_routing_data(fallback_data, revision)
-        else:
-            self._save_entries()
+            encoded = {key: json.dumps(row) for key, row in rows.items()}
+            scope = self._routing_scope()
+            with self._upsert_lock(revision):
+                if getattr(self, "_persisted_routing_generation", 0) >= revision:
+                    return
+                fast = self._lazy("_fast_persisted_entries", dict)
+                pending = {key: value for key, value in encoded.items()
+                           if key not in fast or fast[key][0] < revision}
+                if not pending:
+                    return
+                try:
+                    if len(pending) == 1:
+                        key, value = next(iter(pending.items()))
+                        store.routing.upsert_routing_entry(key, value, routing_scope=scope)
+                    else:
+                        store.routing.upsert_routing_entries(pending, routing_scope=scope)
+                except STORE_FAILURES as exc:
+                    logger.warning("Routing upsert failed (%s), falling back to full index rewrite", exc)
+                else:
+                    fast.update({key: (revision, value) for key, value in pending.items()})
+                    return
+        with self._lock:
+            fallback = self._routing_data_locked()
+        fallback.update(rows)
+        self._persist_routing_data(fallback, revision)

@@ -47,7 +47,7 @@ class TelegramContactMixin:
         event = self._build_message_event(msg, MessageType.TEXT, update_id=update.update_id)
         event.text = contact_text(contact)
         if not proceed:  # observed chatter keeps the card, so a later mention can use it
-            self._observe_unmentioned_group_message(msg, MessageType.TEXT, update_id=update.update_id, event=event)
+            await self._observe_unmentioned_group_message(msg, MessageType.TEXT, update_id=update.update_id, event=event)
             return
         await self.handle_message(self._apply_telegram_group_observe_attribution(event))
 

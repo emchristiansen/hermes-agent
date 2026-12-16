@@ -100,11 +100,11 @@ async def test_a_turn_finishing_mid_transition_leaves_the_chat_on_the_conversati
     runner, authority, adapter = await _start(*served)
     store, chat = runner.session_store, _chat(adapter)
     key = runner._session_key_for_source(chat)
-    a = authority.register(chat).session_id  # the chat's first message
+    a = (await authority.register_async(chat)).session_id  # the chat's first message
     authority.persistence.sessions.set_title(a, 'First chat')
     if command.startswith('/resume'):
         await _command(runner, chat, '/new')
-        authority.register(chat)  # the chat talks in its second conversation, then resumes the first
+        await authority.register_async(chat)  # the chat talks in its second conversation, then resumes the first
     before = store.peek_session_id(key)
 
     with _HoldPredecessorEnd(authority_persistence(authority)) as hold:
@@ -128,5 +128,5 @@ async def test_a_turn_finishing_mid_transition_leaves_the_chat_on_the_conversati
     label = {named.session_id: 'the conversation the command named', before: 'the one it left'}.get
     assert label(store.peek_session_id(key), 'a fresh one') == 'the conversation the command named'
     # Where the chat's next message lands.
-    assert label(authority.register(chat).session_id, 'a fresh one') == 'the conversation the command named'
+    assert label((await authority.register_async(chat)).session_id, 'a fresh one') == 'the conversation the command named'
     assert authority.persistence.sessions.get(before).end_reason is not None

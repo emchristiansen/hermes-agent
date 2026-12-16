@@ -264,6 +264,13 @@ class TestEnsureLoadedCallsPrune:
         config = GatewayConfig()
         store = SessionStore(sessions_dir=tmp_path, config=config)
         store._db, store._persistence_beside = db, lambda pinned: pinned
+        def replace(entries, **kwargs):
+            assert store._lock.acquire(blocking=False)
+            store._lock.release()
+            assert "dm_key" not in entries
+            return set()
+        db.routing.replace_routing_entries.side_effect = replace
         store._ensure_loaded()
+        db.routing.replace_routing_entries.assert_called_once()
 
         assert "dm_key" not in store._entries

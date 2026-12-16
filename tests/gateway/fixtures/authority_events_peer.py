@@ -60,7 +60,7 @@ def main():
 
         runner = GatewayRunner()
         authority = await initialize_session_authority(runner, profile_id='fixture', instance_id='events-owner')
-        ref = authority.register(SessionSource(platform=Platform.TELEGRAM, chat_id='event-chat',
+        ref = await authority.register_async(SessionSource(platform=Platform.TELEGRAM, chat_id='event-chat',
                                                chat_type='dm', user_id='fixture-user'))
         a, b = [AuthorityConnection(authority, t, {'user_id': 'fixture-user'}) for t in (slow, healthy)]
         for connection in (a, b):

@@ -87,7 +87,7 @@ async def test_two_home_restart_and_hot_reserve_keep_recovery_contract(tmp_path,
             with owner_scope(authority):
                 ids = {kind: _create(authority, kind).session_id
                        for kind in ('queued', 'unknown', 'close', 'ended', 'compressed')}
-                ids['orphans'] = _empty_cron_receipts(authority, monkeypatch, count=4)
+                ids['orphans'] = await _empty_cron_receipts(authority, monkeypatch, count=4)
                 for kind in ('queued', 'unknown', 'close'):
                     sid = ids[kind]
                     row, _ = authority.persistence.admissions.admit(epoch=authority.epoch,
@@ -108,7 +108,7 @@ async def test_two_home_restart_and_hot_reserve_keep_recovery_contract(tmp_path,
                 child = ids['compressed'] + '-child'
                 authority.persistence.lineage.publish_compression_child(ids['compressed'], CompressionChild(child, 'gui'),
                     [NewMessage(role='user', content='summary')], require_compression_lease=False)
-                assert runner.session_store.advance_compression_session(
+                assert await asyncio.to_thread(runner.session_store.advance_compression_session,
                     authority.sessions[ids['compressed']].route, ids['compressed'], child)
                 ids['child'] = child
                 saved[name] = ids

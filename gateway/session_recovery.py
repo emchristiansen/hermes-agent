@@ -374,7 +374,7 @@ class SessionRecoveryMixin:
         if not legacy_key:
             return
         migrated: Optional[SessionEntry] = None
-        with routing_lock(self):
+        with self._candidate_gate, routing_lock(self):
             self._ensure_loaded_locked()
             legacy_entry = self._entries.get(legacy_key)
             if session_key not in self._entries and legacy_entry is not None:

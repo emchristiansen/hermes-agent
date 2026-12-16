@@ -366,7 +366,9 @@ async def execute_admission(authority, ref, row):
         async with _admission_scope(authority, ref, home, row, event, captured):
             if is_api:
                 # Committed media resolves under the owning profile's home, like admission did.
-                prepared = prepare_api_execution(authority, ref, row['payload'])
+                from gateway.session_persistence import candidate_turn
+                async with candidate_turn(authority.runner.session_store):
+                    prepared = prepare_api_execution(authority, ref, row['payload'])
                 api_execution.set(prepared)
                 if isinstance(event.text, list):
                     # The durable transcript keeps the committed media references (the same

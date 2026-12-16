@@ -13,6 +13,7 @@ from gateway.stream_consumer import GatewayStreamConsumer, StreamConsumerConfig
 from hermes_cli.observability import shared_metrics_gateway as smg
 from tests.gateway.relay.test_relay_adapter import _CaptureTransport, make_desc
 from tests.gateway.test_platform_shared_metrics import rows
+from tests.module_clock import install_module_clock
 
 
 def _relay(platform="telegram"):
@@ -26,7 +27,8 @@ def _inbound(adapter, platform, chat_id):
     return event
 
 
-def test_multiplatform_relay_replies_are_labelled_by_the_inbound_platform(rows):
+def test_multiplatform_relay_replies_are_labelled_by_the_inbound_platform(rows, monkeypatch):
+    install_module_clock(monkeypatch, smg)
     relay = _relay()
     discord = _inbound(relay, Platform.DISCORD, "c1")
     slack = _inbound(relay, Platform.SLACK, "c2")
@@ -43,8 +45,9 @@ def test_multiplatform_relay_replies_are_labelled_by_the_inbound_platform(rows):
     assert rows("hermes.platform.delivery") == [{"failure_class": "none", "outcome": "sent", "platform": "slack"}]
 
 
-def test_single_platform_relay_inbound_is_labelled_by_the_connector_platform(rows):
+def test_single_platform_relay_inbound_is_labelled_by_the_connector_platform(rows, monkeypatch):
     """An inbound that only says 'relay' resolves to the platform the connector fronts."""
+    install_module_clock(monkeypatch, smg)
     relay = _relay("discord")
     event = _inbound(relay, Platform.RELAY, "c9")
     smg.start_reply_clock(event.source)

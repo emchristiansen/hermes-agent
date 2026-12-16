@@ -7,6 +7,7 @@ refuses any unknown operation. Handlers take the store holder and the transactio
 """
 
 import json
+import logging
 import sqlite3
 import time
 
@@ -15,6 +16,8 @@ from persistence.core.errors import AuthorityRefusal
 from persistence.workers.vocabulary import WORKER_MESSAGE_FIELDS, row_annotations
 
 from ..authority._runtime import _epoch, _json, _text, _worker_assignment
+
+logger = logging.getLogger("hermes_state")
 
 # The contract vocabulary keeps the one copy.
 _MESSAGE_FIELDS = WORKER_MESSAGE_FIELDS
@@ -184,7 +187,8 @@ def apply_worker_receipt(holder, *, epoch, execution_id, session_id, generation,
     if type(sequence) is not int or sequence < 1 or not isinstance(operation, str) or operation not in handlers:
         raise AuthorityRefusal('invalid_params')
     encoded = _json(payload)
-    if len(encoded.encode('utf-8', errors='surrogatepass')) > 4 * 1024 * 1024:
+    payload_bytes = len(encoded.encode('utf-8', errors='surrogatepass'))
+    if payload_bytes > 4 * 1024 * 1024:
         raise AuthorityRefusal('invalid_params')
     digest = admission_fingerprint(canonical_target=session_id,
                                   payload={'operation': operation, 'payload': json.loads(encoded)})
@@ -264,47 +268,58 @@ def apply_worker_receipt(holder, *, epoch, execution_id, session_id, generation,
     def transact(fn):
         return holder._execute_write(fn, patience_s=holder._TRANSCRIPT_WRITE_PATIENCE_S)
 
-    if operation in SNAPSHOT_READS or claim:
-        snapshot_payload = json.loads(encoded)
-        for pause in (*_SNAPSHOT_BACKOFF_S, None):
-            # Exact retries need only the canonical receipt transaction, even when every reader is occupied.
-            prior, version, lease = transact(inspect)
-            if prior is not None:
-                result_json = prior
-                break
-            if claim:
-                from process_identity import holder_process_is_dead
-                dead_lease = lease if lease and holder_process_is_dead(lease[0]) else None
-                result_json = transact(write)
-                break
-            # Release the reader before waiting for the writer, including on DELETE-journal stores.
-            with holder._read_ctx(pooled_only=True, independent=True) as reader:
-                if reader is None:
-                    raise sqlite3.OperationalError("database is locked (receipt reader unavailable)")
-                reader.execute("BEGIN")
+    started = time.monotonic()
+    try:
+        if operation in SNAPSHOT_READS or claim:
+            snapshot_payload = json.loads(encoded)
+            for pause in (*_SNAPSHOT_BACKOFF_S, None):
+                # Exact retries need only the canonical receipt transaction, even when every reader is occupied.
+                prior, version, lease = transact(inspect)
+                if prior is not None:
+                    result_json = prior
+                    break
+                if claim:
+                    from process_identity import holder_process_is_dead
+                    dead_lease = lease if lease and holder_process_is_dead(lease[0]) else None
+                    result_json = transact(write)
+                    break
+                # Release the reader before waiting for the writer, including on DELETE-journal stores.
+                with holder._read_ctx(pooled_only=True, independent=True) as reader:
+                    if reader is None:
+                        raise sqlite3.OperationalError("database is locked (receipt reader unavailable)")
+                    reader.execute("BEGIN")
+                    try:
+                        prior = admitted(reader)
+                        if prior is None:
+                            rows = read_rows(reader)
+                    finally:
+                        reader.execute("ROLLBACK")
+                if prior is not None:
+                    result_json = prior
+                    break
+                prepared = (version, rows, encode(rows), pause is None)
                 try:
-                    prior = admitted(reader)
-                    if prior is None:
-                        rows = read_rows(reader)
-                finally:
-                    reader.execute("ROLLBACK")
-            if prior is not None:
-                result_json = prior
-                break
-            prepared = (version, rows, encode(rows), pause is None)
-            try:
-                result_json = transact(lambda conn, snapshot=prepared: write(conn, snapshot))
-                break
-            except _ReceiptSnapshotChanged:
-                # Both the read permit and writer mutex have been returned.
-                del rows, prepared
-                time.sleep(pause)
-    else:
-        result_json = transact(write)
-    result = json.loads(result_json)
-    if result == RETIRED_RECEIPT:
-        raise AuthorityRefusal('stale_generation')
-    return result
+                    result_json = transact(lambda conn, snapshot=prepared: write(conn, snapshot))
+                    break
+                except _ReceiptSnapshotChanged:
+                    # Both the read permit and writer mutex have been returned.
+                    del rows, prepared
+                    time.sleep(pause)
+        else:
+            result_json = transact(write)
+        result = json.loads(result_json)
+        if result == RETIRED_RECEIPT:
+            raise AuthorityRefusal('stale_generation')
+        return result
+    finally:
+        # The holder's slow-write line names the code site only; every receipt shares it. Name the
+        # operation and its payload size, so a long hold can be tied to what the worker asked for.
+        elapsed = time.monotonic() - started
+        threshold = getattr(holder, '_SLOW_WRITE_LOG_S', None)
+        if threshold is not None and elapsed >= threshold:
+            logger.warning('%s: worker receipt %s (%d payload bytes, execution %s, sequence %d) took %.1fs '
+                           'including the wait for the writer', getattr(holder, 'db_path', '?'), operation, payload_bytes,
+                           execution_id, sequence, elapsed)
 
 
 # These queries may walk an entire lineage or project and encode the whole transcript.

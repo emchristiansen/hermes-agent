@@ -96,19 +96,21 @@ class SQLiteRoutingRepository:
     # ── writes ──────────────────────────────────────────────────────────────
 
     def upsert_routing_entry(self, session_key: str, entry_json: str, *, routing_scope: str = "") -> None:
-        if not session_key or not entry_json:
-            return
-        with translated():
-            holder = self._store.holder()
-            holder._write_sql(
-                f"""INSERT INTO gateway_routing (scope, session_key, entry_json, updated_at)
-                   SELECT :scope, :key, :entry, :now WHERE NOT {ROUTE_RETIRED_SQL}
-                   ON CONFLICT(scope, session_key) DO UPDATE SET
-                       entry_json = excluded.entry_json,
-                       updated_at = excluded.updated_at""",
-                {'scope': routing_scope, 'key': session_key,
-                 **route_retired_params(session_key, entry_json, time.time())},
-            )
+        self.upsert_routing_entries({session_key: entry_json}, routing_scope=routing_scope)
+
+    def upsert_routing_entries(self, entries: Mapping[str, str], *, routing_scope: str) -> None:
+        now = time.time()
+        rows = [{'scope': routing_scope, 'key': key, **route_retired_params(key, value, now)}
+                for key, value in entries.items() if key and value]
+        if rows:
+            with translated():
+                self._store.holder()._write_sql(
+                    f"""INSERT INTO gateway_routing (scope, session_key, entry_json, updated_at)
+                       SELECT :scope, :key, :entry, :now WHERE NOT {ROUTE_RETIRED_SQL}
+                       ON CONFLICT(scope, session_key) DO UPDATE SET
+                           entry_json = excluded.entry_json, updated_at = excluded.updated_at""",
+                    rows, many=True,
+                )
 
     def replace_routing_entries(self, entries: Mapping[str, str], *, routing_scope: str = "") -> set[str]:
         now = time.time()

@@ -84,7 +84,7 @@ async def probe(peer, target):
     authority = await initialize_session_authority(runner, profile_id='fixture', instance_id='controls')
     adapter = NativeAdapter()
     runner.adapters[Platform.TELEGRAM] = adapter
-    ref = authority.register(SessionSource(platform=Platform.TELEGRAM, chat_id='controls-chat',
+    ref = await authority.register_async(SessionSource(platform=Platform.TELEGRAM, chat_id='controls-chat',
                                            chat_type='dm', user_id='fixture-user'))
     api = await start_gateway_api(runner)
     port = api.socket.getsockname()[1]

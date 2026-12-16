@@ -5,7 +5,6 @@ Main's busy text told the user to wait for a running ``/compress`` instead of pr
 reason and names the lock in ``field`` so a client can pick that wording.
 """
 from unittest.mock import AsyncMock
-
 import pytest
 
 from tests.fixtures.storage_read import session_row, transcript_rows

@@ -126,9 +126,9 @@ async def session_history(connection, ref, params):
     """Main's ``session.history``: the display transcript of the conversation's current physical row (compression tip or local receipt entry), ancestors included, each row with its durable ``row_id``; Desktop's edit resolves its turn by it."""
     await _live_ref(connection, ref, params, {'session_id', 'profile'}, 'session:read')
     authority = connection.authority
-    from gateway.session_local_recovery import transcript_target
+    from gateway.session_local_recovery import transcript_target_async
     # On the loop, as ``attach`` resolves it: a local restore publishes the live entry.
-    target = transcript_target(authority, ref)
+    target = await transcript_target_async(authority, ref)
 
     def read():
         from gateway.session_controls import display_projection

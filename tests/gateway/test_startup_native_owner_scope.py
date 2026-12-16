@@ -65,7 +65,7 @@ async def _restarted(tmp_path, monkeypatch):
                     [NewMessage(role='user', content='summary')],
                     require_compression_lease=False)
                 route = authority.sessions[parent].route
-                assert runner.session_store.advance_compression_session(route, parent, child)
+                assert await asyncio.to_thread(runner.session_store.advance_compression_session, route, parent, child)
                 saved[name]['child'] = child
             (home / '.env').write_text(f'TELEGRAM_ALLOWED_USERS={name}-allowed\n')
         old_epochs = {name: runner.session_authorities.for_home(home).epoch for name, home in homes}

@@ -305,7 +305,7 @@ async def test_unmentioned_group_location_from_removed_user_not_observed():
         observe_unmentioned_group_messages=True,
     )
     observed = []
-    adapter._observe_unmentioned_group_message = lambda *args, **kwargs: observed.append((args, kwargs))
+    adapter._observe_unmentioned_group_message = AsyncMock(side_effect=lambda *args, **kwargs: observed.append((args, kwargs)))
 
     msg = _make_message(text=None, from_user_id=111, chat_id=-100, chat_type="group")
     msg.location = SimpleNamespace(latitude=53.3498, longitude=-6.2603)

@@ -1297,9 +1297,9 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayTeardownMixin, Gateway
                             "Auto-suspended stuck session %s (active across %d consecutive restarts — likely a stuck loop)",
                             session_key, counts[session_key],
                         )
-            if suspended:
-                with suppress(Exception):
-                    self.session_store._save()
+        if suspended:
+            with suppress(Exception):
+                self.session_store._save_entries()
         # Clear the file — counters start fresh after suspension
         with suppress(Exception):
             path.unlink(missing_ok=True)

@@ -109,6 +109,19 @@ def restore_retired(authority, session_id):
     touch_restored(authority, session_id)
 
 
+async def restore_retired_async(authority, session_id):
+    if session_id in authority.sessions:
+        return
+    if session_id in authority.retired_local:
+        from gateway.session_local_recovery import restore_local_session_async
+        await restore_local_session_async(authority, session_id)
+        touch_restored(authority, session_id)
+    else:
+        from gateway.session_persistence import candidate_turn
+        async with candidate_turn(authority.runner.session_store):
+            restore_retired(authority, session_id)
+
+
 def touch_restored(authority, session_id):
     """A conversation retirement let go is back in memory (a rename, a read, a wake): it retires
     again once ``RESTORED_IDLE_S`` pass with no authorize on it and nothing pinning it. A viewer's

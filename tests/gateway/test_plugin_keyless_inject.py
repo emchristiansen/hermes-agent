@@ -116,16 +116,12 @@ def noted(log, where, text):
 
 
 def admissions(home, text):
-    """``(session id, status)`` of every admission in ``home``'s ledger whose text is ``text``."""
+    """Read the session, status and outcome together so each admission reflects one transition."""
     with sqlite3.connect(home / 'state.db') as db:
-        rows = db.execute('SELECT target_session_id, status, payload_json FROM session_admissions ORDER BY seq').fetchall()
-    return [(sid, status) for sid, status, payload in rows if json.loads(payload).get('text') == text]
-
-
-def _outcomes(home, text):
-    with sqlite3.connect(home / 'state.db') as db:
-        rows = db.execute('SELECT outcome, payload_json FROM session_admissions ORDER BY seq').fetchall()
-    return [outcome for outcome, payload in rows if json.loads(payload).get('text') == text]
+        rows = db.execute(
+            'SELECT target_session_id, status, outcome, payload_json FROM session_admissions ORDER BY seq'
+        ).fetchall()
+    return [(sid, status, outcome) for sid, status, outcome, payload in rows if json.loads(payload).get('text') == text]
 
 
 def landed_once(home, peer, text):
@@ -136,16 +132,16 @@ def landed_once(home, peer, text):
     or it runs as its own turn afterwards (the model's last user message, once)."""
     def ran():
         rows = admissions(home, text)
-        settled = rows and all(status == 'terminal' for _, status in rows) and 'steering' not in _outcomes(home, text)
+        settled = rows and all(status == 'terminal' and outcome != 'steering' for _, status, outcome in rows)
         return rows if settled else None
     rows = wait_until(ran, timeout=30, what=f'the turn for {text!r}')
-    if _outcomes(home, text) == ['steered']:
+    if len(rows) == 1 and rows[0][2] == 'steered':
         seen = [r for r in peer.requests if text in json.dumps(r['messages'])]
         assert len(rows) == 1 and seen and json.dumps(seen[-1]['messages']).count(text) == 1, (rows, len(seen))
         return rows[0][0]
     asked = [r for r in peer.requests
              if next((m.get('content') for m in reversed(r['messages']) if m['role'] == 'user'), None) == text]
-    assert len(rows) == 1 and len(asked) == 1, (rows, len(asked), _outcomes(home, text), [
+    assert len(rows) == 1 and len(asked) == 1, (rows, len(asked), [
         [m.get('content') for m in r['messages'] if m['role'] in ('user', 'tool')][-3:] for r in peer.requests])
     return rows[0][0]
 

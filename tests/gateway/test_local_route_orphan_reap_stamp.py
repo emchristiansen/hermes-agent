@@ -7,6 +7,7 @@ already inserted), and the next restart's prune repointed ``sessions.json`` at t
 every later resume was refused ``admission_conflict``. A local route belongs to its receipt: only
 the authority advances it (compression, reset), and the first admitted turn reopens a stamped row.
 """
+import asyncio
 from types import SimpleNamespace
 
 import pytest
@@ -47,7 +48,7 @@ async def test_stamped_local_route_is_not_replaced_by_a_fresh_session(tmp_path, 
         live = authority.sessions[ref.session_id]
         authority.persistence.sessions.end(ref.session_id, 'ws_orphan_reap')
 
-        entry = store.get_or_create_session(live.source)
+        entry = await asyncio.to_thread(store.get_or_create_session, live.source)
 
         assert entry.session_id == ref.session_id
         assert _rows(authority.persistence) == [ref.session_id], 'no replacement row may be minted for a local route'

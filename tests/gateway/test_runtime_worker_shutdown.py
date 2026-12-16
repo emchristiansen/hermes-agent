@@ -1,4 +1,5 @@
 """Shutdown counts managed claims and retains profile ownership until actual threads stop."""
+from unittest.mock import AsyncMock
 import asyncio
 import threading
 from types import SimpleNamespace
@@ -191,7 +192,7 @@ async def test_side_agent_is_owner_work_until_its_thread_unwinds(monkeypatch):
     runner = SimpleNamespace(_running_agents={}, session_authority=authority,
                              _persist_active_agents=lambda: persisted.append(uncounted_runtime_work(runner)))
     authority.runner = runner
-    monkeypatch.setattr(session_tui_side, '_admit', lambda *_: (None, None, 'task', 'bg_x'))
+    monkeypatch.setattr(session_tui_side, '_admit', AsyncMock(return_value=(None, None, 'task', 'bg_x')))
     monkeypatch.setattr(session_tui_side, '_side_scope', lambda *_: contextlib.nullcontext())
     monkeypatch.setattr(session_tui_side, '_side_agent', lambda *_: agent)
     try:
@@ -280,7 +281,7 @@ async def test_btw_side_question_does_not_hold_profile_retirement(monkeypatch, p
                                 agent=lambda ref: SimpleNamespace(_session_messages=[{'role': 'user', 'content': 'hi'}]))
     runner = SimpleNamespace(_running_agents={}, session_authority=authority, _persist_active_agents=lambda: None)
     authority.runner = runner
-    monkeypatch.setattr(session_tui_side, '_admit', lambda *_: (None, None, 'why?', 'btw_x'))
+    monkeypatch.setattr(session_tui_side, '_admit', AsyncMock(return_value=(None, None, 'why?', 'btw_x')))
     monkeypatch.setattr(session_tui_side, '_side_scope', lambda *_: contextlib.nullcontext())
     monkeypatch.setattr(session_tui_side, '_resolve_runtime', lambda *_: ('m', {}))
     monkeypatch.setattr(side_question, 'answer_side_question', answer)

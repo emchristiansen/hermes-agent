@@ -84,7 +84,9 @@ def owned_store(monkeypatch, tmp_path):
     handle = open_persistence(profile_scope(home=tmp_path))
     epoch = handle.runtime.begin_epoch(instance_id='owner')
     retired = []
-    runner = SimpleNamespace(_draining=False, session_store=SimpleNamespace(retire_runtime_sessions=retired.extend))
+    from threading import RLock
+    store = SimpleNamespace(_candidate_gate=RLock(), retire_runtime_sessions=retired.extend)
+    runner = SimpleNamespace(_draining=False, session_store=store)
     authority = SessionAuthority(runner, profile_id=str(tmp_path), instance_id='owner', epoch=epoch, persistence=handle)
     owner = _local_session(handle, epoch, tmp_path)
     child = _reset(handle, epoch, owner)  # ends `owner`, keeps it as the FIFO owner

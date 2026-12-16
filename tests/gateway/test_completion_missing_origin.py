@@ -1,4 +1,5 @@
 """A restored messaging route without an origin still admits its completions (#146696)."""
+import asyncio
 import json
 
 import pytest
@@ -52,13 +53,13 @@ async def test_completion_uses_logical_owner_after_route_restore(tmp_path, monke
         authority.persistence.lineage.publish_compression_child(root, CompressionChild(session_id=target, source=platform),
                                                                 [NewMessage.from_live({'role': 'user', 'content': 'summary'})],
                                                                 require_compression_lease=False)
-        assert runner.session_store.advance_compression_session(key, root, target) is not None
+        assert await asyncio.to_thread(runner.session_store.advance_compression_session, key, root, target) is not None
 
     store = runner.session_store
     entry = store.lookup_by_session_key(key)
     if missing_origin:
         entry.origin = None
-    store._save_entry(key)
+    await asyncio.to_thread(store._save_entry, key)
     stored = authority.persistence.routing.load_routing_entries(routing_scope=store._routing_scope())[key]
     store._entries[key] = SessionEntry.from_dict(json.loads(stored))
     event = dict(pending(key, 'restored-completion'), parent_session_id=target)
@@ -94,15 +95,15 @@ async def test_local_null_origin_never_acknowledges_the_wrong_owner(tmp_path, mo
     store = runner.session_store
     key = authority.sessions[ref.session_id].route
     # A reset keeps the local admission owner but starts a new transcript lineage.
-    target = store.reset_session(key).session_id
+    target = (await asyncio.to_thread(store.reset_session, key)).session_id
     if compressed:
-        _compress(runner, authority, ref, target, target + '-child')
+        await asyncio.to_thread(_compress, runner, authority, ref, target, target + '-child')
         target += '-child'
     wrong_owner = authority.logical_owner(target)
     assert wrong_owner != ref.session_id
 
     store._entries[key].origin = None
-    store._save_entry(key)
+    await asyncio.to_thread(store._save_entry, key)
     stored = authority.persistence.routing.load_routing_entries(routing_scope=store._routing_scope())[key]
     store._entries[key] = SessionEntry.from_dict(json.loads(stored))
     assert store._entries[key].origin is None

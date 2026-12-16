@@ -72,7 +72,7 @@ async def probe(peer):
     runner = GatewayRunner()
     authority = await initialize_session_authority(runner, profile_id='fixture', instance_id='clarify')
     runner.adapters[Platform.TELEGRAM] = Adapter(PlatformConfig(enabled=True, token='fixture'), Platform.TELEGRAM)
-    ref = authority.register(SessionSource(platform=Platform.TELEGRAM, chat_id='clarify-chat',
+    ref = await authority.register_async(SessionSource(platform=Platform.TELEGRAM, chat_id='clarify-chat',
                                            chat_type='dm', user_id='fixture-user'))
     api = await start_gateway_api(runner)
     url = api.api_origin.replace('http:', 'ws:') + '/api/ws?token=' + web_server._SESSION_TOKEN

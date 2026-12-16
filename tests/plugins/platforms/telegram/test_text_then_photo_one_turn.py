@@ -87,7 +87,7 @@ async def test_observed_group_question_then_photo_is_one_turn():
     """An observed group moves the sender off ``source.user_id``; the photo still claims the question."""
     adapter = _adapter()
     adapter._is_group_chat = lambda _msg: True
-    adapter._gate_or_observe = lambda *_a, **_kw: True
+    adapter._gate_or_observe = AsyncMock(return_value=True)
     adapter._should_process_message = lambda *_a, **_kw: True
     adapter._telegram_observe_unmentioned_group_messages = lambda: True
     adapter._telegram_observe_allowed_chats = lambda: {"100"}
@@ -124,10 +124,10 @@ async def test_observe_only_photo_does_not_hold_the_question():
     turn, so it must not hold the sender's question while it downloads."""
     adapter = _adapter()
     release = asyncio.Event()
-    adapter._gate_or_observe = lambda *_a, **_kw: True  # the question addresses the bot
+    adapter._gate_or_observe = AsyncMock(return_value=True)  # the question addresses the bot
     adapter._should_process_message = lambda *_a, **_kw: False  # the photo does not
     adapter._should_observe_unmentioned_group_message = lambda _msg: True
-    adapter._observe_unmentioned_group_message = MagicMock()
+    adapter._observe_unmentioned_group_message = AsyncMock()
 
     async def slow_observe_cache(*_a, **_kw):
         await release.wait()

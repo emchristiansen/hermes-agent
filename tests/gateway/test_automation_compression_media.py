@@ -46,7 +46,7 @@ async def test_completion_after_compression_admits_to_the_logical_root(tmp_path,
     db.lineage.publish_compression_child(root, CompressionChild(session_id=child, source='discord'),
                                          [NewMessage.from_live({'role': 'user', 'content': 'summary'})],
                                          require_compression_lease=False)
-    assert runner.session_store.advance_compression_session(key, root, child) is not None
+    assert await asyncio.to_thread(runner.session_store.advance_compression_session, key, root, child) is not None
     event = dict(pending(key, 'after-compression'), parent_session_id=child)
     assert await runner._deliver_async_delegation_group([event]) is True
     rows = db.admissions.list(session_id=root, pending_only=False)

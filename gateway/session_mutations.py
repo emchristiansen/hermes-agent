@@ -394,10 +394,13 @@ async def _project_committed(authority, ref, operation, result):
         # per-session counters match cold recovery in this process too.
         from gateway.session import SessionEntry
         store = authority.runner.session_store
-        with store._lock:
-            entry = SessionEntry.from_dict(authority_persistence(authority).bindings.receipt(ref.session_id).entry)
-            entry.origin = authority.sessions[ref.session_id].source
-            store._entries[entry.session_key] = entry
+        from gateway.session_persistence import candidate_turn
+        receipt = await asyncio.to_thread(authority_persistence(authority).bindings.receipt, ref.session_id)
+        entry = SessionEntry.from_dict(receipt.entry)
+        async with candidate_turn(store):
+            with store._lock:
+                entry.origin = authority.sessions[ref.session_id].source
+                store._entries[entry.session_key] = entry
 
 
 async def retire_live_sessions(authority, session_ids, *, require_fence=False):
@@ -408,7 +411,9 @@ async def retire_live_sessions(authority, session_ids, *, require_fence=False):
     store = getattr(authority.runner, 'session_store', None)
     fence_error = None
     if store is not None:
-        store.retire_runtime_sessions(session_ids)
+        from gateway.session_persistence import candidate_turn
+        async with candidate_turn(store):
+            store.retire_runtime_sessions(session_ids)
     from gateway.session_policy import release_launch_secrets, release_session_workspaces
     release_launch_secrets(authority, session_ids)
     release_session_workspaces(authority, session_ids)

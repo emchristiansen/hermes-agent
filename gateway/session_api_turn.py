@@ -1,7 +1,7 @@
 """Trusted API preparation and observation of the canonical durable FIFO."""
 import asyncio
 from contextvars import ContextVar
-from contextlib import contextmanager
+from contextlib import asynccontextmanager, contextmanager
 from functools import partial
 import hmac
 import json
@@ -290,14 +290,16 @@ async def recover_authority_api_turns(adapter, authority):
     targets = await asyncio.to_thread(recover_targets)
     for sid in targets:
         try:
-            ref = restore_api_session(authority, sid)
-            pending = store.admissions.list(session_id=sid)
-            if any(row.status == 'unknown' for row in pending):
-                continue
-            for row in pending:
-                if row.status == 'queued':
-                    check_api_turn(authority, ref, row.payload)
-            authority._schedule(ref)
+            from gateway.session_persistence import candidate_turn
+            async with candidate_turn(authority.runner.session_store):
+                ref = restore_api_session(authority, sid)
+                pending = store.admissions.list(session_id=sid)
+                if any(row.status == 'unknown' for row in pending):
+                    continue
+                for row in pending:
+                    if row.status == 'queued':
+                        check_api_turn(authority, ref, row.payload)
+                authority._schedule(ref)
         except AuthorityRefusal as exc:
             from gateway.session_local_recovery import _refused_check
             logging.getLogger(__name__).warning('API session %s paused: %s', sid, _refused_check(exc))
@@ -321,7 +323,7 @@ async def run_api_turn(adapter, *, approval_notify_callback=None, approval_sessi
                 'request_id': prompt['prompt_id'], 'allow_session': 'session' in choices,
                 'allow_permanent': 'always' in choices})
     try:
-        with observe_api_controls(admitted, sink):
+        async with observe_api_controls_async(admitted, sink):
             return await observe_api_turn(admitted, **kwargs)
     finally:
         if aliases.get(approval_session_key) == admitted[2]['admission_id']:
@@ -389,8 +391,26 @@ def _settled_api_result(authority, admission_id):
 _CONTROL_EVENTS = frozenset({'approval.request', 'approval.settled', 'clarify.request', 'clarify.settled'})
 
 
+@asynccontextmanager
+async def observe_api_controls_async(admitted, sink):
+    from gateway.session_retirement import restore_retired_async
+    authority, ref, _ = admitted
+    await restore_retired_async(authority, ref.session_id)
+    with _observe_live_api_controls(admitted, sink):
+        yield
+
+
 @contextmanager
 def observe_api_controls(admitted, sink):
+    from gateway.session_retirement import restore_retired
+    authority, ref, _ = admitted
+    restore_retired(authority, ref.session_id)
+    with _observe_live_api_controls(admitted, sink):
+        yield
+
+
+@contextmanager
+def _observe_live_api_controls(admitted, sink):
     """Project the same approval/clarify prompts WS viewers receive to ``sink(type, payload)``
     for the admission's lifetime; ``sink`` runs under the stream lock.
 
@@ -400,8 +420,6 @@ def observe_api_controls(admitted, sink):
     is the consistent cut: prompts are registered and answered under that lock, so each one is
     either in the snapshot or arrives live (never both), and one already answered is absent."""
     authority, ref, row = admitted
-    from gateway.session_retirement import restore_retired
-    restore_retired(authority, ref.session_id)  # idle between its bind and this admission's commit
     live = authority.sessions.get(ref.session_id)
     if live is None:
         # Deleted or pruned: only an exact retry of a settled (retired) receipt reaches here,

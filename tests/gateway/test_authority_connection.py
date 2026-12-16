@@ -1,4 +1,5 @@
 """Connection membership against the real authority and temporary SQLite."""
+import threading
 import asyncio
 import sqlite3
 from types import SimpleNamespace
@@ -51,7 +52,8 @@ async def test_close_after_a_subscribed_session_was_deleted_releases_every_membe
         for sid in ('doomed', 'kept'):
             seed_session(db, sid, 'test')
         epoch = db.runtime.begin_epoch(instance_id='test')
-        store = SimpleNamespace(_routing_persistence=storage_handle(tmp_path), retire_runtime_sessions=lambda ids: None)
+        store = SimpleNamespace(_routing_persistence=storage_handle(tmp_path), _candidate_gate=threading.RLock(),
+                                retire_runtime_sessions=lambda ids: None)
         runner = SimpleNamespace(_draining=False, session_store=store, _evict_cached_agent=lambda route: None)
         authority = SessionAuthority(runner, profile_id='test', instance_id='test', epoch=epoch,
                                      persistence=db)

@@ -13,6 +13,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
+from gateway.session import SessionStore
 from tests.gateway.restart_test_helpers import make_restart_runner
 from tests.lock_contention import ContentionObservedLock
 from tests.waiting import wait_until
@@ -47,11 +48,21 @@ class TestStuckLoopDetection:
         # Create a mock session entry
         mock_entry = MagicMock()
         mock_entry.suspended = False
-        runner.session_store._entries = {"session:a": mock_entry}
-        runner.session_store._save = MagicMock()
+        store = runner.session_store = object.__new__(SessionStore)
+        store._entries = {"session:a": mock_entry}
+        store._lock = threading.Lock()
+        lock_states = []
+
+        def capture():
+            lock_states.append(store._lock.locked())
+            return {}, 1
+
+        store._snapshot_routing_locked = capture
+        store._persist_routing_data = lambda *_: lock_states.append(store._lock.locked())
 
         suspended = runner._suspend_stuck_loop_sessions()
         assert suspended == 1
+        assert lock_states == [True, False]
         assert mock_entry.suspended is True
 
     def test_no_suspend_below_threshold(self, runner_with_home):

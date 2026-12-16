@@ -99,7 +99,7 @@ async def probe(peer):
 
     ev = event('positive')
     await send(ev)
-    entry = runner.session_store.get_or_create_session(ev.source)
+    entry = await asyncio.to_thread(runner.session_store.get_or_create_session, ev.source)
     rows = [admission_row(record) for record in authority.persistence.admissions.list(session_id=entry.session_id, pending_only=False)]
     assert rows and rows[0]['outcome'] == 'completed', (rows, adapter.deliveries)
     assert len(peer.requests) == 1 and guild.calls >= 2, (peer.requests, guild.calls)

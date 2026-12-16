@@ -6,6 +6,8 @@ execution with no viewer attached, the executor writes the note (no model call) 
 admission. Busy sessions, queue order, owner restarts and lost acknowledgements are the admission
 contract's, not a retry budget's.
 """
+import asyncio
+
 import pytest
 
 from tests.gateway.test_completion_admission import pending
@@ -338,7 +340,7 @@ async def test_compressed_then_closed_completion_is_noted_on_the_closed_tip(tmp_
     runner, authority, ref, actor = await _local(tmp_path, monkeypatch)
     try:
         ancestor = _target(runner, authority, ref)
-        _compress(runner, authority, ref, ancestor, 'lc7-tip')
+        await asyncio.to_thread(_compress, runner, authority, ref, ancestor, 'lc7-tip')
         assert _target(runner, authority, ref) == 'lc7-tip'
         assert authority.persistence.bindings.end_idle(epoch=authority.epoch, session_id=ref.session_id,
                                                        target_id='lc7-tip', reason=reason)
@@ -372,7 +374,7 @@ async def test_closed_tip_note_needs_the_route_to_name_it(tmp_path, monkeypatch)
     runner, authority, ref, _actor = await _local(tmp_path, monkeypatch)
     try:
         ancestor = _target(runner, authority, ref)
-        _compress(runner, authority, ref, ancestor, 'lc7-tip')
+        await asyncio.to_thread(_compress, runner, authority, ref, ancestor, 'lc7-tip')
         assert authority.persistence.bindings.end_idle(epoch=authority.epoch, session_id=ref.session_id,
                                                        target_id='lc7-tip', reason='new_session')
         route = authority.sessions[ref.session_id].route

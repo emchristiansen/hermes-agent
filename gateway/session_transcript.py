@@ -144,13 +144,11 @@ class SessionTranscriptMixin:
         must fail closed."""
         if not session_key or not expected_session_id or not target_session_id:
             return None
-        with routing_lock(self):
+        with self._candidate_gate, routing_lock(self):
             entry = self._entry_locked(session_key)
             if entry is None:
                 return None
-            if entry.session_id == target_session_id:
-                return entry
-            if not self._heal_compression_tip_locked(entry, expected_session_id, target_session_id):
+            if entry.session_id != target_session_id and not self._heal_compression_tip_locked(entry, expected_session_id, target_session_id):
                 return None  # route moved (session_id != expected) or nothing to heal
             # Bookkeeping, not user activity: leave ``updated_at`` alone.
             data, generation = self._snapshot_routing_locked()

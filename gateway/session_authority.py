@@ -262,7 +262,11 @@ class SessionAuthority:
             from gateway.session_local_recovery import restore_local_session_async
             await restore_local_session_async(self, sid)
         else:
-            publish()
+            from gateway.session_persistence import candidate_turn
+            async with candidate_turn(self.runner.session_store):
+                self._check_actor(actor, ref, capability)
+                if sid not in self.sessions:
+                    publish()
 
     async def authorize_async(self, actor, ref, capability):
         from gateway.session_history_mount import is_history_mount, require_history_access
@@ -452,9 +456,12 @@ class SessionAuthority:
         skipped; for a viewer that pages the transcript itself (Desktop over REST).
         *replay_from*: ``(epoch, sequence)`` this connection's reconnect replay answered (SessionEvents.catch_up)."""
         await self.authorize_async(actor, ref, 'session:read')
-        from gateway.session_local_recovery import local_history, prepare_history, transcript_target
+        from gateway.session_local_recovery import (
+            current_transcript_target, local_history, prepare_history, validate_transcript_route,
+        )
         # The lineage read stays off the loop and the lock; without history the target is resolved under it.
         prepared = await prepare_history(self, ref) if history else None
+        await validate_transcript_route(self, ref)
         # A delete or eviction can land during that await: re-check, so it answers not_found, never a KeyError.
         await self.authorize_async(actor, ref, 'session:read')
         live = self.sessions[ref.session_id]
@@ -482,7 +489,7 @@ class SessionAuthority:
             if history:
                 history, target = self.unless_deleted(ref, lambda: tuple(local_history(self, ref, prepared))), None
             else:
-                history, target = (), self.unless_deleted(ref, lambda: transcript_target(self, ref))
+                history, target = (), self.unless_deleted(ref, lambda: current_transcript_target(self, ref))
             snapshot = SubscriptionSnapshot(subscription, handle, epoch, sequence, history,
                                         tuple(self._pending_receipt(r) for r in pending_rows(self, ref)), prompts,
                                         transcript_target=target)
@@ -556,9 +563,20 @@ class SessionAuthority:
         return PendingAdmission(**vars(self._receipt(row)), input_id=row['request_id'], text=text,
                                 controls=queued_controls(self, row), steering=row['outcome'] == STEERING)
 
+    def _resume_retired(self, ref, action):
+        from gateway.session_retirement import restore_retired_async
+        from gateway.session_runtime_workers import track_mutation
+
+        async def resume():
+            await restore_retired_async(self, ref.session_id)
+            if ref.session_id in self.sessions:
+                action(ref)
+
+        track_mutation(self, resume())
+
     def _publish_pending(self, ref):
-        from gateway.session_retirement import restore_retired
-        restore_retired(self, ref.session_id)  # input committed after its conversation retired
+        if ref.session_id not in self.sessions:
+            return self._resume_retired(ref, self._publish_pending)
         live = self.sessions[ref.session_id]
         from gateway.session_queued_controls import pending_rows
         with live.event_stream.lock:
@@ -578,8 +596,8 @@ class SessionAuthority:
         wake_bot_receipts(self, ref.session_id)
 
     def _schedule(self, ref):
-        from gateway.session_retirement import restore_retired
-        restore_retired(self, ref.session_id)
+        if ref.session_id not in self.sessions:
+            return self._resume_retired(ref, self._schedule)
         live = self.sessions[ref.session_id]
         live.rescan = True
         if getattr(live, "background_wait", None) is not None:
@@ -691,7 +709,7 @@ class SessionAuthority:
         self._require_admission_open()
         source = restore_native_source(payload)  # no re-hash of the just-captured media on the loop
         from gateway.session_runtime_workers import tracked_write
-        ref = self._publish_route(source, *await tracked_write(self, partial(self._reserve_route, source)))
+        ref = await self.register_async(source)
         identity = json.dumps([source.profile, source.platform.value, source.chat_id,
                                source.thread_id, source.user_id], separators=(',', ':'))
         request_id = str(payload['native_text_v1']['event']['message_id'] or uuid.uuid4().hex)
@@ -1051,8 +1069,8 @@ class SessionAuthority:
         # bring it back first, so the captured answer reaches its viewers.
         live = self.sessions.get(ref.session_id)
         if live is None:
-            from gateway.session_retirement import restore_retired
-            restore_retired(self, ref.session_id)
+            from gateway.session_retirement import restore_retired_async
+            await restore_retired_async(self, ref.session_id)
             live = self.sessions.get(ref.session_id)
         drain_owns = live is not None and live.event_stream.execution.get('admission_id') == admission_id
         if not drain_owns:

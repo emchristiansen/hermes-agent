@@ -2,9 +2,8 @@
 ``hermes config set``; before, it wrote the pinned key and answered success while the managed value
 kept winning on every read. A managed scope that pins something else must not block other keys.
 """
-from types import SimpleNamespace
-
 from unittest.mock import AsyncMock
+from types import SimpleNamespace
 
 import pytest
 import hermes_yaml as yaml
@@ -87,7 +86,7 @@ def test_owner_global_reasoning_level_is_refused_before_anything_changes(home, m
     monkeypatch.setattr(session_setting_commands, "commit_reasoning_command", commit)
     runner = SimpleNamespace(_apply_reasoning_selection=lambda route, platform, value, persist_global: calls.append(
         ("apply", persist_global)))
-    authority = SimpleNamespace(profile_id=str(home), authorize_async=AsyncMock(return_value=None), runner=runner,
+    authority = SimpleNamespace(profile_id=str(home), authorize_async=AsyncMock(), runner=runner,
                                 sessions={"s": SimpleNamespace(route="s")})
     connection = SimpleNamespace(authority=authority, actor=SimpleNamespace(subject="owner"))
     params = {"session_id": "s", "key": "reasoning", "value": "high", "scope": scope}

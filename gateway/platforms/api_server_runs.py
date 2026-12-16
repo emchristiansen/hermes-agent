@@ -1473,7 +1473,7 @@ async def _execute_run(self, run: _RunLaunch, *, _api_server) -> None:
             _finish("cancelled")
             return
         if run.admission is not None:
-            from gateway.session_api_turn import observe_api_controls, observe_api_turn
+            from gateway.session_api_turn import observe_api_controls_async, observe_api_turn
             tool_cb = self._make_run_event_callback(run_id, loop)
 
             def _control_cb(event_type, prompt):
@@ -1491,7 +1491,7 @@ async def _execute_run(self, run: _RunLaunch, *, _api_server) -> None:
                 is_error, _ = _detect_tool_failure(name, result)
                 tool_cb("tool.completed", name, None, args, tool_call_id=call_id, is_error=bool(is_error))
 
-            with observe_api_controls(run.admission, _control_cb):
+            async with observe_api_controls_async(run.admission, _control_cb):
                 result, usage = await observe_api_turn(
                     run.admission, stream_delta_callback=_text_cb,
                     tool_start_callback=_tool_start, tool_complete_callback=_tool_complete)

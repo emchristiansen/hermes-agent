@@ -208,8 +208,8 @@ async def btw(connection, ref, params):
     # resident agent (never ran a turn here, or evicted) answers from its stored transcript.
     agent = authority.agent(ref)
     snapshot = list(getattr(agent, '_session_messages', None) or [])
-    from gateway.session_local_recovery import transcript_target
-    target = None if snapshot else transcript_target(authority, ref)
+    from gateway.session_local_recovery import transcript_target_async
+    target = None if snapshot else await transcript_target_async(authority, ref)
 
     handle = _SideQuestionStop()
 
@@ -267,8 +267,8 @@ async def preview_restart(connection, ref, params):
                                         optional=('cwd', 'context'))
     authority = connection.authority
     cwd, context = (str(params.get(key) or '').strip() for key in ('cwd', 'context'))
-    from gateway.session_local_recovery import transcript_target
-    target = transcript_target(authority, ref)
+    from gateway.session_local_recovery import transcript_target_async
+    target = await transcript_target_async(authority, ref)
     holder = [None]
 
     def progress(text):

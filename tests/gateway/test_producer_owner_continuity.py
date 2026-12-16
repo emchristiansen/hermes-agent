@@ -5,6 +5,7 @@
 
 
 
+import asyncio
 import pytest
 from persistence.conversation.lineage import CompressionChild
 from persistence.conversation.messages import NewMessage
@@ -45,7 +46,7 @@ async def test_automation_after_compression_and_released_media_uses_logical_owne
     authority.persistence.lineage.publish_compression_child(sid, CompressionChild(session_id='child', source='discord'),
         [NewMessage.from_live({'role': 'assistant', 'content': 'summary'})], require_compression_lease=False)
     route = runner.session_store._generate_session_key(source)
-    runner.session_store.advance_compression_session(route, sid, 'child')
+    await asyncio.to_thread(runner.session_store.advance_compression_session, route, sid, 'child')
     event = MessageEvent(text='finished', source=source, internal=True,
         metadata={'gateway_session_key': route, 'gateway_session_id': sid})
     admitted = await authority.admit_automation(adapter, event, 'completion')
@@ -86,7 +87,7 @@ async def test_automation_for_an_unserved_scope_never_dereferences_a_missing_aut
     authority.persistence.lineage.publish_compression_child(sid, CompressionChild(session_id='child', source='discord'),
         [NewMessage.from_live({'role': 'assistant', 'content': 'summary'})], require_compression_lease=False)
     route = runner.session_store._generate_session_key(source)
-    runner.session_store.advance_compression_session(route, sid, 'child')
+    await asyncio.to_thread(runner.session_store.advance_compression_session, route, sid, 'child')
     # What SessionAuthorities.active answers for a scope this multiplexed runtime no longer serves.
     monkeypatch.setattr('gateway.session_authorities.active_authority', lambda runner: None)
     event = MessageEvent(text='finished', source=source, internal=True,

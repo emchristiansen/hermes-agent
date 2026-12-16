@@ -77,7 +77,7 @@ async def test_origin_injection_is_refused_up_front_until_the_chat_holds_a_human
     assert runner.session_store.lookup_by_session_key(key) is None
 
     # A session row with no committed human turn has no connector provenance to borrow either.
-    runner.session_store.get_or_create_session(source)
+    await asyncio.to_thread(runner.session_store.get_or_create_session, source)
     assert await asyncio.to_thread(ctx.inject_message, "reminder", origin=origin) is False
 
     # Once a human message was admitted there, the plugin turn joins the chat's durable FIFO.

@@ -7,7 +7,7 @@ import logging
 from gateway.config import Platform
 from gateway.session import SessionEntry, SessionSource, _is_path_unsafe
 from gateway.session_contract import SessionRef
-from gateway.session_persistence import routing_lock, authority_persistence
+from gateway.session_persistence import routing_lock, authority_persistence, candidate_turn
 from persistence.core.errors import AuthorityRefusal, StoreContention, StoreUnavailable
 
 
@@ -128,7 +128,8 @@ async def run_steps_off_loop(authority, steps, *, orphaned=None):
         result = error = None
         while True:
             try:
-                write = steps.throw(error) if error is not None else steps.send(result)
+                async with candidate_turn(authority.runner.session_store):
+                    write = steps.throw(error) if error is not None else steps.send(result)
             except StopIteration as done:
                 return done.value
             try:
@@ -310,7 +311,7 @@ def prepare_api_session(authority, session_id):
     store = authority.runner.session_store
     target = authority.physical_target(SessionRef(authority.profile_id, session_id))
     entry.session_id = target
-    with routing_lock(store):
+    with store._candidate_gate, routing_lock(store):
         store._ensure_loaded_locked()
         current = store._entries.get(entry.session_key)
         if current is not None and current.session_id not in persistence.lineage.lineage(session_id):
@@ -325,16 +326,17 @@ def publish_api_session(authority, session_id, plan):
     entry, previous = plan
     source = entry.origin
     store = authority.runner.session_store
-    if not store._lock.acquire(blocking=False):
-        raise ApiIndexBusy('API session index is busy')
-    try:
-        current = store._entries.get(entry.session_key)
-        if (current.session_id if current else None) != previous:
-            raise RouteAdvanced()
-        if current is None or current.session_id != entry.session_id:
-            store._entries[entry.session_key] = entry
-    finally:
-        store._lock.release()
+    with store._candidate_gate:
+        if not store._lock.acquire(blocking=False):
+            raise ApiIndexBusy('API session index is busy')
+        try:
+            current = store._entries.get(entry.session_key)
+            if (current.session_id if current else None) != previous:
+                raise RouteAdvanced()
+            if current is None or current.session_id != entry.session_id:
+                store._entries[entry.session_key] = entry
+        finally:
+            store._lock.release()
     from gateway.session_history_mount import is_history_mount
     live = authority.sessions.get(session_id)
     if live is None:

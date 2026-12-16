@@ -41,7 +41,7 @@ async def test_native_fifo_identity_is_stable_across_compression(tmp_path, monke
     db.lineage.publish_compression_child(parent, CompressionChild(session_id=child, source='discord'),
                                          [NewMessage.from_live({'role': 'user', 'content': 'summary'})],
                                          require_compression_lease=False)
-    assert runner.session_store.advance_compression_session(key, parent, child) is not None
+    assert await asyncio.to_thread(runner.session_store.advance_compression_session, key, parent, child) is not None
     assert runner.session_store.peek_session_id(key) == child
 
     executed = []
