@@ -2,12 +2,14 @@
 
 import sqlite3
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 
 import pytest
 
 from sqlite_support import is_sqlite_wal_reset_vulnerable
 from persistence.sqlite._holder import StoreHolder
+from tests.lock_contention import ContentionObservedLock
 from tests.waiting import wait_until
 
 
@@ -124,3 +126,42 @@ def test_passive_checkpoint_returns_inside_write_transaction(tmp_path, monkeypat
         # Read the checkpointed main file independently of the WAL.
         with closing(sqlite3.connect(path.as_uri() + "?immutable=1", uri=True)) as reader:
             assert reader.execute("SELECT value FROM sample").fetchall() == [(1,)]
+
+
+def test_write_racing_last_close_does_not_adopt_retiring_wal(tmp_path, monkeypatch):
+    with StoreHolder(tmp_path / "state.db") as db, ThreadPoolExecutor() as pool:
+        db._write_sql("CREATE TABLE sample (value)")
+        assert db._wal_active
+        mutex = ContentionObservedLock()
+        monkeypatch.setattr(db, "_lock", mutex)
+        closing_old = threading.Event()
+        closed = threading.Event()
+        close = db._close_connection_quietly
+        reopen = db._reopen_after_close_locked
+
+        def pause_close(conn):
+            closing_old.set()
+            try:
+                # Resume when the writer either blocks on the mutex or reaches reopen.
+                assert mutex.contended.wait(60)
+                close(conn)
+            finally:
+                closed.set()
+
+        def reopen_after_teardown(context):
+            # If the writer has already probed the old generation, finish teardown between probes.
+            mutex.contended.set()
+            assert closed.wait(60)
+            reopen(context)
+
+        with monkeypatch.context() as race:
+            race.setattr(db, "_close_connection_quietly", pause_close)
+            race.setattr(db, "_reopen_after_close_locked", reopen_after_teardown)
+            retiring = pool.submit(db.close)
+            assert closing_old.wait(60)
+            racing = pool.submit(db._write_sql, "INSERT INTO sample VALUES (1)")
+            retiring.result(timeout=120)
+            racing.result(timeout=120)
+        db._write_sql("INSERT INTO sample VALUES (2)")
+        assert not db._db_wal_generation_lost
+        assert [row[0] for row in db._read_all("SELECT value FROM sample ORDER BY value")] == [1, 2]

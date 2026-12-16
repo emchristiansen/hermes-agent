@@ -1498,7 +1498,6 @@ class StoreHolder:
         while self._evict_one_idle_read_conn():
             pass
         with self._checkpoint_guard:
-            conn = None
             with track_writer_mutex(self._lock, db=self, site="StoreHolder.close"):
                 if self._checkpoint_worker is not None:
                     self._checkpoint_worker.stop()
@@ -1525,10 +1524,9 @@ class StoreHolder:
                         self._conn = None
                     else:
                         conn, self._conn = self._conn, None
-                        # Only a clean close ends the generation; retain the recorded
-                        # identity when retiring an unsafe handle.
+                        # A racing writer must see neither the retiring sidecars nor their unlink.
+                        self._close_connection_quietly(conn)
                         self._db_sidecar_identity = {}
-            self._close_connection_quietly(conn)
         self._read_budget.unregister(self)  # idempotent: a never-registered (failed-init) handle is a no-op
         _mark_close_settled(self)
 
