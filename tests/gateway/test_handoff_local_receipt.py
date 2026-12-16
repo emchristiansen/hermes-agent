@@ -184,7 +184,7 @@ async def test_a_handed_off_bot_chat_stays_the_bots_chat_while_its_lane_holds_it
     _runner, _warm, owner, ref, _telegram, route = await _handed_off_bot_chat(tmp_path)
     cold = await initialize_session_authority(_Runner(tmp_path), profile_id='fixture', instance_id='cold')
     assert displaceable_bot_chat(cold, cold.persistence.sessions.get_by_title('Bot Chat')) is None
-    target, live, entry = await _target(cold, owner)
+    target, live, entry, _ = await _target(cold, owner)
     assert target == ref and live.route == route == entry.session_key
     assert resolve_titled_session(cold, owner, 'Bot Chat') == ref
     assert session_row(cold.persistence, ref.session_id)['title'] == 'Bot Chat'
@@ -331,7 +331,9 @@ async def test_a_delivery_racing_the_lanes_new_mints_the_fresh_bot_chat(tmp_path
             release(authority_persistence(warm), runner.session_store, route, ref.session_id)
         return found
     monkeypatch.setattr(session_bot, 'displaceable_bot_chat', racing)
-    fresh = (await session_bot._target(warm, owner))[0].session_id
+    resolved, _, _, title = await session_bot._target(warm, owner)
+    fresh = resolved.session_id
+    assert title.displaced is None
     assert fresh != ref.session_id
     assert warm.persistence.sessions.get_by_title('Bot Chat').session_id == fresh
     assert session_row(warm.persistence, ref.session_id)['title'] == f'Bot Chat (telegram {ref.session_id})'

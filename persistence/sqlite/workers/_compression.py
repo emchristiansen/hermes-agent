@@ -17,9 +17,10 @@ from persistence.core.errors import AuthorityRefusal, CooldownRestoreRefused
 from persistence.workers.vocabulary import HANDOFF_MESSAGE_FIELDS, SIDECAR_KEYS, row_annotations
 from session_rules.automation import GoalState, HeartbeatState, LoopState
 
+from .._schema_ddl import _WORKER_ASSIGNMENT_PARENT
 from ..authority._runtime import _text, _worker_assignment
 from ..authority._runtime_guards import _ENDED_ROW_SQL, _ended_by_compression
-from ._context import worker_context
+from ._context import worker_context_row
 
 _LOCK_ROW_SQL = "SELECT holder, expires_at FROM compression_locks WHERE session_id = ?"
 
@@ -35,7 +36,7 @@ def _number(value):
     return value
 
 
-def worker_compression_lock(holder, conn, sid, payload, *, action):
+def worker_compression_lock(holder, conn, sid, payload, *, action, dead_lease=None):
     if action == 'holder':
         _fields(payload, ())
         row = conn.execute('SELECT holder FROM compression_locks WHERE session_id=? AND expires_at>?',
@@ -49,9 +50,8 @@ def worker_compression_lock(holder, conn, sid, payload, *, action):
         raise AuthorityRefusal('invalid_params')
     if action == 'acquire':
         from ..authority.coordination import _claim_lease_row
-        from process_identity import holder_process_is_dead
         value = _claim_lease_row(conn, 'compression_locks', 'session_id', sid, lease_holder, now, now + ttl,
-                                lambda h, e: e < now or holder_process_is_dead(h))[0]
+                                lambda h, e: e < now or (h, e) == dead_lease)[0]
     else:
         value = conn.execute('UPDATE compression_locks SET expires_at=? WHERE session_id=? AND holder=?',
                              (now + ttl, sid, lease_holder)).rowcount > 0
@@ -138,7 +138,8 @@ class _ReceiptView:
 
 
 def _view_session(holder, conn, sid):
-    return worker_context(holder, conn, sid, {})['session']
+    from ..conversation._store.core import _session_row_dict
+    return _session_row_dict(worker_context_row(conn, sid))
 
 
 def _authorize(view, assigned, target):
@@ -157,7 +158,7 @@ def worker_lineage_context(holder, conn, sid, payload):
     view = _ReceiptView(conn)
     target = payload['target']
     _authorize(view, sid, target)
-    return {'session': _view_session(holder, conn, target)}
+    return worker_context_row(conn, target)
 
 
 def worker_lineage(holder, conn, sid, payload):
@@ -188,7 +189,7 @@ def worker_boundary(holder, conn, sid, payload):
     _fields(payload, ('session_key', 'source'))
     from ..conversation._store.messages import latest_conversation_boundary
     view = _ReceiptView(conn)
-    row = _view_session(holder, conn, sid)
+    row = conn.execute('SELECT session_key, source FROM sessions WHERE id=?', (sid,)).fetchone()
     if (row['session_key'], row['source']) != (payload['session_key'], payload['source']):
         raise AuthorityRefusal('permission_denied')
     return {'value': latest_conversation_boundary(view, payload['session_key'], payload['source'])}
@@ -201,7 +202,7 @@ def worker_history(holder, conn, sid, payload):
         raise AuthorityRefusal('invalid_params')
     from ..conversation._store.core import _CONVERSATION_ROW_COLUMNS
     from ..conversation._store.messages import (
-        _active_clause, _dedupe_display_generations, _resume_lineage_ids, _rows_to_conversation, _with_removed_identities,
+        _active_clause, _resume_lineage_ids, _with_removed_identities,
     )
     view = _ReceiptView(conn)
     target = payload['target']
@@ -213,9 +214,15 @@ def worker_history(holder, conn, sid, payload):
                         f'WHERE session_id IN ({",".join("?" for _ in ids)}){active} ORDER BY id', ids).fetchall()
     if display:  # the owner's display reads' rule: a message whose newest copy was removed stays hidden
         rows = _with_removed_identities(view, rows, ids)
+    return rows
+
+
+def project_worker_history(holder, rows, payload):
+    from ..conversation._store.messages import _dedupe_display_generations, _rows_to_conversation
+
     if payload['include_compacted']:
-        rows = _dedupe_display_generations(holder, rows, drop_removed=display)
-    return {'messages': _rows_to_conversation(holder, rows, session_id=target,
+        rows = _dedupe_display_generations(holder, rows, drop_removed=not payload['include_inactive'])
+    return {'messages': _rows_to_conversation(holder, rows, session_id=payload['target'],
         include_ancestors=payload['include_ancestors'], repair_alternation=payload['repair_alternation'],
         include_row_ids=payload['include_row_ids'])}
 
@@ -369,23 +376,28 @@ def worker_publish(holder, conn, sid, payload):
 
 def worker_receipt_assignment(conn, execution_id, session_id, generation, sequence, digest):
     """Only an identical already-committed publication can retry its old assignment."""
+    current = conn.execute('SELECT session_id FROM worker_executions WHERE execution_id=?', (execution_id,)).fetchone()
+    if current is None or current['session_id'] == session_id:
+        return _worker_assignment(conn, execution_id, session_id, generation)
     receipt = conn.execute('SELECT payload_digest,result_json FROM worker_receipts WHERE execution_id=? AND sequence=?',
                            (execution_id, sequence)).fetchone()
     if receipt and receipt['payload_digest'] == digest:
         assignment = json.loads(receipt['result_json']).get('worker_assignment')
         if assignment and assignment['parent'] == session_id:
-            current = conn.execute('SELECT session_id FROM worker_executions WHERE execution_id=?', (execution_id,)).fetchone()
             return _worker_assignment(conn, execution_id, current['session_id'], generation)
     return _worker_assignment(conn, execution_id, session_id, generation)
 
 
 def worker_claim_origin(holder, params):
     """Keep the producer claim bound to its original identity after physical rotation."""
-    with holder._read_ctx() as conn:
-        row = conn.execute("SELECT result_json FROM worker_receipts WHERE execution_id=? "
-                           "AND json_extract(result_json,'$.worker_assignment.parent') IS NOT NULL ORDER BY sequence LIMIT 1",
-                           (params['execution_id'],)).fetchone()
-    return json.loads(row[0])['worker_assignment']['parent'] if row else params['session_id']
+    with holder._read_ctx(wait_for_permit=False) as conn:
+        # Match the partial assignment index, including when no rotation has occurred.
+        row = conn.execute(
+            f"SELECT {_WORKER_ASSIGNMENT_PARENT} FROM worker_receipts "
+            f"WHERE execution_id=? AND {_WORKER_ASSIGNMENT_PARENT} IS NOT NULL "
+            "ORDER BY sequence LIMIT 1", (params['execution_id'],)
+        ).fetchone()
+    return row[0] if row else params['session_id']
 
 
 def worker_retry_target(holder, params):
@@ -394,7 +406,7 @@ def worker_retry_target(holder, params):
         return params['session_id']
     digest = admission_fingerprint(canonical_target=params['session_id'],
         payload={'operation': params['operation'], 'payload': params['payload']})
-    with holder._read_ctx() as conn:
+    with holder._read_ctx(wait_for_permit=False) as conn:
         row = worker_receipt_assignment(conn, params['execution_id'], params['session_id'],
                                         params['generation'], params['sequence'], digest)
     return row['session_id']

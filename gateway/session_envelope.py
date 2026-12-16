@@ -190,7 +190,9 @@ def _validate_native(runner, event, provenance=None, fresh_roles=False):
 def snapshot_native(runner, event):
     from gateway.session_ingress_context import capture_provenance
     provenance = capture_provenance(runner, event)
-    return _snapshot_native(runner, _adapter_event(event), provenance)
+    event = _adapter_event(event)
+    payload = _snapshot_native(runner, event, provenance)
+    return _legacy_retry_payload(runner, event.message_id, payload)
 
 
 async def prepare_native(runner, event):
@@ -228,7 +230,8 @@ async def prepare_native(runner, event):
         except BaseException:
             await abandon_capture(scope)
             raise
-    return _snapshot_native(runner, frozen, provenance, fresh_roles, encoded_source, media)
+    payload = _snapshot_native(runner, frozen, provenance, fresh_roles, encoded_source, media)
+    return await asyncio.to_thread(_legacy_retry_payload, runner, frozen.message_id, payload)
 
 
 def _snapshot_native(runner, event, provenance, fresh_roles=False, encoded_source=None, media=None):
@@ -269,10 +272,14 @@ def _snapshot_native(runner, event, provenance, fresh_roles=False, encoded_sourc
             envelope['event']['media_filenames'] = list(event.media_filenames)
     # Keep the private dispatch key so previously committed text-only rows recover
     # under the same authority; optional media/context fields extend that envelope.
-    payload = {'text': event.text, 'native_text_v1': envelope}
+    return {'text': event.text, 'native_text_v1': envelope}
+
+
+def _legacy_retry_payload(runner, message_id, payload):
+    envelope = payload['native_text_v1']
     # Only an exact persisted legacy retry retains its old fingerprint. New
     # ordinary admissions must bind homes too, including execution after restart.
-    if provenance is not None and not getattr(runner.config, 'multiplex_profiles', False):
+    if 'provenance' in envelope and not getattr(runner.config, 'multiplex_profiles', False):
         from gateway.session_authorities import active_authority
         from gateway.session_persistence import authority_persistence
         authority = active_authority(runner)
@@ -280,8 +287,8 @@ def _snapshot_native(runner, event, provenance, fresh_roles=False, encoded_sourc
         if entry is not None:
             legacy = deepcopy(payload)
             legacy['native_text_v1'].pop('provenance')
-            for row in authority_persistence(authority).admissions.list(session_id=entry.session_id, pending_only=False):
-                if row.request_id == event.message_id and row.payload == legacy:
+            for row in authority_persistence(authority).admissions.list(session_id=authority.logical_owner(entry.session_id), pending_only=False):
+                if row.request_id == message_id and row.payload == legacy:
                     return legacy
     return payload
 
@@ -321,7 +328,10 @@ def restore_native(payload, runner=None):
         if envelope['automation'].get('heartbeat'):
             event._heartbeat_session_id = envelope['automation']['heartbeat']
         event.metadata = {'gateway_session_key': envelope['route'],
-                          'gateway_session_id': envelope['automation']['owner']}
+                          'gateway_session_id': envelope['automation'].get('target', envelope['automation']['owner'])}
+        identity = envelope['automation'].get('identity')
+        if isinstance(identity, str) and identity.startswith('bot:'):
+            event.metadata['gateway_fifo_id'] = envelope['automation']['owner']
         from gateway.session_automation import automation_display_metadata, automation_notification_metadata
         event.metadata.update(automation_notification_metadata(envelope['automation']))
         event.metadata.update(automation_display_metadata(envelope['automation']))
@@ -334,7 +344,7 @@ async def check_native_route(runner, payload, session_id, available_source, adap
     """Read-only preflight: route/auth rejection must never consume a queued row."""
     if 'automation' in payload['native_text_v1']:
         from gateway.session_automation import check_automation_route
-        return check_automation_route(runner, payload, session_id, available_source, adapter)
+        return await check_automation_route(runner, payload, session_id, available_source, adapter)
     event = restore_native(payload, runner)
     # Validate the stored sender without recapturing files or trusting the binding caller.
     from gateway.session_ingress_context import reauthorize_roles
@@ -346,8 +356,26 @@ async def check_native_route(runner, payload, session_id, available_source, adap
     if (store._generate_session_key(event.source) != route
             or store._generate_session_key(available_source) != route):
         raise AuthorityRefusal('admission_conflict')
-    entry = store.lookup_by_session_key(route)
-    if entry is None or entry.session_id != session_id:
+    from gateway.session_persistence import same_compression_owner
+    from gateway.session_route_retry import RouteAdvanced, read_stable_route
+
+    def read_target():
+        entry = store.lookup_by_session_key(route)
+        if entry is None:
+            return None, False
+        target = entry.session_id
+        if target == session_id:
+            return target, True
+        persistence = store._persistence_for_key(route)
+        return target, persistence is not None and same_compression_owner(persistence, target, session_id)
+
+    async def check_target():
+        target, owned = await asyncio.to_thread(read_target)
+        if store.cached_session_id(route) != target:
+            raise RouteAdvanced()
+        return owned
+
+    if not await read_stable_route(check_target):
         raise AuthorityRefusal('admission_conflict')
     if adapter is None or runner._adapter_for_source(event.source) is not adapter:
         raise AuthorityRefusal('not_found')

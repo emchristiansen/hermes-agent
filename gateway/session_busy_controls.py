@@ -179,16 +179,25 @@ def person_input_joined(authority, ref):
 
 
 async def correct(connection, ref, params, *, verb):
-    if (set(params) - {'session_id', 'profile', 'text', 'execution_generation'}
+    if (set(params) - {'session_id', 'profile', 'text', 'execution_generation', 'steer_sender'}
             or not isinstance(params.get('text'), str) or not params['text'].strip()
             or type(params.get('execution_generation')) is not int):
         raise AuthorityRefusal('invalid_params')
     authorize(connection, ref, params, 'session:control')
+    if 'steer_sender' in params:
+        from agent.interrupt_control import DeliveredText
+        sender = params['steer_sender']
+        if (verb != 'steer' or not isinstance(sender, dict) or set(sender) != {'profile', 'session'}
+                or not all(isinstance(value, str) and value.strip() for value in sender.values())):
+            raise AuthorityRefusal('invalid_params')
+        # Sender metadata can only mark a delivery as non-user, never grant authority.
+        author = {'id': sender['session'], 'name': sender['profile'], 'is_bot': True}
+        params = {**params, 'text': DeliveredText.from_sender(params['text'], author)}
     # TUI-26: text typed during a running turn in Ink's interrupt/steer busy modes arrives here, not
     # at prompt.submit. A bare stop phrase in a LOCAL voice chat ends the chat and reaches no agent,
     # whatever generation is running.
     voice_stop = getattr(connection, '_typed_voice_stop', None)
-    if voice_stop is not None and await voice_stop(ref, params):
+    if 'steer_sender' not in params and voice_stop is not None and await voice_stop(ref, params):
         return {'voice_stopped': True}
     authority = connection.authority
     generation = params['execution_generation']

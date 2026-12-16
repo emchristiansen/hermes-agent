@@ -61,7 +61,7 @@ async def test_bot_chat_follows_profile_whoever_creates_it(home, first):
     runner._peek_session_state = lambda key: None
     try:
         if first == 'delivery':
-            _ref, live, _entry = await _target(authority, owner.actor)
+            _ref, live, _entry, _ = await _target(authority, owner.actor)
         elif first == 'desktop':
             live = await _create_bot_chat(owner, authority, home, 'gui-first', title='Bot Chat', hidden=True)
         else:
@@ -122,7 +122,7 @@ async def test_delivery_resumes_a_creation_staged_without_the_follow_flag(home):
             'request_id': request_id, 'source': 'cli', 'cwd': str(Path.home())})
         commit_local_session(authority.persistence, epoch=authority.epoch, receipt=receipt)
         staged = restore_local_session(authority, receipt['session_id'])
-        ref, live, _entry = await _target(authority, owner.actor)
+        ref, live, _entry, _ = await _target(authority, owner.actor)
         assert ref.session_id == staged.session_id
         assert authority.persistence.sessions.get_by_title('Bot Chat').session_id == staged.session_id
         assert not _follows(runner, live)
@@ -584,7 +584,7 @@ async def test_a_reasoning_choice_after_the_follow_beats_the_profile_level(home,
     runner._set_session_reasoning_override = lambda route, value: None
     try:
         if first == 'delivery':
-            ref, live, _entry = await _target(authority, owner.actor)
+            ref, live, _entry, _ = await _target(authority, owner.actor)
         else:
             ref, _params = _frozen_bot_chat(authority, owner.actor, home)
             live = authority.sessions[ref.session_id]

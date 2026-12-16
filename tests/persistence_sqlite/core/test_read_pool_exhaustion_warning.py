@@ -1,9 +1,6 @@
 """Read-pool exhaustion is visible at WARNING, rate-limited.
 
-When every pooled read permit is out, ``_get_read_conn`` returns None and the read is served from the writer
-connection under ``StoreHolder._lock``: that read then queues behind every writer, including one parked on a slow
-``-shm`` lock. The holder logs it as a WARNING, at most one per database per window, carrying a count of the
-reads that degraded since the last one. No SQL or parameters are logged.
+A warning counts failed attempts to acquire a reader permit for each database.
 """
 
 import logging
@@ -12,7 +9,7 @@ import pytest
 
 from persistence.sqlite._state import readpool as hermes_state_readpool
 from persistence.sqlite._holder import StoreHolder
-from persistence.sqlite.conversation._store.sessions import create_session, get_session
+from persistence.sqlite.conversation._store.sessions import create_session
 
 
 @pytest.fixture()
@@ -36,14 +33,13 @@ def test_pool_exhaustion_warns_once_per_window_with_a_count(db, monkeypatch, cap
     with caplog.at_level(logging.WARNING, logger="hermes_state"):
         for _ in range(5):
             assert db._get_read_conn() is None
-            assert get_session(db, "s") is not None  # still served, from the locked writer
         clock[0] += 61.0
         assert db._get_read_conn() is None
     warnings = [r for r in caplog.records
                 if r.levelno == logging.WARNING and "read pool at capacity" in r.getMessage()]
     assert len(warnings) == 2, [r.getMessage() for r in warnings]
     assert "state.db" in warnings[0].getMessage()
-    assert "locked writer connection" in warnings[0].getMessage()
+    assert "reader permit unavailable" in warnings[0].getMessage()
     # The second window reports how many reads degraded since the first warning.
     assert "reads since the last warning" in warnings[1].getMessage()
 

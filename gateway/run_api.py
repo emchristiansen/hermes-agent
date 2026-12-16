@@ -14,6 +14,9 @@ process that already imported it mount it before the listener starts, exactly as
 """
 
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
+from contextvars import copy_context
+import importlib
 from dataclasses import dataclass
 import errno
 import logging
@@ -369,6 +372,13 @@ def warm_gateway_dashboard(runner) -> None:
 
 
 _SESSION_SOCKET_MODULE = "tui_gateway.ws"
+# Python serializes this module's import. One worker can serve preload and every attach.
+_SOCKET_IMPORTS = ThreadPoolExecutor(max_workers=1, thread_name_prefix="gateway-socket")
+
+
+async def _load_session_socket() -> types.ModuleType:
+    return await asyncio.get_running_loop().run_in_executor(
+        _SOCKET_IMPORTS, copy_context().run, importlib.import_module, _SESSION_SOCKET_MODULE)
 
 
 def preload_session_socket() -> "asyncio.Task | None":
@@ -380,9 +390,7 @@ def preload_session_socket() -> "asyncio.Task | None":
     swaps ``sys.stdout``/excepthooks and starts an update check at import."""
     if _SESSION_SOCKET_MODULE in sys.modules:
         return None
-    import importlib
-    task = asyncio.create_task(asyncio.to_thread(importlib.import_module, _SESSION_SOCKET_MODULE),
-                               name="gateway-ws-preload")
+    task = asyncio.create_task(_load_session_socket(), name="gateway-ws-preload")
     # A startup that raises before awaiting it must not add "Task exception was never retrieved".
     task.add_done_callback(lambda done: done.cancelled() or done.exception())
     return task
@@ -405,8 +413,7 @@ async def session_socket_handler():
     """``tui_gateway.ws.handle_ws``, fetched on a worker thread: an attach that arrives while the
     module is still loading (a preload that outlived its READY bound) would otherwise block the
     event loop, and every connection on it, on the import lock the preload thread holds."""
-    import importlib
-    return (await asyncio.to_thread(importlib.import_module, _SESSION_SOCKET_MODULE)).handle_ws
+    return (await _load_session_socket()).handle_ws
 
 
 async def stop_gateway_api(handle: GatewayAPIHandle) -> None:

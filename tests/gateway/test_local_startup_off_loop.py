@@ -84,7 +84,7 @@ async def test_exhausted_reader_fallback_keeps_idle_reads_nonnested(tmp_path, mo
     authority, _ = await _owner(tmp_path, monkeypatch)
     ids = _empty_cron_receipts(authority, monkeypatch, count=3)
     db, reads, local = raw_holder(authority.persistence), [], threading.local()
-    monkeypatch.setattr(db, '_checkout_read_conn', lambda: None)
+    monkeypatch.setattr(db, '_checkout_read_conn', lambda **kwargs: None)
     original = db._read_ctx
 
     @contextmanager

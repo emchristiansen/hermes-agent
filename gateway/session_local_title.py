@@ -6,15 +6,13 @@ applies the classic CLI rule (``hermes_cli.main._resolve_session_by_name_or_id``
 """
 from __future__ import annotations
 
+import asyncio
+from contextlib import contextmanager
+
 from persistence.core.errors import AuthorityRefusal
 
 
-def resolve_titled_session(authority, actor, name, *, missing_ok=False):
-    """Exact session id first, then title (latest ``"<title> #N"`` continuation wins over
-    the bare title), projected forward to the compression tip. Only a local session the
-    actor may read is returned, or one a messaging lane took over from a local surface
-    (``handed_off_ref``); a foreign or other non-local match is ``not_found`` so another
-    principal's titles are never confirmed."""
+def _titled_target(authority, name, missing_ok):
     if not isinstance(name, str) or not name.strip():
         raise AuthorityRefusal('invalid_params')
     from gateway.session_persistence import authority_persistence
@@ -27,21 +25,45 @@ def resolve_titled_session(authority, actor, name, *, missing_ok=False):
     tip = store.sessions.get(store.lineage.tip(sid)) if sid else None
     if tip is None:
         if missing_ok:
-            return None
+            return None, None
         raise AuthorityRefusal('not_found')
     from gateway.session_route_recovery import handed_off_ref
-    moved = handed_off_ref(authority, tip.session_id)
+    return tip.session_id, handed_off_ref(authority, tip.session_id)
+
+
+@contextmanager
+def _hide_foreign_title():
     try:
-        if moved is not None:
-            authority.authorize(actor, moved, 'session:read')
-            return moved
-        from gateway.session_local_migration import resolve_local_target
-        ref = resolve_local_target(authority, actor, tip.session_id)
+        yield
     except AuthorityRefusal as exc:
         if exc.reason == 'permission_denied':
             raise AuthorityRefusal('not_found') from None
         raise
-    return ref
+
+
+def resolve_titled_session(authority, actor, name, *, missing_ok=False):
+    """Exact session id first, then title (latest ``"<title> #N"`` continuation wins over
+    the bare title), projected forward to the compression tip. Only a local session the
+    actor may read is returned, or one a messaging lane took over from a local surface
+    (``handed_off_ref``); a foreign or other non-local match is ``not_found`` so another
+    principal's titles are never confirmed."""
+    from gateway.session_local_migration import resolve_local_target
+    sid, moved = _titled_target(authority, name, missing_ok)
+    with _hide_foreign_title():
+        if moved is not None:
+            authority.authorize(actor, moved, 'session:read')
+            return moved
+        return resolve_local_target(authority, actor, sid) if sid is not None else None
+
+
+async def resolve_titled_session_async(authority, actor, name, *, missing_ok=False):
+    from gateway.session_local_migration import resolve_local_target_async
+    sid, moved = await asyncio.to_thread(_titled_target, authority, name, missing_ok)
+    with _hide_foreign_title():
+        if moved is not None:
+            authority.authorize(actor, moved, 'session:read')
+            return moved
+        return await resolve_local_target_async(authority, actor, sid) if sid is not None else None
 
 
 def resolve_latest_session(authority, actor, family, workspace=None):

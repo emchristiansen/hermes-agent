@@ -453,7 +453,11 @@ class ManagedWorker:
         self.corrections[correction_id] = future
         self.kept[correction_id] = kept
         try:
-            self.control({'type': 'correct', 'id': correction_id, 'verb': verb, 'text': text})
+            from agent.interrupt_control import DeliveredText
+            frame = {'type': 'correct', 'id': correction_id, 'verb': verb, 'text': text}
+            if isinstance(text, DeliveredText):
+                frame['author'] = text.sender
+            self.control(frame)
         except BaseException:
             self.corrections.pop(correction_id, None)
             raise
@@ -653,11 +657,21 @@ class KeptCorrection(NamedTuple):
         return {'status': 'queued', 'admission_id': self.admission_id}
 
 
+def _kept_text(text):
+    # A retained copy can reach a later turn without the live control frame.
+    from agent.interrupt_control import DeliveredText
+    if isinstance(text, DeliveredText):
+        from agent.prompt_builder import format_delivered_message
+        return format_delivered_message(text, text.sender)
+    return text
+
+
 async def keep_correction(authority, actor, ref, worker, text):
     """Make the correction durable before the child sees it: nothing is acknowledged that only a
     process's memory holds. A failure here is an error, never an ACK, and its sender resends."""
     import uuid
     correction_id = uuid.uuid4().hex
+    text = _kept_text(text)
     try:
         if worker.policy.kanban_json:
             from gateway.session_kanban import keep_on_board
@@ -731,7 +745,7 @@ async def keep_card_correction(authority, context, text, generation, *, ended):
     re-admits it as an unbound prompt; a resend keeps a duplicate, never a loss."""
     from gateway.session_kanban import keep_on_board
     try:
-        await asyncio.to_thread(partial(keep_on_board, context, text, ended=ended))
+        await asyncio.to_thread(partial(keep_on_board, context, _kept_text(text), ended=ended))
     except Exception as exc:
         raise AuthorityRefusal('correction_not_kept') from exc
     return {'text': text, 'execution_generation': generation, 'authority_epoch': authority.epoch,

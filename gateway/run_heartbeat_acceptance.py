@@ -16,26 +16,27 @@ async def resolve_heartbeat_owner(runner, event, entry):
         return True
     resolved = entry.session_id
     if resolved != expected:
-        def compression_tip():
+        def owns_target():
+            from gateway.session_persistence import same_compression_owner
             from persistence.core.errors import StoreUnavailable
             if (store := runner.session_store._persistence_for_key(entry.session_key)) is None:
                 raise StoreUnavailable(f"no storage handle for {entry.session_key}")
-            return store.lineage.tip(expected)
+            return same_compression_owner(store, expected, resolved)
 
-        tip = await runner._run_in_executor_with_context(compression_tip)
-        if tip != resolved:
+        from gateway.session_route_retry import read_stable_route
+        if not await read_stable_route(runner._run_in_executor_with_context, owns_target):
             return False
     # Keep a value, not the mutable routing entry: preparation and hooks can yield
     # to /new or /stop before the agent runner starts.
     event._heartbeat_resolved_session_id = resolved
-    return heartbeat_owner_is_current(runner, event, entry.session_key)
+    return await heartbeat_owner_is_current(runner, event, entry.session_key)
 
 
-def heartbeat_owner_is_current(runner, event, session_key):
+async def heartbeat_owner_is_current(runner, event, session_key):
     expected = getattr(event, "_heartbeat_resolved_session_id", None)
     if not expected:
         return True
-    current = runner.session_store.lookup_by_session_key(session_key)
+    current = await runner._run_in_executor_with_context(runner.session_store.lookup_by_session_key, session_key)
     return current is not None and not current.suspended and current.session_id == expected
 
 
