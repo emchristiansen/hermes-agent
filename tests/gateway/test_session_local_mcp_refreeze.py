@@ -8,6 +8,7 @@ import asyncio
 import json
 import time
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -20,7 +21,7 @@ from tests.waiting import async_wait_until
 def _local_authority(tmp_path, monkeypatch):
     from gateway import session_local_recovery
     db, authority = _authority(tmp_path, monkeypatch, platform=Platform.LOCAL)
-    monkeypatch.setattr(session_local_recovery, 'restore_local_session', lambda authority, sid: None)
+    monkeypatch.setattr(session_local_recovery, 'restore_local_session_async', AsyncMock(return_value=None))
     monkeypatch.setattr(session_local_recovery, 'reopen_local_session', lambda authority, ref: None)
     return db, authority
 

@@ -225,7 +225,7 @@ async def skip(connection, ref, params):
     if not request.session_id:
         raise AuthorityRefusal('invalid_params')
     authority = connection.authority
-    authority.authorize(connection.actor, ref, 'session:control')
+    await authority.authorize_async(connection.actor, ref, 'session:control')
     db = persistence = authority_persistence(authority)
     if load(db, persistence.lineage.tip(ref.session_id), persistence=persistence) is None:
         return {'skipped': False}

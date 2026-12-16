@@ -18,7 +18,7 @@ async def discover_commands(authority, actor, params, *, completion=False):
         from gateway.session_commands import _session_workspace
         from gateway.session_contract import SessionRef
         ref = SessionRef(authority.profile_id, params['session_id'])
-        authority.authorize(actor, ref, 'session:read')
+        await authority.authorize_async(actor, ref, 'session:read')
         scope = _session_workspace(authority.runner, authority.sessions[ref.session_id].source)
 
     def discover():

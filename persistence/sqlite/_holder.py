@@ -774,7 +774,9 @@ class StoreHolder:
             yield None
             return
         # A fallback reader shares the reader budget, even when writes wait indefinitely.
-        # A loop callback must try without waiting since the writer may need that loop to progress.
+        # Exception for synchronous loop callbacks (including locked event snapshots).
+        # They cannot yield to a writer that needs this loop, so only try the mutex once.
+        # Async callers must dispatch the read to a worker for the full finite budget.
         deadline = time.monotonic()
         try:
             asyncio.get_running_loop()

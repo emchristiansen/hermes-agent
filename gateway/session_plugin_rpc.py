@@ -39,7 +39,7 @@ async def call_plugin_rpc(connection, ref, method, handler, params):
         raise AuthorityRefusal('invalid_params', field='session_id')
     if ref.session_id:
         from gateway.session_busy_controls import authorize
-        authorize(connection, ref, params, 'session:control')
+        await authorize(connection, ref, params, 'session:control')
     else:
         from gateway.session_authorities import require_serving
         require_serving(connection.authority)

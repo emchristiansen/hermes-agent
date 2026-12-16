@@ -19,6 +19,8 @@ import threading
 from http.server import BaseHTTPRequestHandler
 from types import SimpleNamespace
 
+from unittest.mock import AsyncMock
+
 import pytest
 
 from tests.gateway.fixtures.local_recovery_probe import rpc, websocket
@@ -511,7 +513,7 @@ async def test_kanban_steer_keeps_agent_and_human_distinct_in_one_drain(monkeypa
     kept = []
     monkeypatch.setattr(session_kanban, 'keep_on_board', lambda context, text: kept.append(text))
     authority = _authority(worker)
-    authority.authorize = lambda *args: None
+    authority.authorize_async = AsyncMock(return_value=None)
     authority.check_approval_generation = lambda *args: None
     authority.instance_id = 'instance'
     authority.profile_id = 'implementer'
